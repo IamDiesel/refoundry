@@ -103,10 +103,25 @@ def install_g11_stubs(stubs: Any) -> None:
 
     # ---- 2. Mac / Hmac & SecretKeySpec & PBKDF2 -----------------------------
     SKS = "Ljavax/crypto/spec/SecretKeySpec;"
-    _add(SKS, "<init>", "([BLjava/lang/String;)V",
-         lambda a: (a[0].fields.update({"_key": _bytes_from(a[1]), "_algo": _txt(a[2]) if len(a) > 2 else "AES"}), a[0])[1] if len(a) > 1 and isinstance(a[0], JObject) else None)
+
+    def _sks_init(a):
+        if len(a) >= 3 and isinstance(a[0], JObject):
+            raw_k = _bytes_from(a[1])
+            if len(a) >= 5:
+                off, ln = int(a[2]), int(a[3])
+                raw_k = raw_k[off:off + ln]
+                alg = _txt(a[4])
+            else:
+                alg = _txt(a[2]) if len(a) > 2 else "AES"
+            a[0].fields.update({"_key": raw_k, "_key_bytes": raw_k, "_algo": alg or "AES"})
+            return a[0]
+        return None
+
+    _add(SKS, "<init>", "([BLjava/lang/String;)V", _sks_init)
+    _add(SKS, "<init>", "([BIILjava/lang/String;)V", _sks_init)
     _add(SKS, "getEncoded", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_key", b""))) if a and isinstance(a[0], JObject) else JArray("[B", []))
     _add(SKS, "getAlgorithm", "()Ljava/lang/String;", lambda a: JString(a[0].fields.get("_algo", "AES")) if a and isinstance(a[0], JObject) else JString("AES"))
+    _add(SKS, "getFormat", "()Ljava/lang/String;", lambda a: JString("RAW"))
 
     MAC = "Ljavax/crypto/Mac;"
     _add(MAC, "getInstance", f"(Ljava/lang/String;){MAC}", lambda a: JObject(MAC, {"_algo": _txt(a[0]) if a else "HmacSHA256", "_buf": bytearray(), "_key": b""}))
@@ -146,64 +161,196 @@ def install_g11_stubs(stubs: Any) -> None:
         pw = (spec.fields.get("_pw", "") if spec else "").encode("utf-8")
         salt = (spec.fields.get("_salt", b"salt") if spec else b"salt")
         iters = max(1, min(100_000, int(spec.fields.get("_iter", 1000)) if spec else 1000))
-        dklen = max(1, int(spec.fields.get("_len", 256)) if spec else 256) // 8
+        dklen = max(1, int(spec.fields.get("_len") or spec.fields.get("_bits") or 256) if spec else 256) // 8
         algo = "sha1" if (a and "sha1" in a[0].fields.get("_algo", "").lower()) else "sha256"
         dk = hashlib.pbkdf2_hmac(algo, pw, salt, iters, dklen=dklen)
-        return JObject(SKS, {"_key": dk, "_algo": "PBKDF2"})
+        return JObject(SKS, {"_key": dk, "_key_bytes": dk, "_algo": "PBKDF2"})
 
     _add(SKF, "generateSecret", "(Ljava/security/spec/KeySpec;)Ljavax/crypto/SecretKey;", _skf_gen)
 
-    # ---- 3. KeyPairGenerator & Signature (deterministic sign/verify) -------
+    # ---- 3. Echte KeyPairGenerator, KeyFactory & Signature (RSA / ECDSA) ----
     KPG = "Ljava/security/KeyPairGenerator;"
     KP = "Ljava/security/KeyPair;"
+    KF = "Ljava/security/KeyFactory;"
+    X509S = "Ljava/security/spec/X509EncodedKeySpec;"
+    PKCS8S = "Ljava/security/spec/PKCS8EncodedKeySpec;"
+    PRIVK = "Ljava/security/PrivateKey;"
+    PUBK = "Ljava/security/PublicKey;"
     SIG = "Ljava/security/Signature;"
-    _add(KPG, "getInstance", f"(Ljava/lang/String;){KPG}", lambda a: JObject(KPG, {"_algo": _txt(a[0]) if a else "RSA"}))
-    _add(KPG, "getInstance", f"(Ljava/lang/String;Ljava/lang/String;){KPG}", lambda a: JObject(KPG, {"_algo": _txt(a[0]) if a else "RSA"}))
-    _add(KPG, "initialize", "(I)V", lambda a: None)
+
+    def _raise_jca_g11(msg: str) -> None:
+        from core.java.dalvik import DalvikException
+        raise DalvikException(msg)
+
+    _add(X509S, "<init>", "([B)V", lambda a: a[0].fields.update({"_der": _bytes_from(a[1])}) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(X509S, "getEncoded", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_der", b""))) if a and isinstance(a[0], JObject) else JArray("[B", []))
+    _add(PKCS8S, "<init>", "([B)V", lambda a: a[0].fields.update({"_der": _bytes_from(a[1])}) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(PKCS8S, "getEncoded", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_der", b""))) if a and isinstance(a[0], JObject) else JArray("[B", []))
+
+    for _kc in (PRIVK, PUBK):
+        _add(_kc, "getEncoded", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_der_encoded", b""))) if a and isinstance(a[0], JObject) else JArray("[B", []))
+        _add(_kc, "getAlgorithm", "()Ljava/lang/String;", lambda a: JString(a[0].fields.get("_algo", "RSA")) if a and isinstance(a[0], JObject) else JString("RSA"))
+
+    _add(KPG, "getInstance", f"(Ljava/lang/String;){KPG}", lambda a: JObject(KPG, {"_algo": _txt(a[0]) if a else "RSA", "_key_size": 0}))
+    _add(KPG, "getInstance", f"(Ljava/lang/String;Ljava/lang/String;){KPG}", lambda a: JObject(KPG, {"_algo": _txt(a[0]) if a else "RSA", "_key_size": 0}))
+    _add(KPG, "initialize", "(I)V", lambda a: a[0].fields.update({"_key_size": int(a[1])}) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(KPG, "initialize", "(ILjava/security/SecureRandom;)V", lambda a: a[0].fields.update({"_key_size": int(a[1])}) if len(a) > 1 and isinstance(a[0], JObject) else None)
+
+    def _wrap_asym_pair(priv_key, algo_label: str) -> JObject:
+        from cryptography.hazmat.primitives import serialization
+        pub_key = priv_key.public_key()
+        priv_der = priv_key.private_bytes(
+            serialization.Encoding.DER,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        pub_der = pub_key.public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        priv_obj = JObject(PRIVK, {"_algo": algo_label, "_crypto_key": priv_key, "_der_encoded": priv_der})
+        pub_obj = JObject(PUBK, {"_algo": algo_label, "_crypto_key": pub_key, "_der_encoded": pub_der})
+        return JObject(KP, {"_priv": priv_obj, "_pub": pub_obj})
 
     def _kpg_gen(a):
-        algo = a[0].fields.get("_algo", "RSA") if a and isinstance(a[0], JObject) else "RSA"
-        sec = hashlib.sha256(f"g11-kp:{algo}".encode("utf-8")).digest()
-        priv = JObject("Ljava/security/PrivateKey;", {"_secret": sec, "_algo": algo})
-        pub = JObject("Ljava/security/PublicKey;", {"_secret": sec, "_algo": algo})
-        return JObject(KP, {"_priv": priv, "_pub": pub})
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+        algo = (a[0].fields.get("_algo", "RSA") if a and isinstance(a[0], JObject) else "RSA").upper()
+        ksz = int(a[0].fields.get("_key_size", 0) or 0) if a and isinstance(a[0], JObject) else 0
+        if "EC" in algo:
+            if ksz == 384:
+                curve = ec.SECP384R1()
+            elif ksz in (512, 521):
+                curve = ec.SECP521R1()
+            else:
+                curve = ec.SECP256R1()
+            return _wrap_asym_pair(ec.generate_private_key(curve), "EC")
+        return _wrap_asym_pair(rsa.generate_private_key(public_exponent=65537, key_size=(ksz if ksz >= 1024 else 2048)), "RSA")
 
     _add(KPG, "generateKeyPair", f"(){KP}", _kpg_gen)
-    _add(KP, "getPrivate", "()Ljava/security/PrivateKey;", lambda a: a[0].fields.get("_priv") if a and isinstance(a[0], JObject) else None)
-    _add(KP, "getPublic", "()Ljava/security/PublicKey;", lambda a: a[0].fields.get("_pub") if a and isinstance(a[0], JObject) else None)
+    _add(KPG, "genKeyPair", f"(){KP}", _kpg_gen)
+    _add(KP, "getPrivate", f"(){PRIVK}", lambda a: a[0].fields.get("_priv") if a and isinstance(a[0], JObject) else None)
+    _add(KP, "getPublic", f"(){PUBK}", lambda a: a[0].fields.get("_pub") if a and isinstance(a[0], JObject) else None)
 
-    _add(SIG, "getInstance", f"(Ljava/lang/String;){SIG}", lambda a: JObject(SIG, {"_algo": _txt(a[0]) if a else "SHA256withRSA", "_buf": bytearray()}))
+    _add(KF, "getInstance", f"(Ljava/lang/String;){KF}", lambda a: JObject(KF, {"_algo": _txt(a[0]) if a else "RSA"}))
+    _add(KF, "getInstance", f"(Ljava/lang/String;Ljava/lang/String;){KF}", lambda a: JObject(KF, {"_algo": _txt(a[0]) if a else "RSA"}))
+
+    def _kf_gen_pub(a):
+        from cryptography.hazmat.primitives import serialization
+        if len(a) < 2 or not isinstance(a[1], JObject):
+            _raise_jca_g11("java.security.spec.InvalidKeySpecException: Missing X509EncodedKeySpec")
+        der = a[1].fields.get("_der") or _bytes_from(a[1].fields.get("_encoded"))
+        try:
+            pub = serialization.load_der_public_key(bytes(der))
+        except Exception as exc:
+            _raise_jca_g11(f"java.security.spec.InvalidKeySpecException: {exc}")
+        algo = a[0].fields.get("_algo", "RSA") if isinstance(a[0], JObject) else "RSA"
+        return JObject(PUBK, {"_algo": algo, "_crypto_key": pub, "_der_encoded": bytes(der)})
+
+    def _kf_gen_priv(a):
+        from cryptography.hazmat.primitives import serialization
+        if len(a) < 2 or not isinstance(a[1], JObject):
+            _raise_jca_g11("java.security.spec.InvalidKeySpecException: Missing PKCS8EncodedKeySpec")
+        der = a[1].fields.get("_der") or _bytes_from(a[1].fields.get("_encoded"))
+        try:
+            priv = serialization.load_der_private_key(bytes(der), password=None)
+        except Exception as exc:
+            _raise_jca_g11(f"java.security.spec.InvalidKeySpecException: {exc}")
+        algo = a[0].fields.get("_algo", "RSA") if isinstance(a[0], JObject) else "RSA"
+        return JObject(PRIVK, {"_algo": algo, "_crypto_key": priv, "_der_encoded": bytes(der)})
+
+    _add(KF, "generatePublic", f"(Ljava/security/spec/KeySpec;){PUBK}", _kf_gen_pub)
+    _add(KF, "generatePrivate", f"(Ljava/security/spec/KeySpec;){PRIVK}", _kf_gen_priv)
+
+    def _sig_hash_and_kind(algo: str):
+        from cryptography.hazmat.primitives import hashes
+        low = str(algo or "SHA256withRSA").lower().replace("-", "")
+        if "sha512" in low:
+            h = hashes.SHA512()
+        elif "sha384" in low:
+            h = hashes.SHA384()
+        elif "sha1" in low:
+            h = hashes.SHA1()
+        else:
+            h = hashes.SHA256()
+        kind = "ECDSA" if "ecdsa" in low else "RSA"
+        return kind, h
+
+    def _extract_crypto_key(kobj: Any, need_private: bool):
+        from cryptography.hazmat.primitives import serialization
+        if not isinstance(kobj, JObject):
+            return None
+        ck = kobj.fields.get("_crypto_key")
+        if ck is not None:
+            return ck
+        der = kobj.fields.get("_der_encoded") or kobj.fields.get("_key_bytes") or kobj.fields.get("_key")
+        if isinstance(der, (bytes, bytearray)) and der:
+            try:
+                return serialization.load_der_private_key(bytes(der), password=None) if need_private else serialization.load_der_public_key(bytes(der))
+            except Exception:
+                return None
+        return None
+
+    def _sig_get(a):
+        algo = _txt(a[0]) if a else "SHA256withRSA"
+        return JObject(SIG, {"_algo": algo, "_buf": bytearray()})
+
+    _add(SIG, "getInstance", f"(Ljava/lang/String;){SIG}", _sig_get)
+    _add(SIG, "getInstance", f"(Ljava/lang/String;Ljava/lang/String;){SIG}", _sig_get)
     _add(SIG, "initSign", "(Ljava/security/PrivateKey;)V", lambda a: a[0].fields.update({"_key": a[1], "_buf": bytearray()}) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(SIG, "initVerify", "(Ljava/security/PublicKey;)V", lambda a: a[0].fields.update({"_key": a[1], "_buf": bytearray()}) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(SIG, "update", "([B)V", lambda a: a[0].fields.setdefault("_buf", bytearray()).extend(_bytes_from(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(SIG, "update", "([BII)V", lambda a: a[0].fields.setdefault("_buf", bytearray()).extend(_bytes_from(a[1])[int(a[2]):int(a[2]) + int(a[3])]) if len(a) > 3 and isinstance(a[0], JObject) else None)
+    _add(SIG, "update", "(B)V", lambda a: a[0].fields.setdefault("_buf", bytearray()).extend(bytes((int(a[1]) & 0xFF,))) if len(a) > 1 and isinstance(a[0], JObject) else None)
 
-    def _sig_tag(sig_obj: JObject) -> bytes:
-        kobj = sig_obj.fields.get("_key")
-        sec = kobj.fields.get("_secret", b"g11") if isinstance(kobj, JObject) else b"g11"
-        return hmac.new(sec, bytes(sig_obj.fields.get("_buf", b"")), "sha256").digest()
+    def _sig_sign(a):
+        from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_pad
+        if not a or not isinstance(a[0], JObject):
+            return JArray("[B", [])
+        priv = _extract_crypto_key(a[0].fields.get("_key"), need_private=True)
+        if priv is None:
+            _raise_jca_g11("java.security.InvalidKeyException: Signature.sign requires a valid PrivateKey")
+        kind, h = _sig_hash_and_kind(a[0].fields.get("_algo", "SHA256withRSA"))
+        msg = bytes(a[0].fields.get("_buf") or b"")
+        a[0].fields["_buf"] = bytearray()
+        if kind == "ECDSA":
+            raw_sig = priv.sign(msg, ec.ECDSA(h))
+        else:
+            raw_sig = priv.sign(msg, asym_pad.PKCS1v15(), h)
+        return JArray("[B", list(raw_sig))
 
-    _add(SIG, "sign", "()[B", lambda a: JArray("[B", list(_sig_tag(a[0]))) if a and isinstance(a[0], JObject) else JArray("[B", []))
-    _add(SIG, "verify", "([B)Z", lambda a: 1 if (len(a) > 1 and isinstance(a[0], JObject) and hmac.compare_digest(_sig_tag(a[0]), _bytes_from(a[1]))) else 0)
+    def _sig_verify(a):
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_pad
+        if len(a) < 2 or not isinstance(a[0], JObject):
+            return 0
+        pub = _extract_crypto_key(a[0].fields.get("_key"), need_private=False)
+        if pub is None:
+            _raise_jca_g11("java.security.InvalidKeyException: Signature.verify requires a valid PublicKey")
+        if hasattr(pub, "public_key"):
+            pub = pub.public_key()
+        sig_bytes = _bytes_from(a[1])
+        if len(a) >= 4:
+            sig_bytes = sig_bytes[int(a[2]):int(a[2]) + int(a[3])]
+        kind, h = _sig_hash_and_kind(a[0].fields.get("_algo", "SHA256withRSA"))
+        msg = bytes(a[0].fields.get("_buf") or b"")
+        a[0].fields["_buf"] = bytearray()
+        try:
+            if kind == "ECDSA":
+                pub.verify(sig_bytes, msg, ec.ECDSA(h))
+            else:
+                pub.verify(sig_bytes, msg, asym_pad.PKCS1v15(), h)
+            return 1
+        except InvalidSignature:
+            return 0
+        except Exception:
+            return 0
 
-    # ---- 4. EncryptedSharedPreferences & MasterKey --------------------------
-    MKB = "Landroidx/security/crypto/MasterKey$Builder;"
+    _add(SIG, "sign", "()[B", _sig_sign)
+    _add(SIG, "verify", "([B)Z", _sig_verify)
+    _add(SIG, "verify", "([BII)Z", _sig_verify)
+
+    # ---- 4. EncryptedSharedPreferences & MasterKey (Schritt 4f: abgeklemmt -> APK-Tink-DEX laeuft) ----
     MK = "Landroidx/security/crypto/MasterKey;"
-    _add(MKB, "<init>", "(Landroid/content/Context;)V", lambda a: a[0].fields.update({"_alias": "_androidx_security_master_key_"}) if a else None)
-    _add(MKB, "<init>", "(Landroid/content/Context;Ljava/lang/String;)V", lambda a: a[0].fields.update({"_alias": _txt(a[2]) if len(a) > 2 else "mk"}) if a else None)
-    _add(MKB, "setKeyScheme", f"(Landroidx/security/crypto/MasterKey$KeyScheme;){MKB}", lambda a: a[0] if a else None)
-    _add(MKB, "build", f"(){MK}", lambda a: JObject(MK, {"_alias": a[0].fields.get("_alias", "mk") if a and isinstance(a[0], JObject) else "mk"}))
-    _add("Landroidx/security/crypto/MasterKeys;", "getOrCreate", "(Landroid/security/keystore/KeyGenParameterSpec;)Ljava/lang/String;", lambda a: JString("master_key"))
-
-    ESP = "Landroidx/security/crypto/EncryptedSharedPreferences;"
-    def _open_enc_prefs(name: str) -> JObject:
-        pname = f"enc:{name or 'secret_prefs'}"
-        stubs.__dict__.setdefault("_prefs_store", {}).setdefault(pname, {})
-        return JObject("Landroid/content/SharedPreferences;", {"__prefs_name": pname})
-
-    _add(ESP, "create", "(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;Landroidx/security/crypto/EncryptedSharedPreferences$PrefKeyEncryptionScheme;Landroidx/security/crypto/EncryptedSharedPreferences$PrefValueEncryptionScheme;)Landroid/content/SharedPreferences;",
-         lambda a: _open_enc_prefs(_txt(a[0]) if a else "secret_prefs"))
-    _add(ESP, "create", f"(Landroid/content/Context;Ljava/lang/String;{MK}Landroidx/security/crypto/EncryptedSharedPreferences$PrefKeyEncryptionScheme;Landroidx/security/crypto/EncryptedSharedPreferences$PrefValueEncryptionScheme;)Landroid/content/SharedPreferences;",
-         lambda a: _open_enc_prefs(_txt(a[1]) if len(a) > 1 else "secret_prefs"))
 
     # ---- 5. Google Play Billing & Integrity Seams ---------------------------
     BC = "Lcom/android/billingclient/api/BillingClient;"
@@ -227,7 +374,12 @@ def install_g11_stubs(stubs: Any) -> None:
     _add(BC, "newBuilder", f"(Landroid/content/Context;){BCB}", lambda a: JObject(BCB, {}))
     _add(BCB, "setListener", f"(Lcom/android/billingclient/api/PurchasesUpdatedListener;){BCB}", lambda a: (a[0].fields.__setitem__("_listener", a[1]), a[0])[1])
     _add(BCB, "enablePendingPurchases", f"(){BCB}", lambda a: a[0] if a else None)
-    _add(BCB, "build", f"(){BC}", lambda a: JObject(BC, {"_listener": a[0].fields.get("_listener") if a and isinstance(a[0], JObject) else None, "_ready": False}))
+    def _build_bc(a):
+        cli = JObject(BC, {"_listener": a[0].fields.get("_listener") if a and isinstance(a[0], JObject) else None, "_ready": False})
+        stubs.__dict__.setdefault("_billing_clients", []).append(cli)
+        return cli
+
+    _add(BCB, "build", f"(){BC}", _build_bc)
     _add(BC, "isReady", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_ready", True)) else 0)
 
     def _bc_start(a):

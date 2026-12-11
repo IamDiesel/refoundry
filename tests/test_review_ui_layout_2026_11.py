@@ -231,17 +231,10 @@ def test_u2_u3_mount_inphone_runtime_and_snapshot_render_source(tmp_path):
     t_rec = ViewTree()
     t_rec.set_root(shell_root)
 
-    called = []
-    cb = lambda: called.append(True)
-    mounted, lbl = mount_inphone_runtime_if_needed(t_rec, str(tmp_path), on_async_update=cb)
-    assert mounted is True
-    assert lbl == "Flutter"
-    assert t_rec.render_source == "reconstructed"
-    assert getattr(t_rec._flutter_ctrl, "on_async_update", None) is cb
-    assert getattr(t_rec._flutter_ctrl.browser, "on_async_update", None) is cb
-
-    snap_rec = build_ui_snapshot_dict(tree=t_rec)
-    assert snap_rec["render_source"] == "reconstructed"
+    mounted, lbl = mount_inphone_runtime_if_needed(t_rec, str(tmp_path), on_async_update=lambda: None)
+    assert mounted is False
+    assert lbl == ""
+    assert getattr(t_rec, "render_source", "executed") != "reconstructed"
 
     t_exec = ViewTree()
     r_exec = ViewNode("LinearLayout")
@@ -317,10 +310,10 @@ def test_displaytab_destroy_unsubscribes_and_render_caches_paint(monkeypatch):
         for i in range(40):
             r.add(ViewNode("TextView", vid=f"item_{i}", text=f"Item {i}"))
         t.set_root(r)
-        t.render_source = "reconstructed"
         tab.set_tree(t, vm="glass")
         assert len(calls) == 1
-        assert "[Rekonstruiert]" in str(tab.status.cget("text"))
+        assert "[Rekonstruiert]" not in str(tab.status.cget("text"))
+        assert "Views" in str(tab.status.cget("text"))
 
         # Wheel scroll + hover highlight must reuse cached paint_commands
         tab._on_wheel(types.SimpleNamespace(num=5, delta=-120))

@@ -20,7 +20,7 @@ DEFAULT_STATUS_H = 24
 DEFAULT_VIEW_H = DEFAULT_SCREEN_H - DEFAULT_STATUS_H
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DEFAULT_GLASS_OUT_DIR = os.path.join(_REPO_ROOT, "secrets", "probe", "out", "glass")
+DEFAULT_GLASS_OUT_DIR = os.path.join(_REPO_ROOT, "data", "debug_sync", "glass")
 
 
 def _clean_text(val: Any) -> str:
@@ -228,7 +228,10 @@ def build_ui_snapshot_dict(
         "toast_text": _clean_text(toast_text) if toast_text else None,
         "package": _clean_text(package),
         "source": str(source or "glass"),
-        "render_source": str(getattr(tree, "render_source", "executed") or "executed"),
+        "render_source": (
+            "none" if (tree is None or getattr(tree, "root", None) is None)
+            else str(getattr(tree, "render_source", "executed") or "executed")
+        ),
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "updated_epoch_ms": now_ms,
         "paint": paint,
@@ -239,12 +242,13 @@ def build_ui_snapshot_dict(
 
 
 def persist_live_ui_snapshot(snap: dict[str, Any], out_dir: Optional[str] = None) -> str:
-    """Schreibt `snap` atomar nach `<out_dir>/last_ui.json` und liefert den Dateipfad."""
+    """Schreibt `snap` (geschwärzt) atomar nach `<out_dir>/last_ui.json` und liefert den Dateipfad."""
+    from core.util.redactor import redact_obj
     target_dir = out_dir or DEFAULT_GLASS_OUT_DIR
     os.makedirs(target_dir, exist_ok=True)
     tmp_path = os.path.join(target_dir, "last_ui.json.tmp")
     dst_path = os.path.join(target_dir, "last_ui.json")
-    raw = json.dumps(snap, ensure_ascii=False, indent=1, default=str)
+    raw = json.dumps(redact_obj(snap), ensure_ascii=False, indent=1, default=str)
     raw = raw.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
     with open(tmp_path, "w", encoding="utf-8", errors="replace") as fh:
         fh.write(raw)

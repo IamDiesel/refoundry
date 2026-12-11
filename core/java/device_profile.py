@@ -9,7 +9,7 @@ die Deobfuskierung oder loesen die RASP aus. Werte kommen aus Defaults, Config o
 """
 from __future__ import annotations
 
-from core.java.objects import JString
+from core.java.objects import JArray, JString
 
 
 class DeviceProfile:
@@ -51,9 +51,17 @@ class DeviceProfile:
                 "MODEL": JString(v["model"]), "MANUFACTURER": JString(v["manufacturer"]),
                 "BRAND": JString(v["brand"]), "DEVICE": JString(v["device"]),
                 "PRODUCT": JString(v["product"]), "FINGERPRINT": JString(v["fingerprint"]),
+                "HARDWARE": JString("caiman"), "BOARD": JString("caiman"),
+                "TAGS": JString("release-keys"), "TYPE": JString("user"),
+                "ID": JString("AP1A.240405.002"), "DISPLAY": JString("AP1A.240405.002"),
+                "CPU_ABI": JString("arm64-v8a"), "CPU_ABI2": JString(""),
+                "SUPPORTED_ABIS": JArray("[Ljava/lang/String;", [JString("arm64-v8a")]),
+                "SUPPORTED_64_BIT_ABIS": JArray("[Ljava/lang/String;", [JString("arm64-v8a")]),
+                "SUPPORTED_32_BIT_ABIS": JArray("[Ljava/lang/String;", []),
             },
             "Landroid/os/Build$VERSION;": {
                 "SDK_INT": int(v["sdk_int"]), "RELEASE": JString(str(v["release"])),
+                "CODENAME": JString("REL"), "SDK": JString(str(v["sdk_int"])),
             },
         }
 

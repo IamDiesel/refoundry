@@ -6,7 +6,7 @@ geladen ist, die aktuellen Eingaben (Entry/Args/Budget/Preset/Relocs/aktiver
 Workflow) und das letzte Ergebnis. LEICHTES JSON-Buendel (kein schwerer
 Emu-Snapshot) -> schnell und text-diffbar.
 
-Ordner secrets/probe/out/studio/:
+Ordner data/debug_sync/studio/:
   session.json  — {lib, inputs{...}, seq, writer(gui|ki), ts}
   result.json   — letztes vereinheitlichtes Ergebnis (Workflow-Output / Sections)
   history/seq_<n>_<writer>/  — Sicherung vor jedem Ueberschreiben (letzte 20)

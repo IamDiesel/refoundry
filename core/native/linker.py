@@ -88,12 +88,20 @@ class LinkerSpace:
         return int(self.global_syms.get(name, 0) or 0)
 
     def format_proc_maps(self) -> str:
-        lines: List[str] = []
-        for mod in self.modules:
+        lines: List[str] = [
+            "5f00000000-5f00004000 r-xp 00000000 00:00 0 /system/bin/app_process64",
+            "5f10000000-5f10120000 r-xp 00000000 fd:00 1001 /system/lib64/libc.so",
+            "5f10200000-5f10240000 r-xp 00000000 fd:00 1002 /system/lib64/libdl.so",
+            "5f10300000-5f10900000 r-xp 00000000 fd:00 1003 /system/lib64/libart.so",
+        ]
+        for idx_m, mod in enumerate(self.modules, 1):
             label = mod.path or (f"/data/app/lib/arm64/{mod.name}" if mod.name else "/data/local/tmp/lib.so")
+            off_acc = 0
             for start, end, perms in mod.segments:
-                lines.append(f"{start:012x}-{end:012x} {perms} 00000000 00:00 0 {label}")
+                lines.append(f"{start:012x}-{end:012x} {perms} {off_acc:08x} fd:01 {2000 + idx_m} {label}")
+                off_acc += max(0, end - start)
         lines.append("6100000000-6101000000 rw-p 00000000 00:00 0 [anon:libc_malloc]")
+        lines.append("7fffeff000-7ffff00000 r-xp 00000000 00:00 0 [vdso]")
         lines.append("7ffff00000-7ffffff000 rw-p 00000000 00:00 0 [stack]")
         return "\n".join(lines) + "\n"
 
@@ -157,12 +165,33 @@ class LinkerSpace:
         if ffi is not None:
             install_libc_stubs(eng, ffi)
             try:
+                from core.native.gles_host_bridge import install_gles_host_stubs
+                install_gles_host_stubs(eng, ffi, stubs=getattr(eng, "_stubs", None))
+            except Exception:
+                pass
+            try:
+                from core.native.vulkan_host_bridge import install_vulkan_host_stubs
+                install_vulkan_host_stubs(eng, ffi, stubs=getattr(eng, "_stubs", None))
+            except Exception:
+                pass
+            try:
+                from core.native.ndk_android_stubs import install_ndk_android_stubs
+                install_ndk_android_stubs(eng, ffi, stubs=getattr(eng, "_stubs", None))
+            except Exception:
+                pass
+            try:
                 w = ffi.wire_imports(
                     eng, image, load_bias=bias, symbol_resolver=self.resolve_symbol
                 )
                 wired = int(w.get("count", 0)) if isinstance(w, dict) else 0
             except Exception:
                 wired = 0
+            if (getattr(eng, "backend", None) or getattr(eng, "backend_name", "")) == "unicorn":
+                try:
+                    from core.native.libc_stubs import install_unicorn_leaf_trampolines
+                    install_unicorn_leaf_trampolines(eng, ffi)
+                except Exception:
+                    pass
 
         segs_out: List[Tuple[int, int, str]] = []
         raw_segs = getattr(image, "segments", None) or []

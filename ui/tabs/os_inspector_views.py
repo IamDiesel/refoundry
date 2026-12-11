@@ -212,6 +212,12 @@ class OsInspectorViews:
     def _v_time(self, parent):
         f = ttk.Frame(parent)
         lbl = ttk.Label(f, text="virtuelle Uhr —"); lbl.pack(side="top", anchor="w")
+        def _upd_time():
+            snap = getattr(self.model, "snapshot", None) or {}
+            clk = snap.get("clock_ns") or snap.get("clock_ms")
+            adv = (getattr(self.model, "config_delta", None) or {}).get("clock_advance_ns")
+            lbl.config(text=f"virtuelle Uhr: {clk if clk is not None else 'aktiv'}  (+delta={adv or 0} ns)")
+        self._bind_refresh("time", _upd_time)
         row = ttk.Frame(f); row.pack(side="top", fill="x")
         ttk.Label(row, text="advance (ns):").pack(side="left")
         v = tk.StringVar(value="1000000")
@@ -264,7 +270,7 @@ class OsInspectorViews:
     # ---- Mensch <-> KI (G-OS-5) -------------------------------------------
     def _os_folder(self):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        return os.path.join(root, "secrets", "probe", "out", "os")
+        return os.path.join(root, "data", "debug_sync", "os")
 
     def _v_collab(self, parent):
         f = ttk.Frame(parent)

@@ -27,14 +27,37 @@ from core.java.deviation_journal import DebugStop, DeviationJournal
 from core.java.objects import JString, JObject, JArray, default_for
 
 _U32 = (1 << 32) - 1
+_SENTINEL = object()
+
+
+def _coerce_int(x) -> int:
+    if type(x) is int:
+        return x
+    if x is None:
+        return 0
+    if isinstance(x, JObject):
+        for k in ("value", "$val", "v"):
+            if k in x.fields:
+                v = x.fields[k]
+                if isinstance(v, (int, float, bool)):
+                    return int(v)
+        return 0
+    try:
+        return int(x)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _i32(x: int) -> int:
+    if type(x) is not int:
+        x = _coerce_int(x)
     x &= _U32
     return x - (1 << 32) if x >= (1 << 31) else x
 
 
 def _u32(x: int) -> int:
+    if type(x) is not int:
+        x = _coerce_int(x)
     return x & _U32
 
 
@@ -60,6 +83,54 @@ def _norm_cls_dotted(raw) -> str:
     if s.startswith("L") and s.endswith(";"):
         return s[1:-1].replace("/", ".")
     return s.replace("/", ".")
+
+
+_VALID_PRIMITIVE_NAMES = frozenset({
+    "boolean", "byte", "short", "char", "int", "long", "float", "double", "void",
+    "Z", "B", "S", "C", "I", "J", "F", "D", "V",
+})
+_INVALID_CLASS_CHARS = frozenset(" \t\r\n;[](){}=,:*?!@#%^&+~`'\"\\<>|")
+
+
+def is_valid_class_identifier(raw) -> bool:
+    """Prueft, ob *raw* ein syntaktisch gueltiger Java-/Dalvik-Klassenbezeichner ist."""
+    if not isinstance(raw, str):
+        return False
+    s = raw.strip()
+    if not s or s != raw:
+        return False
+    for ch in s:
+        o = ord(ch)
+        if o < 32 or o == 127 or o == 0xFFFD or (0xD800 <= o <= 0xDFFF):
+            return False
+    if s in _VALID_PRIMITIVE_NAMES:
+        return True
+    if s.startswith("["):
+        inner = s.lstrip("[")
+        if not inner:
+            return False
+        if len(inner) == 1:
+            return inner in "ZBSCIFDJ"
+        if not (inner.startswith("L") and inner.endswith(";")):
+            return False
+        body = inner[1:-1]
+    elif s.startswith("L") and s.endswith(";"):
+        body = s[1:-1]
+    elif ";" in s or "[" in s or (s.startswith("L") and "/" in s):
+        return False
+    else:
+        body = s
+    if not body:
+        return False
+    if body.startswith((".", "/")) or body.endswith((".", "/")):
+        return False
+    if ".." in body or "//" in body or "./" in body or "/." in body:
+        return False
+    for ch in body:
+        if ch in _INVALID_CLASS_CHARS:
+            return False
+    segs = body.replace("/", ".").split(".")
+    return all(bool(seg) for seg in segs)
 
 
 def _eq(a, b) -> bool:
@@ -95,12 +166,12 @@ _BIN = {
     "mul": lambda a, b: _i32(a) * _i32(b),
     "div": _idiv,
     "rem": _irem,
-    "and": lambda a, b: a & b,
-    "or": lambda a, b: a | b,
-    "xor": lambda a, b: a ^ b,
-    "shl": lambda a, b: _i32(a) << (b & 31),
-    "shr": lambda a, b: _i32(a) >> (b & 31),
-    "ushr": lambda a, b: (a & _U32) >> (b & 31),
+    "and": lambda a, b: _i32(a) & _i32(b),
+    "or": lambda a, b: _i32(a) | _i32(b),
+    "xor": lambda a, b: _i32(a) ^ _i32(b),
+    "shl": lambda a, b: _i32(a) << (_i32(b) & 31),
+    "shr": lambda a, b: _i32(a) >> (_i32(b) & 31),
+    "ushr": lambda a, b: _u32(a) >> (_i32(b) & 31),
 }
 
 import math as _math
@@ -147,11 +218,15 @@ _ARRAY_OOM_LIMIT = 64_000_000   # groessere Allokation -> OutOfMemoryError (stat
 
 
 def _i64(x):
+    if type(x) is not int:
+        x = _coerce_int(x)
     x &= _L
     return x - (1 << 64) if x & (1 << 63) else x
 
 
 def _u64(x):
+    if type(x) is not int:
+        x = _coerce_int(x)
     return x & _L
 
 
@@ -174,9 +249,10 @@ def _lrem(a, b):
 _LBIN = {
     "add": lambda a, b: _i64(a) + _i64(b), "sub": lambda a, b: _i64(a) - _i64(b),
     "mul": lambda a, b: _i64(a) * _i64(b), "div": _ldiv, "rem": _lrem,
-    "and": lambda a, b: a & b, "or": lambda a, b: a | b, "xor": lambda a, b: a ^ b,
-    "shl": lambda a, b: _i64(a) << (b & 63), "shr": lambda a, b: _i64(a) >> (b & 63),
-    "ushr": lambda a, b: (a & _L) >> (b & 63),
+    "and": lambda a, b: _i64(a) & _i64(b), "or": lambda a, b: _i64(a) | _i64(b),
+    "xor": lambda a, b: _i64(a) ^ _i64(b),
+    "shl": lambda a, b: _i64(a) << (_i32(b) & 63), "shr": lambda a, b: _i64(a) >> (_i32(b) & 63),
+    "ushr": lambda a, b: _u64(a) >> (_i32(b) & 63),
 }
 
 
@@ -231,6 +307,14 @@ _JDK_THROWABLE_SUPER = {
     "Ljava/io/FileNotFoundException;": "Ljava/io/IOException;",
     "Ljava/io/UnsupportedEncodingException;": "Ljava/io/IOException;",
     "Ljava/io/InterruptedIOException;": "Ljava/io/IOException;",
+    "Ljava/net/SocketException;": "Ljava/io/IOException;",
+    "Ljava/net/ConnectException;": "Ljava/net/SocketException;",
+    "Ljava/net/BindException;": "Ljava/net/SocketException;",
+    "Ljava/net/SocketTimeoutException;": "Ljava/io/InterruptedIOException;",
+    "Ljava/net/UnknownHostException;": "Ljava/io/IOException;",
+    "Ljava/net/ProtocolException;": "Ljava/io/IOException;",
+    "Ljavax/net/ssl/SSLException;": "Ljava/io/IOException;",
+    "Ljavax/net/ssl/SSLHandshakeException;": "Ljavax/net/ssl/SSLException;",
     "Ljava/lang/InterruptedException;": "Ljava/lang/Exception;",
     "Ljava/lang/CloneNotSupportedException;": "Ljava/lang/Exception;",
     "Ljava/lang/ReflectiveOperationException;": "Ljava/lang/Exception;",
@@ -239,6 +323,7 @@ _JDK_THROWABLE_SUPER = {
     "Ljava/lang/IllegalAccessException;": "Ljava/lang/ReflectiveOperationException;",
     "Ljava/lang/InstantiationException;": "Ljava/lang/ReflectiveOperationException;",
     "Ljava/lang/LinkageError;": "Ljava/lang/Error;",
+    "Ljava/lang/UnsatisfiedLinkError;": "Ljava/lang/LinkageError;",
     "Ljava/lang/NoClassDefFoundError;": "Ljava/lang/LinkageError;",
     "Ljava/lang/ExceptionInInitializerError;": "Ljava/lang/LinkageError;",
     "Ljava/lang/VirtualMachineError;": "Ljava/lang/Error;",
@@ -263,6 +348,8 @@ _EXC_MSG_MAP = (
     ("IllegalState", "Ljava/lang/IllegalStateException;"),
     ("IllegalArgument", "Ljava/lang/IllegalArgumentException;"),
     ("NumberFormat", "Ljava/lang/NumberFormatException;"),
+    ("ClassNotFoundException", "Ljava/lang/ClassNotFoundException;"),
+    ("UnsatisfiedLinkError", "Ljava/lang/UnsatisfiedLinkError;"),
 )
 
 
@@ -296,9 +383,13 @@ class DalvikUnknownOpcode(Exception):
 
 class MethodDef:
     """Registrierte Dalvik-Methode: Tupel-IR + Registerzahl + Parameter-Platzierung."""
-    __slots__ = ("cls", "name", "sig", "nregs", "nargs", "insns", "static", "handlers")
+    __slots__ = (
+        "cls", "name", "sig", "nregs", "nargs", "insns", "static",
+        "handlers", "is_native", "annotations", "param_annotations", "generic_signature",
+    )
 
-    def __init__(self, cls, name, sig, insns, nregs, nargs, static=False, handlers=None):
+    def __init__(self, cls, name, sig, insns, nregs, nargs, static=False, handlers=None, is_native=False,
+                 annotations=None, param_annotations=None, generic_signature=None):
         self.cls = cls
         self.name = name
         self.sig = sig
@@ -307,6 +398,10 @@ class MethodDef:
         self.nargs = int(nargs)
         self.static = bool(static)
         self.handlers = list(handlers or [])   # [(start_pc,end_pc,exc_type|None,handler_pc)]
+        self.is_native = bool(is_native)
+        self.annotations = list(annotations or ())
+        self.param_annotations = [list(pa or ()) for pa in (param_annotations or ())]
+        self.generic_signature = generic_signature
 
     @property
     def param_base(self) -> int:
@@ -327,6 +422,84 @@ class Frame:
         self.exc = None
 
 
+class _HookAllowSet(set):
+    """Set mit sofortiger Benachrichtigung an DalvikVM._sync_allowed_hook_prefixes()."""
+
+    def __init__(self, items=(), on_change=None):
+        super().__init__(str(x).strip() for x in (items or ()) if str(x).strip())
+        self._on_change = on_change
+
+    def _notify(self):
+        if callable(self._on_change):
+            self._on_change()
+
+    def add(self, elem):
+        super().add(str(elem).strip())
+        self._notify()
+
+    def discard(self, elem):
+        super().discard(elem)
+        self._notify()
+
+    def remove(self, elem):
+        super().remove(elem)
+        self._notify()
+
+    def clear(self):
+        super().clear()
+        self._notify()
+
+    def update(self, *others):
+        for o in others:
+            super().update(str(x).strip() for x in (o or ()) if str(x).strip())
+        self._notify()
+
+
+_OP_CODE = {
+    "nop": 1,
+    "const": 2, "const/4": 2, "const/16": 2, "const/high16": 2,
+    "const-wide": 2, "const-wide/16": 2, "const-wide/32": 2, "const-wide/high16": 2,
+    "const-string": 3, "const-string/jumbo": 3,
+    "const-class": 4,
+    "move": 5, "move/from16": 5, "move/16": 5,
+    "move-object": 5, "move-object/from16": 5, "move-object/16": 5,
+    "move-wide": 5, "move-wide/from16": 5,
+    "move-result": 6, "move-result-object": 6, "move-result-wide": 6,
+    "move-exception": 7,
+    "return": 8,
+    "return-wide": 9,
+    "return-object": 10,
+    "return-void": 11,
+    "if-eq": 12, "if-ne": 12, "if-lt": 12, "if-ge": 12, "if-gt": 12, "if-le": 12,
+    "if-eqz": 13, "if-nez": 13, "if-ltz": 13, "if-gez": 13, "if-gtz": 13, "if-lez": 13,
+    "goto": 14, "goto/16": 14, "goto/32": 14,
+    "new-instance": 15,
+    "iget": 16, "iget-wide": 16, "iget-boolean": 16, "iget-byte": 16, "iget-char": 16, "iget-short": 16,
+    "iget-object": 17,
+    "iput": 18, "iput-wide": 18, "iput-object": 18, "iput-boolean": 18, "iput-byte": 18, "iput-char": 18, "iput-short": 18,
+    "sget": 19, "sget-wide": 19, "sget-object": 19, "sget-boolean": 19, "sget-byte": 19, "sget-char": 19, "sget-short": 19,
+    "sput": 20, "sput-wide": 20, "sput-object": 20, "sput-boolean": 20, "sput-byte": 20, "sput-char": 20, "sput-short": 20,
+    "invoke-static": 21, "invoke-direct": 21, "invoke-virtual": 21, "invoke-super": 21, "invoke-interface": 21,
+    "invoke-static/range": 21, "invoke-direct/range": 21, "invoke-virtual/range": 21, "invoke-super/range": 21, "invoke-interface/range": 21,
+    "invoke-polymorphic": 21, "invoke-polymorphic/range": 21, "invoke-custom": 21, "invoke-custom/range": 21,
+    "array-length": 22,
+    "aget": 23, "aget-wide": 23, "aget-object": 23,
+    "aget-byte": 24, "aget-short": 25, "aget-char": 26, "aget-boolean": 27,
+    "aput": 28, "aput-wide": 28, "aput-object": 28,
+    "aput-byte": 29, "aput-short": 30, "aput-char": 30, "aput-boolean": 31,
+    "new-array": 32,
+    "instance-of": 33,
+    "check-cast": 34,
+    "throw": 35,
+    "filled-new-array": 36,
+    "fill-array-data": 37,
+    "packed-switch": 38,
+    "sparse-switch": 39,
+    "cmp-long": 40, "cmpl-float": 40, "cmpg-float": 40, "cmpl-double": 40, "cmpg-double": 40,
+    "const-method-handle": 41, "const-method-type": 41,
+}
+
+
 class DalvikVM:
     """Register-VM-Kern.
 
@@ -344,8 +517,12 @@ class DalvikVM:
         self.missing = []
         self._missing_idx = {}
         self.deviations = DeviationJournal()
-        self.method_overrides = {}     # AP1.3: (cls,name,sig)->Wert/Callable: Smali umgehen (Glass-Box-Override)
-        self._method_hooks = []        # Generische Prefixes/Interfaces vor Smali-Resolution (z.B. Compose-UI-Bruecke)
+        self.method_overrides = {}     # Systemische Overrides (z.B. SoLoader; unterliegen Schranke)
+        self.user_method_overrides = {}  # Manuelle Debugger-/Aktionspunkt-Overrides (greifen immer)
+        self._method_hooks = []        # Generische Prefixes/Interfaces (durch Hook-Schranke gefiltert)
+        self.hook_gate_enabled = False
+        self._allowed_hook_packages = _HookAllowSet(on_change=self._sync_allowed_hook_prefixes)
+        self._allowed_hook_prefixes = ()
         self.max_depth = int(max_depth)
         self._depth = 0
         self._frames = []   # aktiver Call-Stack (fuer lenient vs. .catch-Vorrang)
@@ -355,6 +532,7 @@ class DalvikVM:
         self.wall_deadline = None # optionaler time.monotonic()-Deadline fuer bounded run
         self.steps = 0            # ausgefuehrte Instruktionen gesamt (fuer Budget + Report)
         self.last_method = None   # zuletzt betretene Methode (cls,name,sig) -- "wo gestoppt"
+        self._stop_site_info = None  # (cls, name, sig, pc) der innersten abbrechenden Methode
         self.lenient = False      # Tolerant: Fehler in AUFGERUFENEN Methoden abfangen -> null
         self.lenient_errors = []  # abgefangene Aufruf-Fehler (cls,name,sig,error)
         self._clinit_done = set() # Klassen, deren <clinit> lief (Dalvik: Init bei Erstnutzung)
@@ -371,6 +549,198 @@ class DalvikVM:
         self._iface_cache = {}
         self._subclass_cache = {}
         self._class_kind_cache = {}
+        self._resolve_cache = {}
+        self._apk_class_cache = {}
+        self._apk_decl_cache = {}
+        self._class_ann_cache = {}
+        self._pkg_hook_cache = {}
+        self._registered_classes = set()
+        self.hook_hits_by_pkg = {}
+
+    @property
+    def allowed_hook_packages(self):
+        return self._allowed_hook_packages
+
+    @allowed_hook_packages.setter
+    def allowed_hook_packages(self, val):
+        self._allowed_hook_packages = _HookAllowSet(val or (), on_change=self._sync_allowed_hook_prefixes)
+        self._sync_allowed_hook_prefixes()
+
+    def _sync_allowed_hook_prefixes(self):
+        raw = sorted({str(p).strip() for p in (self._allowed_hook_packages or ()) if str(p).strip()})
+        self._allowed_hook_prefixes = tuple(raw)
+        self._pkg_hook_cache = {}
+
+    def _is_pkg_hook_allowed(self, def_cls: Optional[str]) -> bool:
+        prefixes = self._allowed_hook_prefixes
+        if not prefixes or not def_cls:
+            return False
+        cached = self._pkg_hook_cache.get(def_cls)
+        if cached is not None:
+            return cached
+        dc = str(def_cls)
+        res = False
+        for p in prefixes:
+            if dc.startswith(p) or dc == p:
+                res = True
+                break
+        if not res:
+            res = self.pkg_prefix_for_class(dc) in prefixes
+        self._pkg_hook_cache[def_cls] = res
+        return res
+
+    def _record_allowed_hook_intercept(self, def_cls: str, name: str, sig: str) -> str:
+        pkg = self.pkg_prefix_for_class(def_cls)
+        self.hook_hits_by_pkg[pkg] = self.hook_hits_by_pkg.get(pkg, 0) + 1
+        self.deviations.record("hook_intercept", f"{def_cls}->{name}{sig}", detail=pkg, step=self.steps)
+        return pkg
+
+    def _is_apk_class(self, cls_desc: Optional[str]) -> bool:
+        if not cls_desc or not (isinstance(cls_desc, str) and cls_desc.startswith("L") and cls_desc.endswith(";")):
+            return False
+        self._sync_type_caches()
+        cached = self._apk_class_cache.get(cls_desc)
+        if cached is not None:
+            return cached
+        self._lazy_class(cls_desc)
+        found = cls_desc in self._registered_classes
+        if not found and self.class_provider is not None:
+            prov = self.class_provider
+            if hasattr(prov, "has_class"):
+                try:
+                    found = bool(prov.has_class(cls_desc))
+                except Exception:
+                    found = False
+            elif hasattr(prov, "get_source"):
+                try:
+                    found = prov.get_source(cls_desc) is not None
+                except Exception:
+                    found = False
+            if not found and hasattr(prov, "get_super"):
+                try:
+                    found = prov.get_super(cls_desc) is not None
+                except Exception:
+                    found = False
+        if not found:
+            rt_loader = getattr(self.runtime, "loader", None)
+            if rt_loader is not None and hasattr(rt_loader, "has_class"):
+                try:
+                    found = bool(rt_loader.has_class(cls_desc))
+                except Exception:
+                    found = False
+        if not found:
+            for dyn_dcl in self._iter_dynamic_dcls():
+                try:
+                    if (hasattr(dyn_dcl, "has_class") and dyn_dcl.has_class(cls_desc)) or (
+                        cls_desc in getattr(dyn_dcl, "classes", {})
+                    ):
+                        found = True
+                        break
+                except Exception:
+                    pass
+        if len(self._apk_class_cache) >= 32768:
+            self._apk_class_cache.clear()
+        self._apk_class_cache[cls_desc] = bool(found)
+        return bool(found)
+
+    def _find_apk_abstract_declarer(self, rcls, cls, name, sig, recv=None) -> Optional[str]:
+        if isinstance(recv, JObject):
+            if "$proxy_handler" in recv.fields or "$ann_values" in recv.fields:
+                return None
+            if "$retrofit_routes" in recv.fields:
+                return "Lretrofit2/Retrofit;"
+            if "_db_obj" in recv.fields and "RoomDatabase" not in str(recv.cls):
+                return "Landroidx/room/RoomDatabase;"
+        self._sync_type_caches()
+        key = (rcls, cls, name, sig)
+        cached = self._apk_decl_cache.get(key, _SENTINEL)
+        if cached is not _SENTINEL:
+            return cached
+        chain: list[str] = []
+        seen: set[str] = set()
+        for start in (rcls, cls):
+            cur = start
+            for _ in range(64):
+                if not cur or cur in seen:
+                    break
+                seen.add(cur)
+                chain.append(cur)
+                if cur == "Ljava/lang/Object;":
+                    break
+                cur = self._superclass(cur)
+        ifaces_queue = list(chain)
+        for cur in ifaces_queue:
+            for iface in self._interfaces(cur):
+                if iface and iface not in seen:
+                    seen.add(iface)
+                    chain.append(iface)
+                    ifaces_queue.append(iface)
+
+        decl = None
+        prov = self.class_provider
+        for want in chain:
+            if not self._is_apk_class(want):
+                continue
+            md_raw = self.registry.get((want, name, sig))
+            if md_raw is not None:
+                decl = want
+                break
+            if prov is not None and hasattr(prov, "get_declared_methods_meta"):
+                try:
+                    meta = prov.get_declared_methods_meta(want) or {}
+                    if (name, sig) in meta:
+                        decl = want
+                        break
+                except Exception:
+                    pass
+            elif prov is not None and hasattr(prov, "get_source"):
+                try:
+                    src = prov.get_source(want) or ""
+                    if f"{name}{sig}" in src:
+                        decl = want
+                        break
+                except Exception:
+                    pass
+        if len(self._apk_decl_cache) >= 65536:
+            self._apk_decl_cache.clear()
+        self._apk_decl_cache[key] = decl
+        return decl
+
+    @staticmethod
+    def pkg_prefix_for_class(cls_desc: Optional[str]) -> str:
+        c = str(cls_desc or "").strip()
+        if not (c.startswith("L") and "/" in c):
+            return c or "<unknown>"
+        parts = c[1:].split("/")[:-1]
+        if not parts:
+            return c
+        if parts[0] in ("okhttp3", "retrofit2", "coil", "okio", "rx", "timber", "butterknife"):
+            return f"L{parts[0]}/"
+        if parts[0] == "androidx" and len(parts) >= 2:
+            if parts[1] == "compose" and len(parts) >= 2:
+                return "Landroidx/compose/"
+            return f"Landroidx/{parts[1]}/"
+        if parts[0] == "kotlinx" and len(parts) >= 2:
+            return f"Lkotlinx/{parts[1]}/"
+        if parts[0] == "io" and len(parts) >= 2:
+            return f"Lio/{parts[1]}/"
+        if len(parts) >= 3 and parts[0] in ("com", "org", "net", "de"):
+            if parts[1] in ("squareup", "facebook", "google", "bumptech", "fasterxml", "reactivex", "airbnb", "jakewharton"):
+                return "L" + "/".join(parts[:3]) + "/"
+            return "L" + "/".join(parts[:2]) + "/"
+        return "L" + "/".join(parts[:2]) + "/"
+
+    def _record_hook_hit_stat(self, rcls, cls, name, sig):
+        def_cls = cls or rcls
+        try:
+            md = self._resolve_method(rcls, cls, name, sig)
+            if md is not None and getattr(md, "cls", None):
+                def_cls = md.cls
+        except Exception:
+            pass
+        pkg = self.pkg_prefix_for_class(def_cls)
+        self.hook_hits_by_pkg[pkg] = self.hook_hits_by_pkg.get(pkg, 0) + 1
+        return pkg
 
     def _sync_type_caches(self):
         """Leert abgeleitete Typ-/Hierarchie-Caches bei Wechsel von Provider, Patches oder Loader."""
@@ -394,10 +764,40 @@ class DalvikVM:
             self._iface_cache.clear()
             self._subclass_cache.clear()
             self._class_kind_cache.clear()
+            self._resolve_cache.clear()
+            self._apk_class_cache.clear()
+            self._apk_decl_cache.clear()
+            self._class_ann_cache.clear()
+
+    def _class_annotations(self, desc: str) -> dict:
+        if not desc:
+            return {"annotations": [], "generic_signature": None, "annotation_defaults": {}}
+        self._sync_type_caches()
+        cached = self._class_ann_cache.get(desc)
+        if cached is not None:
+            return cached
+        meta = {"annotations": [], "generic_signature": None, "annotation_defaults": {}}
+        prov = self.class_provider
+        if prov is not None and hasattr(prov, "get_class_annotations"):
+            try:
+                res = prov.get_class_annotations(desc)
+                if isinstance(res, dict):
+                    meta = res
+            except Exception:
+                pass
+        self._class_ann_cache[desc] = meta
+        return meta
 
     def intern_class(self, desc_or_name):
         """Liefert ein normalisiertes Class-Singleton fuer Identitaetsvergleiche (if-eq Class)."""
         raw = str(desc_or_name or "")
+        if not is_valid_class_identifier(raw) and getattr(self, "deviations", None) is not None:
+            self.deviations.record(
+                "invalid_class_identifier",
+                self._current_site_str(),
+                detail=repr(desc_or_name),
+                step=self.steps,
+            )
         dotted = _norm_cls_dotted(raw)
         cached = self._class_cache.get(dotted)
         if cached is None:
@@ -407,19 +807,34 @@ class DalvikVM:
         return cached
 
     # ---- Registrierung / Einstieg -----------------------------------------
-    def register_method(self, cls, name, sig, insns, nregs, nargs, static=False) -> MethodDef:
-        md = MethodDef(cls, name, sig, insns, nregs, nargs, static)
+    def register_method(self, cls, name, sig, insns, nregs, nargs, static=False, is_native=False, handlers=None,
+                        annotations=None, param_annotations=None, generic_signature=None) -> MethodDef:
+        md = MethodDef(cls, name, sig, insns, nregs, nargs, static, handlers=handlers, is_native=is_native,
+                       annotations=annotations, param_annotations=param_annotations,
+                       generic_signature=generic_signature)
         self.registry[(cls, name, sig)] = md
+        self._registered_classes.add(cls)
         self._class_kind_cache.pop(cls, None)
+        self._apk_class_cache.pop(cls, None)
+        if self._apk_decl_cache:
+            self._apk_decl_cache.clear()
         if self._subclass_cache:
             self._subclass_cache.clear()
+        if self._resolve_cache:
+            self._resolve_cache.clear()
         return md
 
     def register(self, md: MethodDef) -> MethodDef:
         self.registry[(md.cls, md.name, md.sig)] = md
+        self._registered_classes.add(md.cls)
         self._class_kind_cache.pop(md.cls, None)
+        self._apk_class_cache.pop(md.cls, None)
+        if self._apk_decl_cache:
+            self._apk_decl_cache.clear()
         if self._subclass_cache:
             self._subclass_cache.clear()
+        if self._resolve_cache:
+            self._resolve_cache.clear()
         return md
 
     def run_method(self, insns, nregs: int, args=()):
@@ -428,15 +843,27 @@ class DalvikVM:
 
     def invoke(self, cls, name, sig, args=()):
         """Registrierte Methode aufrufen (Argumente in die Parameter-Register nach Smali-Konvention)."""
-        md = self.registry.get((cls, name, sig))
+        rcls = getattr(args[0], "cls", None) or cls if (args and isinstance(args[0], JObject)) else cls
+        md = self._resolve_method(rcls, cls, name, sig)
         if md is None:
-            self._lazy_class(cls)
             md = self.registry.get((cls, name, sig))
-        if md is None and args and isinstance(args[0], JObject):
-            rcls = getattr(args[0], "cls", None) or cls
-            md = self._resolve_method(rcls, cls, name, sig)
+            if md is None:
+                self._lazy_class(cls)
+                md = self.registry.get((cls, name, sig))
         if md is None:
             raise KeyError(f"Methode nicht registriert: {cls}->{name}{sig}")
+        if md.static:
+            self._maybe_clinit_apk(md.cls)
+        if md.is_native and self.runtime is not None and hasattr(self.runtime, "resolve_invoke"):
+            handled, ret = self.runtime.resolve_invoke(md.cls, name, sig, list(args), md.static)
+            if handled:
+                return ret
+            if getattr(self, "deviations", None) is not None:
+                self.deviations.record(
+                    "unbound_native", f"{md.cls}->{name}{sig}",
+                    detail=f"caller={self._current_site_str()} rcls={cls}", step=self.steps,
+                )
+            self._raise_unsatisfied_link(md.cls, name, sig)
         return self._run_mdef(md, self._slots_from_logical(sig, md.static, list(args)))
 
     def invoke_virtual(self, obj, name, sig, args=()):
@@ -452,19 +879,59 @@ class DalvikVM:
             logical = [obj] + raw
         else:
             logical = raw
-        if self._method_hooks:
-            for _hk in list(self._method_hooks):
-                handled_h, ret_h = _hk(rcls, rcls, name, sig, logical, False, self)
-                if handled_h:
-                    return ret_h
-        md = self._resolve_method(rcls, rcls, name, sig)
+        if self.user_method_overrides:
+            uov = self.user_method_overrides.get((rcls, name, sig))
+            if uov is not None:
+                return uov(logical) if callable(uov) else uov
+        if not self.hook_gate_enabled:
+            if self._method_hooks:
+                for _hk in list(self._method_hooks):
+                    handled_h, ret_h = _hk(rcls, rcls, name, sig, logical, False, self)
+                    if handled_h:
+                        self._record_hook_hit_stat(rcls, rcls, name, sig)
+                        return ret_h
+            md = self._resolve_method(rcls, rcls, name, sig)
+        else:
+            md = self._resolve_method(rcls, rcls, name, sig)
+            if md is not None:
+                if self._allowed_hook_prefixes and self._is_pkg_hook_allowed(md.cls):
+                    if self._method_hooks:
+                        for _hk in list(self._method_hooks):
+                            handled_h, ret_h = _hk(rcls, rcls, name, sig, logical, False, self)
+                            if handled_h:
+                                self._record_allowed_hook_intercept(md.cls, name, sig)
+                                return ret_h
+            else:
+                apk_decl = self._find_apk_abstract_declarer(rcls, rcls, name, sig, recv=obj)
+                if apk_decl is not None:
+                    if self._allowed_hook_prefixes and self._is_pkg_hook_allowed(apk_decl) and self._method_hooks:
+                        for _hk in list(self._method_hooks):
+                            handled_h, ret_h = _hk(rcls, rcls, name, sig, logical, False, self)
+                            if handled_h:
+                                self._record_allowed_hook_intercept(apk_decl, name, sig)
+                                return ret_h
+                elif self._method_hooks:
+                    for _hk in list(self._method_hooks):
+                        handled_h, ret_h = _hk(rcls, rcls, name, sig, logical, False, self)
+                        if handled_h:
+                            return ret_h
         if md is not None:
             return self._run_mdef(md, self._slots_from_logical(sig, md.static, logical))
+        wants = self._build_wants(rcls, rcls)
         if self.runtime is not None:
-            wants = self._build_wants(rcls, rcls)
             handled, ret = self._resolve_runtime_invoke(wants, rcls, rcls, name, sig, logical, False)
             if handled:
                 return ret
+        apk_nat_cls = self._is_apk_native_method(wants, name, sig)
+        if apk_nat_cls is not None:
+            if getattr(self, "deviations", None) is not None:
+                self.deviations.record(
+                    "unbound_native",
+                    f"{apk_nat_cls}->{name}{sig}",
+                    detail=f"caller={self._current_site_str()} rcls={rcls}",
+                    step=self.steps,
+                )
+            self._raise_unsatisfied_link(apk_nat_cls, name, sig)
         return None
 
     # ---- Klasseninitialisierung (Dalvik: <clinit> bei Erstnutzung) --------
@@ -475,27 +942,59 @@ class DalvikVM:
         Re-Entrancy: die Klasse gilt als initialisiert, sobald der Lauf BEGINNT."""
         if cls is None or cls in self._clinit_done:
             return
-        key = (cls, "<clinit>", "()V")
-        md = self.registry.get(key)
-        if md is None and self.class_provider is not None:
-            try:
-                prov = self.class_provider.get_class(cls)
-            except Exception:
-                prov = None
-            if prov:
-                for pm in prov:
-                    self.registry.setdefault((pm.cls, pm.name, pm.sig), pm)
-                md = self.registry.get(key)
-        self._clinit_done.add(cls)   # VOR dem Lauf markieren (<clinit> darf eigene Statics setzen)
-        self._seed_field_defaults(cls)
-        if md is None:
+        active = getattr(self, "_clinit_active", None)
+        if active is None:
+            active = set()
+            self._clinit_active = active
+        if cls in active:
             return
+        active.add(cls)
         try:
-            self._run_mdef(md, [])
-        except Exception as e:
-            if isinstance(e, (VmBudgetExceeded, DalvikUnknownOpcode, DebugStop)):
-                raise
-            self._clinit_errors.append({"cls": cls, "error": repr(e)})
+            # JVMS §5.5: Superklasse vor Subklasse initialisieren
+            sup = self._superclass(cls)
+            if sup and sup != cls and not sup.startswith(("Ljava/", "Landroid/", "Ljavax/", "Ldalvik/", "Lsun/", "[")):
+                self._ensure_class_init(sup)
+            key = (cls, "<clinit>", "()V")
+            md = self.registry.get(key)
+            if md is None and self.class_provider is not None:
+                try:
+                    prov = self.class_provider.get_class(cls)
+                except Exception:
+                    prov = None
+                if prov:
+                    for pm in prov:
+                        self.registry.setdefault((pm.cls, pm.name, pm.sig), pm)
+                    md = self.registry.get(key)
+            self._clinit_done.add(cls)   # VOR dem Lauf markieren (<clinit> darf eigene Statics setzen)
+            self._seed_field_defaults(cls)
+            if md is None:
+                return
+            try:
+                self._run_mdef(md, [])
+            except Exception as e:
+                if isinstance(e, (VmBudgetExceeded, DalvikUnknownOpcode, DebugStop)):
+                    raise
+                self._clinit_errors.append({"cls": cls, "error": repr(e)})
+                dev = getattr(self, "deviations", None)
+                if dev is not None and callable(getattr(dev, "record", None)):
+                    try:
+                        dev.record("clinit_error", site=str(cls), detail=repr(e), step=int(getattr(self, "steps", 0) or 0))
+                    except Exception:
+                        pass
+        finally:
+            active.discard(cls)
+
+    def _maybe_clinit_apk(self, cls):
+        """Fuehrt `<clinit>()V` gemaess JVMS §5.5 fuer APK-Klassen bei Erstnutzung aus."""
+        if not cls or cls in self._clinit_done:
+            return
+        if cls.startswith(("Ljava/", "Landroid/", "Ljavax/", "Ldalvik/", "Lsun/", "[")):
+            self._clinit_done.add(cls)
+            return
+        if self._is_apk_class(cls):
+            self._ensure_class_init(cls)
+        else:
+            self._clinit_done.add(cls)
 
     def _seed_field_defaults(self, cls):
         """Initialisiert Smali-Static-Feld-Defaults vor einem direkten oder impliziten <clinit>."""
@@ -513,6 +1012,8 @@ class DalvikVM:
 
     # ---- Methodenlauf ------------------------------------------------------
     def _run_mdef(self, md: MethodDef, args):
+        if self._depth == 0:
+            self._stop_site_info = None
         if md is not None:
             if md.name == "<clinit>" and md.cls:
                 if md.cls not in self._clinit_done:
@@ -529,6 +1030,10 @@ class DalvikVM:
         self.last_method = (md.cls, md.name, md.sig)
         try:
             return self._exec(fr, md.insns)
+        except BaseException:
+            if self._stop_site_info is None and md is not None:
+                self._stop_site_info = (md.cls, md.name, md.sig, fr.cur)
+            raise
         finally:
             self._depth -= 1
             if self._frames:
@@ -548,79 +1053,244 @@ class DalvikVM:
         n = len(insns)
         v = fr.v
         cov = self.coverage
+        op_get = _OP_CODE.get
+        u64_fn = _u64
+        u32_fn = _u32
+        i32_fn = _i32
+        i64_fn = _i64
+        mono_fn = time.monotonic
+        jstr_cls = JString
+        jobj_cls = JObject
+        jarr_cls = JArray
         while True:
             try:
                 while 0 <= fr.pc < n:
-                    ins = insns[fr.pc]
-                    fr.cur = fr.pc
+                    pc = fr.pc
+                    ins = insns[pc]
+                    fr.cur = pc
                     op = ins[0]
-                    a = ins[1:]
-                    fr.pc += 1
-                    self.steps += 1
-                    if self.step_budget is not None and self.steps > self.step_budget:
-                        raise VmBudgetExceeded("StepBudget ueberschritten (%d Schritte)" % self.step_budget)
-                    if (self.steps & 4095) == 0 and self.wall_deadline is not None:
-                        if time.monotonic() >= self.wall_deadline:
+                    fr.pc = pc + 1
+                    st = self.steps + 1
+                    self.steps = st
+                    sb = self.step_budget
+                    if sb is not None and st > sb:
+                        raise VmBudgetExceeded("StepBudget ueberschritten (%d Schritte)" % sb)
+                    if (st & 4095) == 0:
+                        wd = self.wall_deadline
+                        if wd is not None and mono_fn() >= wd:
                             raise VmBudgetExceeded("WallBudget ueberschritten")
                     cov[op] = cov.get(op, 0) + 1
-                    if self._dbg is not None:
-                        self._dbg.on_step(self, fr, insns, ins, op, fr.pc - 1)
+                    dbg = self._dbg
+                    if dbg is not None:
+                        dbg.on_step(self, fr, insns, ins, op, pc)
+                        fr_ret = getattr(dbg, "_force_return", None)
+                        if fr_ret is not None:
+                            dbg._force_return = None
+                            return fr_ret[1]
 
-                    # ---- Konstanten / Moves -------------------------------------
-                    if op == "nop":
+                    oc = op_get(op, 0)
+                    if oc:
+                        if oc <= 14:
+                            if oc <= 7:
+                                if oc == 2:
+                                    v[ins[1]] = u64_fn(int(ins[2]))
+                                elif oc == 3:
+                                    v[ins[1]] = jstr_cls(ins[2])
+                                elif oc == 5:
+                                    v[ins[1]] = v[ins[2]]
+                                elif oc == 6:
+                                    v[ins[1]] = fr.result
+                                elif oc == 4:
+                                    v[ins[1]] = self.intern_class(ins[2])
+                                elif oc == 7:
+                                    v[ins[1]] = getattr(fr, "exc", None)
+                                else:  # oc == 1: nop
+                                    continue
+                            else:
+                                if oc == 11:
+                                    return None
+                                elif oc == 10:
+                                    return v[ins[1]]
+                                elif oc == 8:
+                                    rv = v[ins[1]]
+                                    return i32_fn(rv) if isinstance(rv, int) else rv
+                                elif oc == 9:
+                                    rv = v[ins[1]]
+                                    return i64_fn(rv) if isinstance(rv, int) else rv
+                                elif oc == 13:
+                                    if _branch1(op, v[ins[1]]):
+                                        fr.pc = int(ins[2])
+                                elif oc == 12:
+                                    if _branch2(op, v[ins[1]], v[ins[2]]):
+                                        fr.pc = int(ins[3])
+                                else:  # oc == 14: goto*
+                                    tgt = int(ins[1])
+                                    if tgt < pc and self._try_fast_byte_hash_loop(fr, insns, tgt):
+                                        continue
+                                    fr.pc = tgt
+                            continue
+                        if oc <= 22:
+                            if oc == 21:
+                                fr.result = self._do_invoke(op, ins[1:], v)
+                            elif oc == 17:
+                                obj = v[ins[2]]
+                                val = obj.fields.get(ins[4], None) if isinstance(obj, jobj_cls) else None
+                                v[ins[1]] = val
+                                if dbg is not None and dbg._has_field_wp:
+                                    dbg.on_field_access("r", ins[3] or (obj.cls if isinstance(obj, jobj_cls) else ""), ins[4], obj, val, fr, insns, ins, op, pc)
+                            elif oc == 16:
+                                obj = v[ins[2]]
+                                val = obj.fields.get(ins[4], 0) if isinstance(obj, jobj_cls) else 0
+                                v[ins[1]] = val
+                                if dbg is not None and dbg._has_field_wp:
+                                    dbg.on_field_access("r", ins[3] or (obj.cls if isinstance(obj, jobj_cls) else ""), ins[4], obj, val, fr, insns, ins, op, pc)
+                            elif oc == 18:
+                                obj = v[ins[2]]
+                                if isinstance(obj, jobj_cls):
+                                    obj.fields[ins[4]] = v[ins[1]]
+                                if dbg is not None and dbg._has_field_wp:
+                                    dbg.on_field_access("w", ins[3] or (obj.cls if isinstance(obj, jobj_cls) else ""), ins[4], obj, v[ins[1]], fr, insns, ins, op, pc)
+                            elif oc == 15:
+                                self._maybe_clinit_apk(ins[2])
+                                v[ins[1]] = jobj_cls(ins[2])
+                            elif oc == 19:
+                                val = self._sget(ins[2], ins[3])
+                                v[ins[1]] = val
+                                if dbg is not None and dbg._has_field_wp:
+                                    dbg.on_field_access("r", ins[2], ins[3], None, val, fr, insns, ins, op, pc)
+                            elif oc == 20:
+                                self._sput(ins[2], ins[3], v[ins[1]])
+                                if dbg is not None and dbg._has_field_wp:
+                                    dbg.on_field_access("w", ins[2], ins[3], None, v[ins[1]], fr, insns, ins, op, pc)
+                            else:  # oc == 22: array-length
+                                arr = v[ins[2]]
+                                v[ins[1]] = len(arr) if isinstance(arr, jarr_cls) else 0
+                            continue
+                        if oc <= 31:
+                            arr, idx = v[ins[2]], i32_fn(v[ins[3]])
+                            if oc <= 27:
+                                if isinstance(arr, jarr_cls):
+                                    if not (0 <= idx < len(arr.data)):
+                                        raise DalvikException(
+                                            "java.lang.ArrayIndexOutOfBoundsException: length=%d; index=%d" % (len(arr.data), idx)
+                                        )
+                                    raw = arr.data[idx]
+                                    if oc == 23:
+                                        v[ins[1]] = raw
+                                    elif oc == 24:
+                                        x = i32_fn(raw) & 0xff; v[ins[1]] = u32_fn(x - 0x100 if x & 0x80 else x)
+                                    elif oc == 25:
+                                        x = i32_fn(raw) & 0xffff; v[ins[1]] = u32_fn(x - 0x10000 if x & 0x8000 else x)
+                                    elif oc == 26:
+                                        v[ins[1]] = u32_fn(i32_fn(raw) & 0xffff)
+                                    else:
+                                        v[ins[1]] = u32_fn(i32_fn(raw) & 0x1)
+                                else:
+                                    v[ins[1]] = 0
+                            else:
+                                if isinstance(arr, jarr_cls):
+                                    if not (0 <= idx < len(arr.data)):
+                                        raise DalvikException(
+                                            "java.lang.ArrayIndexOutOfBoundsException: length=%d; index=%d" % (len(arr.data), idx)
+                                        )
+                                    val = v[ins[1]]
+                                    if oc == 28:
+                                        arr.data[idx] = val
+                                    elif oc == 29:
+                                        arr.data[idx] = u32_fn(i32_fn(val) & 0xff)
+                                    elif oc == 30:
+                                        arr.data[idx] = u32_fn(i32_fn(val) & 0xffff)
+                                    else:
+                                        arr.data[idx] = u32_fn(i32_fn(val) & 0x1)
+                            continue
+                        if oc == 32:
+                            size = i32_fn(v[ins[2]])
+                            if size < 0 or size > _ARRAY_OOM_LIMIT:
+                                _md = fr.md
+                                self.last_trap = {
+                                    "kind": "neg_array" if size < 0 else "oom_array",
+                                    "size": size,
+                                    "cls": _md.cls if _md is not None else None,
+                                    "method": _md.name if _md is not None else None,
+                                    "sig": _md.sig if _md is not None else None,
+                                    "pc": pc,
+                                }
+                                if callable(self.on_trap):
+                                    try:
+                                        self.on_trap(self.last_trap)
+                                    except Exception:
+                                        pass
+                            if size < 0:
+                                raise DalvikException("java.lang.NegativeArraySizeException: %d" % size)
+                            if size > _ARRAY_OOM_LIMIT:
+                                raise DalvikException("java.lang.OutOfMemoryError: array of %d elements" % size)
+                            et = ins[3][1:] if ins[3].startswith("[") else ins[3]
+                            v[ins[1]] = jarr_cls(ins[3], [default_for(et)] * size)
+                        elif oc == 33:
+                            v[ins[1]] = self._instance_of(v[ins[2]], ins[3])
+                        elif oc == 34:
+                            self._check_cast(v[ins[1]], ins[2])
+                        elif oc == 35:
+                            _tv = v[ins[1]]
+                            if not isinstance(_tv, jobj_cls):
+                                _tv = jobj_cls("Ljava/lang/NullPointerException;", {"msg": "throw null"})
+                            raise DalvikException("throw %r" % (_tv,), payload=_tv)
+                        elif oc == 36:
+                            v_regs = ins[1]
+                            fr.result = jarr_cls(ins[2], [v[r] for r in v_regs])
+                        elif oc == 37:
+                            arr = v[ins[1]]
+                            if isinstance(arr, jarr_cls):
+                                vals = ins[2]
+                                for i in range(min(len(vals), len(arr.data))):
+                                    arr.data[i] = vals[i]
+                        elif oc == 38:
+                            key = i32_fn(v[ins[1]]) if isinstance(v[ins[1]], int) else 0
+                            first, tgts = ins[2], ins[3]
+                            j = key - first
+                            if 0 <= j < len(tgts):
+                                fr.pc = tgts[j]
+                        elif oc == 39:
+                            key = i32_fn(v[ins[1]]) if isinstance(v[ins[1]], int) else 0
+                            keys, tgts = ins[2], ins[3]
+                            for ki, kk in enumerate(keys):
+                                if kk == key:
+                                    fr.pc = tgts[ki]; break
+                        elif oc == 40:  # cmp*
+                            v[ins[1]] = _cmp(op, v[ins[2]], v[ins[3]])
+                        else:  # oc == 41: const-method-handle / const-method-type
+                            _mcls = "Ljava/lang/invoke/MethodHandle;" if op == "const-method-handle" else "Ljava/lang/invoke/MethodType;"
+                            v[ins[1]] = jobj_cls(_mcls, {"ref": ins[2]})
                         continue
-                    if op in ("const", "const/4", "const/16", "const/high16", "const-wide",
-                              "const-wide/16", "const-wide/32", "const-wide/high16"):
-                        # voller 64-bit-Wert: int-Ops maskieren via _i32 auf 32 bit, long/cmp-long nutzen 64 bit.
-                        # (Das Frontend kollabiert const/const-wide auf "const" und liefert bereits 64-bit-maskiert.)
-                        v[a[0]] = _u64(int(a[1]))
-                    elif op == "const-string" or op == "const-string/jumbo":
-                        v[a[0]] = JString(a[1])
-                    elif op == "const-class":
-                        v[a[0]] = self.intern_class(a[1])
-                    elif op in ("move", "move/from16", "move/16", "move-object",
-                                "move-object/from16", "move-object/16", "move-wide", "move-wide/from16"):
-                        v[a[0]] = v[a[1]]
-                    elif op in ("move-result", "move-result-object", "move-result-wide"):
-                        v[a[0]] = fr.result
-                    elif op == "move-exception":
-                        v[a[0]] = getattr(fr, "exc", None)
-                    # ---- Return --------------------------------------------------
-                    elif op == "return":
-                        return _i32(v[a[0]]) if isinstance(v[a[0]], int) else v[a[0]]
-                    elif op == "return-wide":
-                        return _i64(v[a[0]]) if isinstance(v[a[0]], int) else v[a[0]]
-                    elif op == "return-object":
-                        return v[a[0]]
-                    elif op == "return-void":
-                        return None
+
+                    a = ins[1:]
                     # ---- Casts (vor den arithmetischen Suffix-Zweigen) ----------
-                    elif "-to-" in op:
+                    if "-to-" in op:
                         src = v[a[1]]
                         if op == "int-to-byte":
-                            x = _i32(src) & 0xff; v[a[0]] = _u32(x - 0x100 if x & 0x80 else x)
+                            x = i32_fn(src) & 0xff; v[a[0]] = u32_fn(x - 0x100 if x & 0x80 else x)
                         elif op == "int-to-short":
-                            x = _i32(src) & 0xffff; v[a[0]] = _u32(x - 0x10000 if x & 0x8000 else x)
+                            x = i32_fn(src) & 0xffff; v[a[0]] = u32_fn(x - 0x10000 if x & 0x8000 else x)
                         elif op == "int-to-char":
-                            v[a[0]] = _u32(_i32(src) & 0xffff)
+                            v[a[0]] = u32_fn(i32_fn(src) & 0xffff)
                         elif op == "long-to-int":
-                            v[a[0]] = _u32(src if isinstance(src, int) else int(src))
-                        elif op in ("int-to-long",):
-                            v[a[0]] = _u64(_i32(src))
+                            v[a[0]] = u32_fn(src if isinstance(src, int) else int(src))
+                        elif op == "int-to-long":
+                            v[a[0]] = u64_fn(i32_fn(src))
                         elif op in ("int-to-float", "int-to-double"):
-                            v[a[0]] = float(_i32(src))
+                            v[a[0]] = float(i32_fn(src))
                         elif op in ("long-to-float", "long-to-double"):
-                            v[a[0]] = float(_i64(src) if isinstance(src, int) else src)
+                            v[a[0]] = float(i64_fn(src) if isinstance(src, int) else src)
                         elif op == "float-to-int":
-                            v[a[0]] = _u32(_f2i(_f32(src)))
+                            v[a[0]] = u32_fn(_f2i(_f32(src)))
                         elif op == "double-to-int":
-                            v[a[0]] = _u32(_f2i(_f64(src)))
+                            v[a[0]] = u32_fn(_f2i(_f64(src)))
                         elif op == "float-to-long":
-                            v[a[0]] = _u64(_f2l(_f32(src)))
+                            v[a[0]] = u64_fn(_f2l(_f32(src)))
                         elif op == "double-to-long":
-                            v[a[0]] = _u64(_f2l(_f64(src)))
+                            v[a[0]] = u64_fn(_f2l(_f64(src)))
                         elif op == "float-to-double":
-                            v[a[0]] = _f32(src)                      # float32-Wert als double
+                            v[a[0]] = _f32(src)
                         elif op == "double-to-float":
                             v[a[0]] = _struct.unpack("<f", _struct.pack("<f", _f64(src)))[0]
                         else:
@@ -629,22 +1299,22 @@ class DalvikVM:
                     elif op.endswith("/lit8") or op.endswith("/lit16") or op.endswith("/lit"):
                         base = op.split("-int", 1)[0]
                         if base == "rsub":
-                            v[a[0]] = _u32(_i32(int(a[2])) - _i32(v[a[1]]))
+                            v[a[0]] = u32_fn(i32_fn(int(a[2])) - i32_fn(v[a[1]]))
                         else:
-                            v[a[0]] = _u32(_BIN[base](v[a[1]], int(a[2])))
+                            v[a[0]] = u32_fn(_BIN[base](v[a[1]], int(a[2])))
                     elif op.endswith("-int/2addr"):
                         base = op.split("-", 1)[0]
-                        v[a[0]] = _u32(_BIN[base](v[a[0]], v[a[1]]))
+                        v[a[0]] = u32_fn(_BIN[base](v[a[0]], v[a[1]]))
                     elif op.endswith("-int") and op.split("-int", 1)[0] in _BIN:
                         base = op.split("-int", 1)[0]
-                        v[a[0]] = _u32(_BIN[base](v[a[1]], v[a[2]]))
+                        v[a[0]] = u32_fn(_BIN[base](v[a[1]], v[a[2]]))
                     # ---- Arithmetik long -------------------------------------
                     elif op.endswith("-long/2addr"):
                         base = op.split("-", 1)[0]
-                        v[a[0]] = _u64(_LBIN[base](v[a[0]], v[a[1]]))
+                        v[a[0]] = u64_fn(_LBIN[base](v[a[0]], v[a[1]]))
                     elif op.endswith("-long") and op.split("-long", 1)[0] in _LBIN:
                         base = op.split("-long", 1)[0]
-                        v[a[0]] = _u64(_LBIN[base](v[a[1]], v[a[2]]))
+                        v[a[0]] = u64_fn(_LBIN[base](v[a[1]], v[a[2]]))
                     # ---- Arithmetik float/double -----------------------------
                     elif (op.endswith("-float/2addr") or op.endswith("-double/2addr")) \
                             and op.split("-", 1)[0] in _FBASES:
@@ -654,163 +1324,26 @@ class DalvikVM:
                             and op.split("-", 1)[0] in _FBASES:
                         base = op.split("-", 1)[0]
                         v[a[0]] = _fbin(base, v[a[1]], v[a[2]], wide=("double" in op))
-                    # ---- Vergleiche (cmp*) -----------------------------------
-                    elif op in ("cmp-long", "cmpl-float", "cmpg-float", "cmpl-double", "cmpg-double"):
-                        v[a[0]] = _cmp(op, v[a[1]], v[a[2]])
                     # ---- Unary ------------------------------------------------
                     elif op == "neg-int":
-                        v[a[0]] = _u32(-_i32(v[a[1]]))
+                        v[a[0]] = u32_fn(-i32_fn(v[a[1]]))
                     elif op == "not-int":
-                        v[a[0]] = _u32(~_i32(v[a[1]]))
+                        v[a[0]] = u32_fn(~i32_fn(v[a[1]]))
                     elif op == "neg-long":
-                        v[a[0]] = _u64(-_i64(v[a[1]]))
+                        v[a[0]] = u64_fn(-i64_fn(v[a[1]]))
                     elif op == "not-long":
-                        v[a[0]] = _u64(~_i64(v[a[1]]))
+                        v[a[0]] = u64_fn(~i64_fn(v[a[1]]))
                     elif op in ("neg-float", "neg-double"):
                         v[a[0]] = -(_f64(v[a[1]]) if op == "neg-double" else _f32(v[a[1]]))
-                    # ---- fill-array-data / switch -----------------------------
-                    elif op == "fill-array-data":
-                        arr = v[a[0]]
-                        if isinstance(arr, JArray):
-                            vals = a[1]
-                            for i in range(min(len(vals), len(arr.data))):
-                                arr.data[i] = vals[i]
-                    elif op == "packed-switch":
-                        key = _i32(v[a[0]]) if isinstance(v[a[0]], int) else 0
-                        first, tgts = a[1], a[2]
-                        j = key - first
-                        if 0 <= j < len(tgts):
-                            fr.pc = tgts[j]
-                    elif op == "sparse-switch":
-                        key = _i32(v[a[0]]) if isinstance(v[a[0]], int) else 0
-                        keys, tgts = a[1], a[2]
-                        for ki, kk in enumerate(keys):
-                            if kk == key:
-                                fr.pc = tgts[ki]; break
-                    # ---- throw ------------------------------------------------
-                    elif op == "throw":
-                        _tv = v[a[0]]
-                        if not isinstance(_tv, JObject):
-                            _tv = JObject("Ljava/lang/NullPointerException;", {"msg": "throw null"})
-                        raise DalvikException("throw %r" % (_tv,), payload=_tv)
-                    # ---- Verzweigungen ------------------------------------------
-                    elif op in ("if-eq", "if-ne", "if-lt", "if-ge", "if-gt", "if-le"):
-                        x, y, tgt = v[a[0]], v[a[1]], int(a[2])
-                        if _branch2(op, x, y):
-                            fr.pc = tgt
-                    elif op in ("if-eqz", "if-nez", "if-ltz", "if-gez", "if-gtz", "if-lez"):
-                        x, tgt = v[a[0]], int(a[1])
-                        if _branch1(op, x):
-                            fr.pc = tgt
-                    elif op in ("goto", "goto/16", "goto/32"):
-                        tgt = int(a[0])
-                        if tgt < fr.cur and self._try_fast_byte_hash_loop(fr, insns, tgt):
-                            continue
-                        fr.pc = tgt
-                    # ---- Objekte / Felder ---------------------------------------
-                    elif op == "new-instance":
-                        v[a[0]] = JObject(a[1])
-                    elif op.startswith("iget"):
-                        obj = v[a[1]]
-                        if isinstance(obj, JObject):
-                            val = obj.fields.get(a[3], 0)
-                            if op == "iget-object" and (val == 0 or val is None) and self.class_provider is not None:
-                                val = self._maybe_lazy_inject(obj, a[2], a[3], val)
-                            v[a[0]] = val
-                        else:
-                            v[a[0]] = 0
-                    elif op.startswith("iput"):
-                        obj = v[a[1]]
-                        if isinstance(obj, JObject):
-                            obj.fields[a[3]] = v[a[0]]
-                    elif op.startswith("sget"):
-                        v[a[0]] = self._sget(a[1], a[2])
-                    elif op.startswith("sput"):
-                        self._sput(a[1], a[2], v[a[0]])
-                    # ---- Arrays --------------------------------------------------
-                    elif op == "new-array":
-                        size = _i32(v[a[1]])
-                        if size < 0 or size > _ARRAY_OOM_LIMIT:
-                            _md = fr.md
-                            self.last_trap = {
-                                "kind": "neg_array" if size < 0 else "oom_array",
-                                "size": size,
-                                "cls": _md.cls if _md is not None else None,
-                                "method": _md.name if _md is not None else None,
-                                "sig": _md.sig if _md is not None else None,
-                                "pc": fr.cur,
-                            }
-                            if callable(self.on_trap):
-                                try:
-                                    self.on_trap(self.last_trap)
-                                except Exception:
-                                    pass
-                        if size < 0:                      # Dalvik: negative Groesse wirft (kein Clamp -> kein Hang)
-                            raise DalvikException("java.lang.NegativeArraySizeException: %d" % size)
-                        if size > _ARRAY_OOM_LIMIT:       # Dalvik: zu grosse Allokation -> fangbarer OOM
-                            raise DalvikException("java.lang.OutOfMemoryError: array of %d elements" % size)
-                        et = a[2][1:] if a[2].startswith("[") else a[2]
-                        v[a[0]] = JArray(a[2], [default_for(et)] * size)
-                    elif op == "array-length":
-                        arr = v[a[1]]
-                        v[a[0]] = len(arr) if isinstance(arr, JArray) else 0
-                    elif op.startswith("aget"):
-                        arr, idx = v[a[1]], _i32(v[a[2]])
-                        if isinstance(arr, JArray):
-                            if not (0 <= idx < len(arr.data)):
-                                raise DalvikException(
-                                    "java.lang.ArrayIndexOutOfBoundsException: length=%d; index=%d" % (len(arr.data), idx)
-                                )
-                            raw = arr.data[idx]
-                            if op == "aget-byte":            # Dalvik: byte ist signed -> sign-extend
-                                x = _i32(raw) & 0xff; v[a[0]] = _u32(x - 0x100 if x & 0x80 else x)
-                            elif op == "aget-short":
-                                x = _i32(raw) & 0xffff; v[a[0]] = _u32(x - 0x10000 if x & 0x8000 else x)
-                            elif op == "aget-char":          # char ist unsigned -> zero-extend
-                                v[a[0]] = _u32(_i32(raw) & 0xffff)
-                            elif op == "aget-boolean":
-                                v[a[0]] = _u32(_i32(raw) & 0x1)
-                            else:
-                                v[a[0]] = raw
-                        else:
-                            v[a[0]] = 0
-                    elif op.startswith("aput"):
-                        arr, idx = v[a[1]], _i32(v[a[2]])
-                        if isinstance(arr, JArray):
-                            if not (0 <= idx < len(arr.data)):
-                                raise DalvikException(
-                                    "java.lang.ArrayIndexOutOfBoundsException: length=%d; index=%d" % (len(arr.data), idx)
-                                )
-                            val = v[a[0]]
-                            if op == "aput-byte":            # auf Byte-Breite truncaten (0..255 gespeichert)
-                                arr.data[idx] = _u32(_i32(val) & 0xff)
-                            elif op in ("aput-short", "aput-char"):
-                                arr.data[idx] = _u32(_i32(val) & 0xffff)
-                            elif op == "aput-boolean":
-                                arr.data[idx] = _u32(_i32(val) & 0x1)
-                            else:
-                                arr.data[idx] = val
-                    elif op == "filled-new-array":
-                        regs = a[0]
-                        fr.result = JArray(a[1], [v[r] for r in regs])
-                    elif op == "instance-of":
-                        v[a[0]] = self._instance_of(v[a[1]], a[2])
-                    elif op == "check-cast":
-                        self._check_cast(v[a[0]], a[1])
-                    # ---- Invokes -------------------------------------------------
-                    elif op in ("invoke-static", "invoke-direct", "invoke-virtual", "invoke-super",
-                                "invoke-interface", "invoke-static/range", "invoke-direct/range",
-                                "invoke-virtual/range", "invoke-super/range", "invoke-interface/range"):
-                        fr.result = self._do_invoke(op, a, v)
                     elif op == "invoke-native":
                         dst, fnptr, this_cls, *argregs = a
                         if self.bridge is None:
                             raise RuntimeError("invoke-native ohne bridge (JavaToNativeBridge)")
                         nargs = [v[r] for r in argregs]
                         ret = self.bridge.call_native(int(fnptr), this_cls, nargs, ret="int")
-                        v[dst] = _u32(int(ret))
+                        v[dst] = u32_fn(int(ret))
                     else:
-                        raise DalvikUnknownOpcode(op, fr.pc - 1)
+                        raise DalvikUnknownOpcode(op, pc)
                 return None
             except DalvikException as e:
                 if isinstance(e, (VmBudgetExceeded, DalvikUnknownOpcode, DebugStop)):
@@ -975,6 +1508,19 @@ class DalvikVM:
         "Landroid/widget/RadioButton;": "Landroid/widget/CompoundButton;",
         "Landroid/widget/ToggleButton;": "Landroid/widget/CompoundButton;",
         "Landroid/widget/ImageButton;": "Landroid/widget/ImageView;",
+        "Landroid/webkit/WebView;": "Landroid/widget/AbsoluteLayout;",
+        "Landroid/widget/AbsoluteLayout;": "Landroid/view/ViewGroup;",
+        "Landroidx/appcompat/widget/AppCompatButton;": "Landroid/widget/Button;",
+        "Landroidx/appcompat/widget/AppCompatTextView;": "Landroid/widget/TextView;",
+        "Landroidx/appcompat/widget/AppCompatEditText;": "Landroid/widget/EditText;",
+        "Landroidx/appcompat/widget/AppCompatImageView;": "Landroid/widget/ImageView;",
+        "Landroidx/appcompat/widget/AppCompatImageButton;": "Landroid/widget/ImageButton;",
+        "Landroidx/appcompat/widget/AppCompatCheckBox;": "Landroid/widget/CheckBox;",
+        "Landroidx/appcompat/widget/AppCompatRadioButton;": "Landroid/widget/RadioButton;",
+        "Landroidx/appcompat/widget/AppCompatSpinner;": "Landroid/widget/Spinner;",
+        "Landroidx/appcompat/widget/AppCompatSeekBar;": "Landroid/widget/SeekBar;",
+        "Landroidx/appcompat/widget/AppCompatToggleButton;": "Landroid/widget/ToggleButton;",
+        "Landroidx/appcompat/widget/SwitchCompat;": "Landroid/widget/CompoundButton;",
         "Landroidx/appcompat/app/AppCompatActivity;": "Landroidx/fragment/app/FragmentActivity;",
         "Landroidx/fragment/app/FragmentActivity;": "Landroidx/activity/ComponentActivity;",
         "Landroidx/activity/ComponentActivity;": "Landroid/app/Activity;",
@@ -1448,6 +1994,15 @@ class DalvikVM:
         """App-Klasse ueber den Provider (oder dynamische DexClassLoader) in die Registry laden."""
         if desc is None:
             return
+        if not is_valid_class_identifier(desc):
+            if getattr(self, "deviations", None) is not None:
+                self.deviations.record(
+                    "invalid_class_identifier",
+                    self._current_site_str(),
+                    detail=repr(desc),
+                    step=self.steps,
+                )
+            return
         self._sync_type_caches()
         if desc in self._lazy_done:
             return
@@ -1460,16 +2015,27 @@ class DalvikVM:
             if prov:
                 for pm in prov:
                     self.registry.setdefault((pm.cls, pm.name, pm.sig), pm)
+                    self._registered_classes.add(pm.cls)
+                if self._resolve_cache:
+                    self._resolve_cache.clear()
                 return
         for dyn_dcl in self._iter_dynamic_dcls():
             try:
                 if hasattr(dyn_dcl, "ensure_class") and dyn_dcl.ensure_class(desc):
+                    self._registered_classes.add(desc)
+                    if self._resolve_cache:
+                        self._resolve_cache.clear()
                     return
             except Exception:
                 pass
 
     def _resolve_method(self, rcls, cls, name, sig):
         """Methode aufloesen: konkrete Implementierung ab rcls durch Superklassen, dann cls, dann Interfaces."""
+        self._sync_type_caches()
+        key = (rcls, cls, name, sig)
+        cached = self._resolve_cache.get(key, _SENTINEL) if hasattr(self, "_resolve_cache") else _SENTINEL
+        if cached is not _SENTINEL:
+            return cached
         chain: list[str] = []
         seen: set[str] = set()
         for start in (rcls, cls):
@@ -1490,15 +2056,22 @@ class DalvikVM:
                     seen.add(iface)
                     chain.append(iface)
                     ifaces_queue.append(iface)
+        res = None
         for want in chain:
             md = self.registry.get((want, name, sig))
             if md is not None and md.insns:
-                return md
+                res = md
+                break
             self._lazy_class(want)
             md = self.registry.get((want, name, sig))
             if md is not None and md.insns:
-                return md
-        return None
+                res = md
+                break
+        if hasattr(self, "_resolve_cache"):
+            if len(self._resolve_cache) >= 65536:
+                self._resolve_cache.clear()
+            self._resolve_cache[key] = res
+        return res
 
     def _is_subclass(self, sub, sup):
         """Subklassen- und Interface-Test ueber Superklassen- und .implements-Graph."""
@@ -1564,21 +2137,97 @@ class DalvikVM:
                 return 1 if typ in self._STR_IFACES else 0
             if typ == "Ljava/lang/Object;" or obj.cls == typ:
                 return 1
+            if obj.cls == "Ljava/lang/reflect/Proxy;":
+                for _ifc in (obj.fields.get("$proxy_ifaces") or ()):
+                    _nm = _ifc.fields.get("name") if isinstance(_ifc, JObject) else _ifc
+                    if isinstance(_nm, str) and _nm:
+                        _d = _nm if (_nm.startswith("L") and _nm.endswith(";")) else ("L" + _nm.replace(".", "/") + ";")
+                        if _d == typ or self._is_subclass(_d, typ):
+                            return 1
+            if "$ann_type" in obj.fields:
+                _at = obj.fields.get("$ann_type")
+                if typ == "Ljava/lang/annotation/Annotation;" or _at == typ:
+                    return 1
             return 1 if self._is_subclass(obj.cls, typ) else 0
         return 0
 
     def _do_invoke(self, op, a, v):
         regs, cls, name, sig = a[0], a[1], a[2], a[3]
         args = [v[r] for r in regs]            # slot-ausgerichtet (fuer _run_mdef)
+        if op.startswith("invoke-polymorphic") and args and isinstance(args[0], JObject):
+            mh = args[0]
+            tgt = mh.fields.get("_target")
+            if isinstance(tgt, tuple) and len(tgt) == 3:
+                t_cls, t_name, t_sig = tgt
+                call_args = list(mh.fields.get("_bound", ())) + args[1:]
+                t_static = bool(mh.fields.get("_static", False))
+                md_mh = self._resolve_method(t_cls, t_cls, t_name, t_sig)
+                if md_mh is not None:
+                    return self._run_mdef(md_mh, call_args)
+                if self.runtime is not None:
+                    wants = self._build_wants(t_cls, t_cls)
+                    ok, rv = self._resolve_runtime_invoke(wants, t_cls, t_cls, t_name, t_sig, call_args, t_static)
+                    if ok:
+                        return rv
+            cls = args[0].cls or cls
+        elif op.startswith("invoke-custom"):
+            meta = a[4] if len(a) > 4 and isinstance(a[4], dict) else {}
+            if "StringConcatFactory" in (cls or "") or "recipe" in meta:
+                recipe = meta.get("recipe")
+                if recipe is None:
+                    return JString("".join(str(x.text if isinstance(x, JString) else x) for x in args))
+                out_s = []
+                ai = 0
+                for ch in recipe:
+                    if ch == "\x01":
+                        val = args[ai] if ai < len(args) else ""
+                        ai += 1
+                        out_s.append(val.text if isinstance(val, JString) else str(val))
+                    else:
+                        out_s.append(ch)
+                return JString("".join(out_s))
+            ret_t = sig.split(")", 1)[1] if ")" in sig else "Ljava/lang/Object;"
+            if ret_t.startswith("L") and ret_t.endswith(";"):
+                return JObject(ret_t, {
+                    "$captured": list(args),
+                    "$callsite_name": name,
+                    "$callsite_cls": cls,
+                    "$callsite_sig": sig,
+                    "$lambda_target": meta.get("target"),
+                    "$lambda_sam": meta.get("sam_name") or name,
+                })
         static = op.startswith("invoke-static")
-        if self.method_overrides:              # Glass-Box-Override: feste Rueckgabe, Smali-Koerper ueberspringen
-            ov = self.method_overrides.get((cls, name, sig))
-            if ov is not None:
-                return ov(args) if callable(ov) else ov
+        if args and isinstance(args[0], JObject) and op in ("invoke-virtual", "invoke-interface", "invoke-virtual/range", "invoke-interface/range"):
+            _ltgt = args[0].fields.get("$lambda_target")
+            if isinstance(_ltgt, tuple) and len(_ltgt) == 3 and name == args[0].fields.get("$lambda_sam", name):
+                t_cls, t_name, t_sig = _ltgt
+                call_args = list(args[0].fields.get("$captured", ())) + args[1:]
+                md_lt = self._resolve_method(t_cls, t_cls, t_name, t_sig)
+                if md_lt is not None:
+                    return self._run_mdef(md_lt, call_args)
+                if self.runtime is not None:
+                    wants = self._build_wants(t_cls, t_cls)
+                    ok, rv = self._resolve_runtime_invoke(wants, t_cls, t_cls, t_name, t_sig, call_args, True)
+                    if ok:
+                        return rv
+        if self.user_method_overrides:
+            uov = self.user_method_overrides.get((cls, name, sig))
+            if uov is not None:
+                return uov(args) if callable(uov) else uov
         # Virtueller Dispatch: Laufzeitklasse des Empfaengers (JObject/JString/JArray).
         rcls = cls
-        if op in ("invoke-virtual", "invoke-interface",
-                  "invoke-virtual/range", "invoke-interface/range") and args:
+        recv = None
+        if op in ("invoke-super", "invoke-super/range"):
+            _cur_md = getattr(self._frames[-1], "md", None) if self._frames else None
+            _cur_cls = getattr(_cur_md, "cls", None) if _cur_md is not None else None
+            _, _is_iface = self._class_kind_info(cls)
+            if _cur_cls and not _is_iface:
+                _sup_cls = self._superclass(_cur_cls)
+                if _sup_cls and _sup_cls != _cur_cls:
+                    rcls = _sup_cls
+                    cls = _sup_cls
+        elif op in ("invoke-virtual", "invoke-interface",
+                    "invoke-virtual/range", "invoke-interface/range") and args:
             recv = args[0]
             if isinstance(recv, JObject):
                 rcls = recv.cls
@@ -1586,13 +2235,74 @@ class DalvikVM:
                 rcls = "Ljava/lang/String;"
             elif isinstance(recv, JArray):
                 rcls = "Ljava/lang/Object;"
-        if self._method_hooks:
-            logical_h = self._logical_args(sig, static, regs, v)
-            for _hk in list(self._method_hooks):
-                handled_h, ret_h = _hk(rcls, cls, name, sig, logical_h, static, self)
-                if handled_h:
-                    return ret_h
-        md = self._resolve_method(rcls, cls, name, sig)
+        if self.user_method_overrides and rcls != cls:
+            uov = self.user_method_overrides.get((rcls, name, sig))
+            if uov is not None:
+                return uov(args) if callable(uov) else uov
+        elif self.user_method_overrides and op in ("invoke-super", "invoke-super/range"):
+            uov = self.user_method_overrides.get((cls, name, sig))
+            if uov is not None:
+                return uov(args) if callable(uov) else uov
+        if not self.hook_gate_enabled:
+            if self.method_overrides:              # Glass-Box-Override: feste Rueckgabe, Smali-Koerper ueberspringen
+                ov = self.method_overrides.get((cls, name, sig))
+                if ov is not None:
+                    self._record_hook_hit_stat(cls, cls, name, sig)
+                    return ov(args) if callable(ov) else ov
+            if self._method_hooks:
+                logical_h = self._logical_args(sig, static, regs, v)
+                for _hk in list(self._method_hooks):
+                    handled_h, ret_h = _hk(rcls, cls, name, sig, logical_h, static, self)
+                    if handled_h:
+                        self._record_hook_hit_stat(rcls, cls, name, sig)
+                        return ret_h
+            md = self._resolve_method(rcls, cls, name, sig)
+        else:
+            _is_dyn_proxy = isinstance(recv, JObject) and (
+                "$proxy_handler" in recv.fields or "$ann_values" in recv.fields
+            )
+            md = None if _is_dyn_proxy else self._resolve_method(rcls, cls, name, sig)
+            if md is not None:
+                if self._allowed_hook_prefixes and self._is_pkg_hook_allowed(md.cls):
+                    if self.method_overrides:
+                        ov = self.method_overrides.get((md.cls, name, sig)) or self.method_overrides.get((cls, name, sig))
+                        if ov is not None:
+                            self._record_allowed_hook_intercept(md.cls, name, sig)
+                            return ov(args) if callable(ov) else ov
+                    if self._method_hooks:
+                        logical_h = self._logical_args(sig, static, regs, v)
+                        for _hk in list(self._method_hooks):
+                            handled_h, ret_h = _hk(rcls, cls, name, sig, logical_h, static, self)
+                            if handled_h:
+                                self._record_allowed_hook_intercept(md.cls, name, sig)
+                                return ret_h
+            else:
+                apk_decl = self._find_apk_abstract_declarer(rcls, cls, name, sig, recv=recv)
+                if apk_decl is not None:
+                    if self._allowed_hook_prefixes and self._is_pkg_hook_allowed(apk_decl):
+                        if self.method_overrides:
+                            ov = self.method_overrides.get((apk_decl, name, sig)) or self.method_overrides.get((cls, name, sig))
+                            if ov is not None:
+                                self._record_allowed_hook_intercept(apk_decl, name, sig)
+                                return ov(args) if callable(ov) else ov
+                        if self._method_hooks:
+                            logical_h = self._logical_args(sig, static, regs, v)
+                            for _hk in list(self._method_hooks):
+                                handled_h, ret_h = _hk(rcls, cls, name, sig, logical_h, static, self)
+                                if handled_h:
+                                    self._record_allowed_hook_intercept(apk_decl, name, sig)
+                                    return ret_h
+                else:
+                    if self.method_overrides:
+                        ov = self.method_overrides.get((cls, name, sig))
+                        if ov is not None:
+                            return ov(args) if callable(ov) else ov
+                    if self._method_hooks:
+                        logical_h = self._logical_args(sig, static, regs, v)
+                        for _hk in list(self._method_hooks):
+                            handled_h, ret_h = _hk(rcls, cls, name, sig, logical_h, static, self)
+                            if handled_h:
+                                return ret_h
         if md is not None:
             if self.lenient:
                 try:
@@ -1607,6 +2317,8 @@ class DalvikVM:
                     # wuerde irgendein Frame die Exception fangen, normal propagieren (-> _exec/_find_handler),
                     # statt sie hier auf 0 zu absorbieren. Nur Emulations-Luecken (kein aktiver Handler) schlucken.
                     if isinstance(e, DalvikException):
+                        if getattr(self, "_in_reflective_invoke", 0) > 0:
+                            raise
                         _pl = getattr(e, "payload", None)
                         _exc = _pl if isinstance(_pl, JObject) else self._mk_exc(emsg)
                         for _fr in reversed(self._frames):
@@ -1614,11 +2326,15 @@ class DalvikVM:
                                 raise
                     if self._dbg is not None and isinstance(getattr(self._dbg, "last_exception", None), dict):
                         self._dbg.last_exception["lenient"] = True
+                    self._stop_site_info = None
                     self.lenient_errors.append({"cls": cls, "name": name, "sig": sig, "error": repr(e)})
                     self.deviations.record("lenient_vm", f"{cls}->{name}{sig}", repr(e), step=self.steps)
                     return 0
             return self._run_mdef(md, args)
         # Runtime (Stubs/native): logische Args (J/D-Paare kollabiert), rcls dann cls.
+        if static:
+            self._maybe_clinit_apk(cls)
+        wants = None
         if self.runtime is not None:
             logical = self._logical_args(sig, static, regs, v)
             wants = self._build_wants(rcls, cls)
@@ -1627,8 +2343,26 @@ class DalvikVM:
                 return ret
         if name == "<init>":
             return None
+        apk_nat_cls = self._is_apk_native_method(
+            wants if wants is not None else self._build_wants(rcls, cls), name, sig
+        )
+        if apk_nat_cls is not None:
+            if getattr(self, "deviations", None) is not None:
+                self.deviations.record(
+                    "unbound_native",
+                    f"{apk_nat_cls}->{name}{sig}",
+                    detail=f"caller={self._current_site_str()} rcls={rcls}",
+                    step=self.steps,
+                )
+            self._raise_unsatisfied_link(apk_nat_cls, name, sig)
         self._record_missing(cls, name, sig)
         return 0
+
+    def _raise_unsatisfied_link(self, cls_name: str, name: str, sig: str) -> None:
+        """Wirft eine fangbare java.lang.UnsatisfiedLinkError nach dem Watchpoint."""
+        msg = f"No implementation found for {cls_name}->{name}{sig}"
+        payload = JObject("Ljava/lang/UnsatisfiedLinkError;", {"detailMessage": JString(msg), "msg": msg})
+        raise DalvikException(f"java.lang.UnsatisfiedLinkError: {msg}", payload=payload)
 
     def _build_wants(self, rcls, cls):
         wants = []
@@ -1665,6 +2399,8 @@ class DalvikVM:
         rt = self.runtime
         if rt is None:
             return False, 0
+        if hasattr(rt, "_sync_dynamic_natives"):
+            rt._sync_dynamic_natives()
         if (cls in ("Ljava/lang/System;", "Ljava/lang/Runtime;")
                 and name in ("loadLibrary", "loadLibrary0", "load", "load0", "nativeLoad")
                 and (getattr(self, "_fusion_load_library", None) is not None
@@ -1710,6 +2446,48 @@ class DalvikVM:
                 if handled:
                     return True, ret
         return False, 0
+
+    def _current_site_str(self) -> str:
+        frames = getattr(self, "_frames", None)
+        if frames:
+            fr = frames[-1]
+            md = getattr(fr, "md", None)
+            if md is not None:
+                return f"{md.cls}->{md.name}{md.sig}@{getattr(fr, 'cur', 0)}"
+        lm = getattr(self, "last_method", None)
+        if lm and len(lm) >= 3:
+            return f"{lm[0]}->{lm[1]}{lm[2]}"
+        return "<vm>"
+
+    def _is_apk_native_method(self, wants, name, sig) -> Optional[str]:
+        prov = getattr(self, "class_provider", None)
+        dyn_list = None
+        for want in wants:
+            if not want or not is_valid_class_identifier(want):
+                continue
+            if not self._is_apk_class(want):
+                continue
+            md = self.registry.get((want, name, sig))
+            if md is not None and getattr(md, "is_native", False):
+                return want
+            if prov is not None and hasattr(prov, "get_declared_methods_meta"):
+                try:
+                    meta = prov.get_declared_methods_meta(want) or {}
+                    if meta.get((name, sig)) == "native":
+                        return want
+                except Exception:
+                    pass
+            if dyn_list is None:
+                dyn_list = list(self._iter_dynamic_dcls())
+            for dyn_dcl in dyn_list:
+                if hasattr(dyn_dcl, "get_declared_methods_meta"):
+                    try:
+                        dmeta = dyn_dcl.get_declared_methods_meta(want) or {}
+                        if dmeta.get((name, sig)) == "native":
+                            return want
+                    except Exception:
+                        pass
+        return None
 
     def _record_missing(self, cls, name, sig):
         if len(self.missing) == 0 and self._missing_idx:

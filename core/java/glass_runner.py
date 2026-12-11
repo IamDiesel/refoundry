@@ -605,6 +605,8 @@ def apply_virtual_clock_spec(stubs: Any, spec: Optional[Dict[str, Any]], eng: An
         if iso_val is None:
             iso_val = spec.get("iso_str")
         if iso_val is None:
+            iso_val = spec.get("wall_iso")
+        if iso_val is None:
             iso_val = spec.get("datetime")
         tz_val = spec.get("tz") if "tz" in spec else spec.get("tz_name")
         epoch_val = spec.get("epoch_ms")
@@ -737,12 +739,14 @@ class GlassAppRunner:
     def __init__(self, app_root: str, *, zone: str = "patched",
                  seam_config: Optional[SeamConfig] = None,
                  instance_state: Optional[InstanceState] = None,
+                 engine_settings=None,
                  base_dir: str = ".",
                  log_fn: Optional[Callable[[str], None]] = None):
         self.app_root = os.path.abspath(app_root) if app_root else ""
         self.zone = zone
         self.seam_config = seam_config or SeamConfig.from_profile("self_cache")
         self.instance_state = instance_state or InstanceState(app_root=self.app_root, zone=zone)
+        self.engine_settings = engine_settings
         self.base_dir = os.path.abspath(base_dir or ".")
         self.log_fn = log_fn or (lambda _msg: None)
         self.vm = None
@@ -782,8 +786,8 @@ class GlassAppRunner:
             pass
 
     def build(self, *, native_fusion: bool = True, smali_patches: Optional[Dict[str, str]] = None,
-              net_mode: str = "mock", net_responder=None, rules_path: Optional[str] = None,
-              api_db=None, extra_so_overlays: Optional[Dict[str, bytes]] = None,
+              net_mode: str = "offline", net_responder=None, rules_path: Optional[str] = None,
+              net_gate_cb=None, api_db=None, extra_so_overlays: Optional[Dict[str, bytes]] = None,
               virtual_clock: Optional[Dict[str, Any]] = None,
               net_log=None, net_condition=None,
               tolerant: bool = True, step_budget: Optional[int] = None,
@@ -853,7 +857,13 @@ class GlassAppRunner:
 
         vm.class_provider = provider
         stubs = AndroidStubs(vm=vm)
+        stubs.app_root = self.app_root
         stubs._seam_config = self.seam_config
+        try:
+            from core.hw.bus import attach_hw_bus
+            attach_hw_bus(stubs)
+        except Exception:
+            pass
         try:
             stubs.seed_framework_statics(vm)
         except Exception:
@@ -867,7 +877,8 @@ class GlassAppRunner:
         net_log = net_log if net_log is not None else NetLog()
         install_net_stubs(stubs, responder=net_responder, net_log=net_log,
                           api_db=api_db, rules_path=rules_path,
-                          net_condition=net_condition)
+                          net_condition=net_condition, net_mode=net_mode,
+                          net_gate_cb=net_gate_cb)
         install_asset_stubs(stubs)
         if self.app_root:
             _na = seed_assets_from_dir(stubs, self.app_root)
@@ -924,9 +935,21 @@ class GlassAppRunner:
                 from core.java.debug_unified import DebugSession
 
                 svc = NativeEmuService(publish=False)
-                eng = svc.new_engine()
-                eng.cpu.yield_gil = True
+                _backend = (
+                    getattr(self.engine_settings, "arm64_backend", None)
+                    or getattr(self.seam_config, "arm64_backend", None)
+                    or "arm64mini"
+                )
+                eng = svc.new_engine(backend=str(_backend))
+                try:
+                    eng.cpu.yield_gil = True
+                except Exception:
+                    pass
                 stubs._vfs_eng = eng
+                try:
+                    eng._stubs = stubs
+                except Exception:
+                    pass
                 ffi = NativeFfiService(publish=False)
                 jni = NativeJniEnvService(publish=False, app_base=self.app_root)
                 jni.install(eng, ffi, set_entry_reg=None)
@@ -935,6 +958,10 @@ class GlassAppRunner:
                 os_svc = NativeOsService(publish=False)
                 os_svc.attach_env(eng)
                 os_svc.install(eng)
+                try:
+                    eng._os.net_log = net_log
+                except Exception:
+                    pass
                 try:
                     from core.java.virtual_clock import attach_virtual_clock_to_native_env
                     attach_virtual_clock_to_native_env(stubs, eng)
@@ -1024,6 +1051,13 @@ class GlassAppRunner:
                           "hook": hook, "svc": svc, "os": os_svc, "ffi": ffi, "dl": dl,
                           "loader": fusion_loader, "stubs": stubs}
                 session = DebugSession(eng, jni, vm=vm)
+                if getattr(self.engine_settings, "trace_enabled", False):
+                    eng._range_trace_cfg = {
+                        "enabled": True,
+                        "start": getattr(self.engine_settings, "trace_vaddr_start", None),
+                        "end": getattr(self.engine_settings, "trace_vaddr_end", None),
+                    }
+                    eng._range_trace = []
             except Exception as _ef:
                 if not fallback_java_on_fusion_err:
                     raise
@@ -1033,6 +1067,11 @@ class GlassAppRunner:
                 session = None
 
         self.seam_config.apply_to_vm(vm, native_fusion=bool(fusion), jni_hook=hook)
+        if self.engine_settings is not None and hasattr(self.engine_settings, "apply_to_vm"):
+            self.engine_settings.apply_to_vm(vm)
+        elif getattr(self.seam_config, "unpack_mode", None) == "faithful":
+            vm.hook_gate_enabled = True
+            vm.allowed_hook_packages = []
         jdb = session.jdbg if session is not None else JavaDebugger(vm)
         self.vm = vm
         self.stubs = stubs
@@ -1089,7 +1128,7 @@ class GlassAppRunner:
 
         if self.tree is not None and getattr(self.tree, "root", None) is None:
             rec = getattr(self.stubs, "rn_mount_recorder", None)
-            if rec is not None and getattr(rec, "nodes", None):
+            if rec is not None and getattr(rec, "nodes", None) and getattr(rec, "_from_executed_jni", False):
                 try:
                     rn_surf = rec.surface(relayout=not getattr(rec, "_has_layout", False))
                     if getattr(rn_surf, "tree", None) is not None and rn_surf.tree.root is not None:
@@ -1131,5 +1170,5 @@ class GlassAppRunner:
             "activity": info.get("activity") if isinstance(info, dict) else None,
             "view_nodes": len(self.tree.nodes()) if self.tree is not None and callable(getattr(self.tree, "nodes", None)) else 0,
             "net_calls": len(self.net_log.entries) if self.net_log is not None and hasattr(self.net_log, "entries") else 0,
-            "native_methods": len(self.fusion["table"]._exact) if self.fusion and hasattr(self.fusion["table"], "_exact") else 0,
+            "native_methods": len(self.fusion["table"]) if self.fusion and self.fusion.get("table") is not None else 0,
         }

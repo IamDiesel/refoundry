@@ -416,6 +416,8 @@ def _is_collapsed_node(node):
         return True
     if node.props.get("non_visual"):
         return True
+    if node.cls in ("ViewStub", "ViewStubCompat") and not node.children:
+        return True
     if "ActionMenuView" in (node.cls or "") and not node.children:
         return True
     if "blurview" in str(node.props.get("full_cls") or node.cls).lower() and not node.children:
@@ -435,15 +437,28 @@ def _is_collapsed_node(node):
     if node.cls == "ImageView" and node.props.get("src_null"):
         if not node.props.get("drawable") and not node.props.get("img_bytes") and not (node.props.get("img") or "").strip():
             return True
-    if node.cls == "ImageView" and node.vid == "icon" and not node.clickable:
-        if not node.props.get("drawable") and not node.props.get("img_bytes") and not (node.props.get("img") or "").strip() and not node.props.get("src_ref"):
-            return True
+    if node.cls == "ImageView" and not node.clickable:
+        has_img = bool(
+            node.props.get("drawable")
+            or node.props.get("img_bytes")
+            or (node.props.get("img") or "").strip()
+            or node.props.get("src_ref")
+        )
+        has_bg = bool(node.props.get("bg_drawable") or node.props.get("bg") or node.props.get("bg_ref"))
+        if not has_img and not has_bg:
+            if node.vid == "icon" or node.props.get("xml_w_mode") == "wrap" or node.props.get("xml_h_mode") == "wrap":
+                return True
     if node.cls == "ProgressBar" and "TransparentBg" in str(node.props.get("style") or ""):
         par = getattr(node, "_parent", None)
         if par is not None and any(_is_indicator_row(s) and s.visible for s in par.children):
             return True
     if node.cls == "View" and not node.children and not (node.text or "").strip():
-        if node.props.get("$cl_ratio") or node.props.get("$compose_spacer"):
+        if (
+            node.props.get("$cl_ratio")
+            or node.props.get("$compose_spacer")
+            or node.props.get("_canvas_rec")
+            or node.props.get("gles_frame_png")
+        ):
             return False
         xw = node.props.get("xml_w")
         xh = node.props.get("xml_h")
@@ -1266,9 +1281,14 @@ class ViewTree:
             or node.props.get("$compose_root")
             or "CoordinatorLayout" in str(node.props.get("full_cls") or node.cls)
             or (
-                node.cls in ("ConstraintLayout", "FrameLayout", "RelativeLayout") and (
+                node.cls in (
+                    "ConstraintLayout", "FrameLayout", "RelativeLayout",
+                    "FitWindowsLinearLayout", "FitWindowsFrameLayout",
+                    "ContentFrameLayout", "ActionBarOverlayLayout",
+                ) and (
                     node.props.get("xml_h_mode") == "match"
                     or any(_is_zstack_layer(c) for c in kids)
+                    or any(c.cls in ("merge", "ContentFrameLayout") for c in kids)
                     or any(c.props.get("$cl_bot_parent") or c.props.get("$cl_bot_to_top") for c in node.children)
                 )
             )
@@ -1307,10 +1327,32 @@ class ViewTree:
         px, py = pl, pt_pad
         gap = _node_gap(node)
         is_full_h = (node is self.root and bool(node.props.get("$fill_h"))) or bool(node.props.get("$fill_h")) or (forced_h is not None)
-        if (is_full_h and (node.cls in ("ConstraintLayout", "FrameLayout", "DisableableViewPager", "ViewPager", "ViewPager2") or "ViewPager" in node.cls)
-                and len(kids) == 1 and _is_zstack_layer(kids[0])):
+        if (is_full_h and (node.cls in (
+                "ConstraintLayout", "FrameLayout", "ContentFrameLayout",
+                "FitWindowsLinearLayout", "FitWindowsFrameLayout",
+                "ActionBarOverlayLayout", "merge",
+                "DisableableViewPager", "ViewPager", "ViewPager2",
+            ) or "ViewPager" in node.cls)
+                and len(kids) == 1
+                and (_is_zstack_layer(kids[0]) or kids[0].cls in ("merge", "ContentFrameLayout", "FrameLayout", "ConstraintLayout"))):
             kids[0].props["$fill_h"] = True
             self._lay(kids[0], x, y, w, forced_h=mh)
+            return
+        if "ViewPager" in (node.cls or "") and len(kids) >= 2:
+            jo_vp = getattr(node, "_jobj", None)
+            vp_fields = getattr(jo_vp, "fields", None)
+            cur_idx = 0
+            if isinstance(vp_fields, dict):
+                cur_idx = int(vp_fields.get("mCurItem", vp_fields.get("__item", 0)) or 0)
+            cur_idx = max(0, min(cur_idx, len(kids) - 1))
+            for i_p, kc in enumerate(kids):
+                if i_p == cur_idx:
+                    kc.props["$fill_h"] = True
+                    self._lay(kc, x, y, w, forced_h=mh)
+                else:
+                    for sub in kc.walk():
+                        sub.bounds = (0, 0, 0, 0)
+                        sub.props["$occluded_by_blur"] = True
             return
         _ra = _cl_ratio_anchor(node, kids) if node is not self.root else None
         if _ra is not None:
@@ -1372,6 +1414,15 @@ class ViewTree:
                         or (c.cls == "View" and _is_zstack_layer(c) and c.props.get("bg_drawable"))):
                     blur_active = True
                     break
+            bot_leafs = [
+                c for c in kids
+                if not (_is_zstack_layer(c) or c.vid in ("images_holder",))
+                and not (c.props.get("$cl_top_parent") and not c.props.get("$cl_bot_parent"))
+                and c.vid != "indicator_holder"
+                and not c.children
+            ]
+            use_bot_stack = len(bot_leafs) >= 2
+            bot_cursor_y = y + mh - 16
             for c in kids:
                 c_fill = _is_zstack_layer(c) or c.vid in ("images_holder",)
                 if c.cls == "View" and not c.children and _is_zstack_layer(c):
@@ -1409,13 +1460,19 @@ class ViewTree:
                         else:
                             cx_c = x + max(0, (w - cw_c) // 2)
                         self._lay(c, cx_c, y + mt_c, cw_c, forced_h=ch_c)
-                    else:
+                    elif not (use_bot_stack and c in bot_leafs):
                         ch = _measure(c, w)
                         cy_over = y + max(0, mh - ch - (72 if c.vid == "indicator_holder" else 16))
                         self._lay(c, x, cy_over, w)
                         if blur_active and c.vid == "indicator_holder":
                             for sub in c.walk():
                                 sub.props["$occluded_by_blur"] = True
+            if use_bot_stack:
+                for c in reversed(bot_leafs):
+                    ch = _measure(c, w)
+                    cy_over = max(y, bot_cursor_y - ch)
+                    self._lay(c, x, cy_over, w)
+                    bot_cursor_y = cy_over - max(12, int(c.props.get("margin_b") or 12))
             return
         if is_full_h and node.cls == "RelativeLayout" and (
             node.props.get("v_gravity") == "bottom" or any(c.props.get("align_parent_bottom") for c in kids)
@@ -1442,7 +1499,12 @@ class ViewTree:
             return
         if is_full_h and "CoordinatorLayout" in str(node.props.get("full_cls") or node.cls):
             cw = max(20, w - 2 * px)
-            flow_kids = [c for c in kids if not _is_concentric_overlay(c, node) and not _is_overlay_scrim_or_click(c, node)]
+            flow_kids = [
+                c for c in kids
+                if c.cls not in ("Barrier", "Guideline")
+                and not _is_concentric_overlay(c, node)
+                and not _is_overlay_scrim_or_click(c, node)
+            ]
             def _is_fab_overlay(c):
                 fcls = str(c.props.get("full_cls") or c.cls or "")
                 return (
@@ -1551,8 +1613,9 @@ class ViewTree:
             cx = x + max(px, (w - total_dw) // 2)
             for c in kids:
                 ch = _measure(c, dot_w)
-                cy_off = max(0, (mh - ch) // 2)
-                self._lay(c, cx, y + cy_off, dot_w)
+                dot_h = min(max(8, ch), dot_w)
+                cy_off = max(0, (mh - dot_h) // 2)
+                c.bounds = (cx, y + cy_off, dot_w, dot_h)
                 cx += dot_w + dot_gap
         elif _is_horizontal(node):
             kids = self._order_toolbar_kids(node, kids)
@@ -1698,7 +1761,7 @@ class ViewTree:
                     and any(c.props.get("$cl_top_parent") and c.props.get("$cl_bot_to_top") for c in mid_k)
                     and any(c.props.get("$cl_bot_parent") and c.props.get("$cl_top_to_bot") for c in mid_k)
                 )
-                if top_k or bot_k or packed_v_chain:
+                if (top_k or bot_k or packed_v_chain) and not any(c.cls == "Barrier" for c in node.children):
                     _cl_guides_all = _cl_guide_splits(node, w)
 
                     def _single_slot_for(c, cw_avail):
@@ -1884,7 +1947,12 @@ class ViewTree:
                 self._lay(c, x + pl, cy_pos, cw_avail, forced_h=forced_ch)
                 return int(forced_ch if forced_ch is not None else ch_i)
 
-            flow_kids = [c for c in kids if not _is_concentric_overlay(c, node) and not _is_overlay_scrim_or_click(c, node)]
+            flow_kids = [
+                c for c in kids
+                if c.cls not in ("Barrier", "Guideline")
+                and not _is_concentric_overlay(c, node)
+                and not _is_overlay_scrim_or_click(c, node)
+            ]
             if (
                 node.cls in ("CardView", "MaterialCardView", "FrameLayout")
                 and len(flow_kids) == 1
@@ -2074,6 +2142,158 @@ class ViewTree:
                         ry += rh_i + rgap
                     _apply_overlays(max(mh, cy + inner_h + pb_pad - y))
                     return
+                _needs_iter_cl = any(c.cls == "Barrier" for c in node.children) or any(
+                    k.props.get(p) for k in flow_kids for p in ("$cl_bot_parent", "$cl_bot_to_top", "$cl_top_to_bot", "$cl_v_bias")
+                )
+                if _needs_iter_cl:
+                    # Iterativer ConstraintLayout-Solver (Barrier, Guidelines, Bias, non-adjacent)
+                    by_vid = {c.vid: c for c in node.children if getattr(c, "vid", None)}
+                    guides_v = _cl_guide_splits(node, cw)
+                    guides_h = {}
+                    for ch in getattr(node, "children", ()) or ():
+                        if ch.cls == "Guideline" and ch.vid and ch.props.get("$cl_guide_orient") == "horizontal":
+                            if "$cl_guide_pct" in ch.props:
+                                guides_h[ch.vid] = y + pt_pad + int(mh * float(ch.props["$cl_guide_pct"]))
+                            elif "$cl_guide_begin" in ch.props:
+                                guides_h[ch.vid] = y + pt_pad + int(float(ch.props["$cl_guide_begin"]))
+                            elif "$cl_guide_end" in ch.props:
+                                guides_h[ch.vid] = max(y + pt_pad, y + mh - pb_pad - int(float(ch.props["$cl_guide_end"])))
+                    nat_w = {}
+                    nat_h = {}
+                    pos_x = {}
+                    pos_y = {}
+                    p_left = x + pl
+                    p_right = x + pl + cw
+                    p_top = cy
+                    eff_h = max(mh, 48)
+                    p_bot = y + eff_h - pb_pad
+                    for c in flow_kids:
+                        if "w" in c.props and int(c.props["w"]) > 0:
+                            kw = min(cw, int(c.props["w"]))
+                        elif (c.props.get("$cl_start_parent") or c.props.get("$cl_start_to_end") or c.props.get("$cl_start_to_start")) and (
+                            c.props.get("$cl_end_parent") or c.props.get("$cl_end_to_start") or c.props.get("$cl_end_to_end")
+                        ) and not c.is_leaf():
+                            kw = cw
+                        else:
+                            kw = min(cw, max(48, len(str(c.text or "")) * 10 + 36)) if c.is_leaf() and not c.props.get("$match_parent") else cw
+                        nat_w[id(c)] = kw
+                        nat_h[id(c)] = max(0, _measure(c, kw))
+                        pos_x[id(c)] = p_left
+                        pos_y[id(c)] = p_top
+
+                    def _target_box(tid):
+                        if not tid:
+                            return None
+                        if tid in guides_v:
+                            gx = p_left + int(cw * guides_v[tid])
+                            return (gx, p_top, 0, eff_h)
+                        if tid in guides_h:
+                            return (p_left, guides_h[tid], cw, 0)
+                        tn = by_vid.get(tid)
+                        if tn is None:
+                            return None
+                        if tn.cls == "Barrier":
+                            bdir = tn.props.get("$cl_barrier_dir", "start")
+                            bids = tn.props.get("$cl_barrier_ids") or ()
+                            refs = [by_vid[r] for r in bids if r in by_vid and id(by_vid[r]) in pos_x]
+                            if not refs:
+                                return (p_left, p_top, 0, 0)
+                            if bdir in ("end", "right"):
+                                bx = max(pos_x[id(r)] + nat_w[id(r)] for r in refs)
+                                return (bx, p_top, 0, eff_h)
+                            if bdir in ("start", "left"):
+                                bx = min(pos_x[id(r)] for r in refs)
+                                return (bx, p_top, 0, eff_h)
+                            if bdir == "bottom":
+                                by_v = max(pos_y[id(r)] + nat_h[id(r)] for r in refs)
+                                return (p_left, by_v, cw, 0)
+                            by_v = min(pos_y[id(r)] for r in refs)
+                            return (p_left, by_v, cw, 0)
+                        if id(tn) in pos_x:
+                            return (pos_x[id(tn)], pos_y[id(tn)], nat_w[id(tn)], nat_h[id(tn)])
+                        return None
+
+                    for _pass in range(6):
+                        for c in flow_kids:
+                            pr_c = c.props
+                            ml = int(pr_c.get("xml_margin_start") or pr_c.get("xml_margin") or 0)
+                            mr = int(pr_c.get("xml_margin_end") or pr_c.get("xml_margin") or 0)
+                            mt = int(pr_c.get("xml_margin_top") or pr_c.get("xml_margin") or 0)
+                            mb = int(pr_c.get("xml_margin_bottom") or pr_c.get("xml_margin") or 0)
+                            # Horizontal bounds
+                            l_anc = None
+                            r_anc = None
+                            if pr_c.get("$cl_start_parent"):
+                                l_anc = p_left + ml
+                            elif pr_c.get("$cl_start_to_start"):
+                                tb = _target_box(pr_c.get("$cl_start_to_start"))
+                                if tb:
+                                    l_anc = tb[0] + ml
+                            elif pr_c.get("$cl_start_to_end"):
+                                tb = _target_box(pr_c.get("$cl_start_to_end"))
+                                if tb:
+                                    l_anc = tb[0] + tb[2] + gap + ml
+                            if pr_c.get("$cl_end_parent"):
+                                r_anc = p_right - mr
+                            elif pr_c.get("$cl_end_to_end"):
+                                tb = _target_box(pr_c.get("$cl_end_to_end"))
+                                if tb:
+                                    r_anc = tb[0] + tb[2] - mr
+                            elif pr_c.get("$cl_end_to_start"):
+                                tb = _target_box(pr_c.get("$cl_end_to_start"))
+                                if tb:
+                                    r_anc = tb[0] - gap - mr
+                            if l_anc is not None and r_anc is not None:
+                                hb = float(pr_c.get("$cl_h_bias", 0.5))
+                                if pr_c.get("w") in (0, "0", "0dp") or (not pr_c.get("w") and not c.is_leaf()):
+                                    nat_w[id(c)] = max(16, r_anc - l_anc)
+                                    pos_x[id(c)] = l_anc
+                                else:
+                                    avail_sp = max(0, (r_anc - l_anc) - nat_w[id(c)])
+                                    pos_x[id(c)] = l_anc + int(round(avail_sp * hb))
+                            elif l_anc is not None:
+                                pos_x[id(c)] = l_anc
+                            elif r_anc is not None:
+                                pos_x[id(c)] = max(p_left, r_anc - nat_w[id(c)])
+                            # Vertical bounds
+                            t_anc = None
+                            b_anc = None
+                            if pr_c.get("$cl_top_parent"):
+                                t_anc = p_top + mt
+                            elif pr_c.get("$cl_top_to_top"):
+                                tb = _target_box(pr_c.get("$cl_top_to_top"))
+                                if tb:
+                                    t_anc = tb[1] + mt
+                            elif pr_c.get("$cl_top_to_bot"):
+                                tb = _target_box(pr_c.get("$cl_top_to_bot"))
+                                if tb:
+                                    t_anc = tb[1] + tb[3] + gap + mt
+                            if pr_c.get("$cl_bot_parent"):
+                                b_anc = p_bot - mb
+                            elif pr_c.get("$cl_bot_to_bot"):
+                                tb = _target_box(pr_c.get("$cl_bot_to_bot"))
+                                if tb:
+                                    b_anc = tb[1] + tb[3] - mb
+                            elif pr_c.get("$cl_bot_to_top"):
+                                tb = _target_box(pr_c.get("$cl_bot_to_top"))
+                                if tb:
+                                    b_anc = tb[1] - gap - mb
+                            if t_anc is not None and b_anc is not None:
+                                vb = float(pr_c.get("$cl_v_bias", 0.5))
+                                avail_v = max(0, (b_anc - t_anc) - nat_h[id(c)])
+                                pos_y[id(c)] = t_anc + int(round(avail_v * vb))
+                            elif t_anc is not None:
+                                pos_y[id(c)] = t_anc
+                            elif b_anc is not None:
+                                pos_y[id(c)] = max(p_top, b_anc - nat_h[id(c)])
+                    max_bottom = y + mh
+                    for c in flow_kids:
+                        cw_i = min(nat_w[id(c)], max(16, x + w - pr - pos_x[id(c)]))
+                        ch_i = nat_h[id(c)]
+                        self._lay(c, pos_x[id(c)], pos_y[id(c)], cw_i, forced_h=ch_i)
+                        max_bottom = max(max_bottom, pos_y[id(c)] + ch_i + pb_pad)
+                    _apply_overlays(max(mh, max_bottom - y))
+                    return
                 cl_rows, cl_guides = _cl_group_rows(node, flow_kids, cw)
                 if any(len(r) >= 2 for r in cl_rows):
                     for r in cl_rows:
@@ -2211,6 +2431,49 @@ class ViewTree:
         with self._lock:
             self.ensure_layout()
             return self._hit_clickable_in(self.visible_nodes(), x, y)
+
+
+def _append_canvas_rec_cmds(crec, cw0, ch0, x, y, w, h, img_name, cmds, scale_text=False):
+    """Emittiert entweder rasterisierten PNG-Image-Cmd (bei komplexen Ops) oder skalierte Vector-Cmds."""
+    if crec is None or not hasattr(crec, "paint"):
+        return
+    raw_cmds = crec.paint()
+    needs_raster = any(
+        rc.get("op") in ("clip", "bitmap")
+        or (rc.get("op") == "path" and bool(rc.get("contours")))
+        or rc.get("shader") is not None
+        or (rc.get("alpha") is not None and int(rc.get("alpha", 255)) < 255)
+        for rc in raw_cmds
+    )
+    if needs_raster and w > 0 and h > 0:
+        try:
+            from core.java.canvas_rasterizer import render_canvas_to_png
+            png_b = render_canvas_to_png(crec, width=max(1, int(round(w))), height=max(1, int(round(h))))
+            if png_b:
+                cmds.append({"op": "image", "x": x, "y": y, "w": w, "h": h,
+                             "data": png_b, "name": img_name, "scale": "stretch"})
+                return
+        except Exception:
+            pass
+    sx_c = float(w) / float(cw0) if cw0 > 0 else 1.0
+    sy_c = float(h) / float(ch0) if ch0 > 0 else 1.0
+    for rc in raw_cmds:
+        c2 = dict(rc)
+        if "x" in c2:
+            c2["x"] = x + float(c2["x"]) * sx_c
+        if "y" in c2:
+            c2["y"] = y + float(c2["y"]) * sy_c
+        if "w" in c2:
+            c2["w"] = float(c2["w"]) * sx_c
+        if "h" in c2:
+            c2["h"] = float(c2["h"]) * sy_c
+        if "x2" in c2:
+            c2["x2"] = x + float(c2["x2"]) * sx_c
+        if "y2" in c2:
+            c2["y2"] = y + float(c2["y2"]) * sy_c
+        if scale_text and c2.get("op") == "text" and "size" in c2 and "font_size" not in c2:
+            c2["font_size"] = max(7, min(14, int(round(float(c2["size"]) * 0.75))))
+        cmds.append(c2)
 
 
 def paint_commands(tree):
@@ -2351,11 +2614,12 @@ def _paint_commands_locked(tree):
         par = getattr(n, "_parent", None)
         prole = par.props.get("role") if par is not None else None
         if cls == "Button":
-            lbl = n.text or cls
+            lbl = n.text or ""
             bg_spec = n.props.get("bg_drawable")
             if role == "navitem":
                 sel = bool(n.props.get("selected"))
                 bg = "#181b20" if dark else "#ebeef5"
+                tab_col = ("#d8e2ff" if sel else "#9ca3af") if dark else ("#1b4fb8" if sel else "#4b5563")
                 cmds.append({"op": "rect", "x": x, "y": y, "w": w, "h": h,
                              "fill": bg, "outline": bg, "r": 0})
                 if sel:
@@ -2366,10 +2630,35 @@ def _paint_commands_locked(tree):
                     cmds.append({"op": "rect", "x": px0, "y": py0, "w": pw, "h": ph,
                                  "fill": "#364156" if dark else "#d8e3ff",
                                  "outline": "#506282" if dark else "#9bb5f5", "r": ph / 2})
-                cmds.append({"op": "text", "x": x + w / 2, "y": y + h / 2,
-                             "text": lbl,
-                             "color": ("#d8e2ff" if sel else "#9ca3af") if dark else ("#1b4fb8" if sel else "#4b5563"),
-                             "anchor": "c", "font_size": 9, "bold": sel})
+                cd_spec = n.props.get("compound_drawable")
+                if cd_spec is None:
+                    cd_ref = n.props.get("compound_drawable_ref") or n.props.get("img")
+                    if cd_ref:
+                        resv = getattr(tree, "_drawable_resolver", None)
+                        if resv is not None:
+                            try:
+                                cd_spec = resv.resolve(cd_ref)
+                            except Exception:
+                                cd_spec = None
+                icmds = []
+                if isinstance(cd_spec, dict) and cd_spec.get("kind") in ("vector", "raster"):
+                    from core.java.drawable_loader import drawable_to_paint_commands
+                    isz = min(18, max(12, int(h * 0.40)))
+                    ix = x + (w - isz) / 2
+                    iy = y + 5
+                    icmds = drawable_to_paint_commands(
+                        cd_spec, ix, iy, isz, isz,
+                        is_background=False, dark_bg=dark, tint=tab_col,
+                    )
+                if icmds:
+                    cmds.extend(icmds)
+                    cmds.append({"op": "text", "x": x + w / 2, "y": y + h - 9,
+                                 "text": lbl, "color": tab_col,
+                                 "anchor": "c", "font_size": 8, "bold": sel})
+                else:
+                    cmds.append({"op": "text", "x": x + w / 2, "y": y + h / 2,
+                                 "text": lbl, "color": tab_col,
+                                 "anchor": "c", "font_size": 9, "bold": sel})
             elif prole == "topbar":
                 is_ic_only = bool(bg_spec and bg_spec.get("kind") in ("vector", "raster") and not (n.text or "").strip())
                 if not (is_ic_only and "Borderless" in str(n.props.get("style") or "")):
@@ -2384,8 +2673,31 @@ def _paint_commands_locked(tree):
                         is_background=False, dark_bg=dark,
                     ))
                 else:
-                    cmds.append({"op": "text", "x": x + w / 2, "y": y + h / 2,
-                                 "text": lbl, "color": txt_primary, "anchor": "c", "font_size": 9})
+                    cd_spec = n.props.get("compound_drawable")
+                    if cd_spec is None and n.props.get("compound_drawable_ref"):
+                        resv = getattr(tree, "_drawable_resolver", None)
+                        if resv is not None:
+                            try:
+                                cd_spec = resv.resolve(n.props.get("compound_drawable_ref"))
+                            except Exception:
+                                cd_spec = None
+                    tb_icmds = []
+                    isz = max(14, min(18, min(w, h) - 10))
+                    if isinstance(cd_spec, dict) and cd_spec.get("kind") in ("vector", "raster"):
+                        from core.java.drawable_loader import drawable_to_paint_commands
+                        ix = (x + (w - isz) / 2) if not lbl.strip() else (x + 6)
+                        tb_icmds = drawable_to_paint_commands(
+                            cd_spec, ix, y + (h - isz) / 2, isz, isz,
+                            is_background=False, dark_bg=dark, tint=txt_primary,
+                        )
+                    if tb_icmds:
+                        cmds.extend(tb_icmds)
+                        if lbl.strip():
+                            cmds.append({"op": "text", "x": x + 10 + isz, "y": y + h / 2,
+                                         "text": lbl, "color": txt_primary, "anchor": "w", "font_size": 9})
+                    else:
+                        cmds.append({"op": "text", "x": x + w / 2, "y": y + h / 2,
+                                     "text": lbl, "color": txt_primary, "anchor": "c", "font_size": 9})
             elif dark and lbl in ("<", ">"):
                 cmds.append({"op": "rect", "x": x, "y": y + 2, "w": w, "h": h - 4,
                              "fill": "#a8c7fa", "outline": "#8ab4f8", "r": 16})
@@ -2535,12 +2847,22 @@ def _paint_commands_locked(tree):
                     cmds.extend(dcmds)
                     drawn = True
             if not drawn:
-                cmds.append({"op": "rect", "x": x + 2, "y": y + 2, "w": w - 4, "h": h - 4,
-                             "fill": "#252932" if dark else "#eef1f6",
-                             "outline": "#383f4d" if dark else "#c3c9d6", "r": 4})
-                lbl = n.props.get("img") or n.props.get("desc") or n.text or "IMG"
-                cmds.append({"op": "text", "x": x + w / 2, "y": y + h / 2,
-                             "text": lbl, "color": txt_muted, "anchor": "c"})
+                has_explicit_src = bool(n.props.get("img") or n.props.get("src_ref") or n.props.get("drawable") or n.props.get("img_bytes"))
+                bg_spec = n.props.get("bg_drawable")
+                if cls == "ImageView" and not has_explicit_src:
+                    if isinstance(bg_spec, dict):
+                        from core.java.drawable_loader import drawable_to_paint_commands
+                        cmds.extend(drawable_to_paint_commands(
+                            bg_spec, x, y, w, h,
+                            is_background=True, dark_bg=iv_dark, alpha=iv_alpha,
+                        ))
+                else:
+                    cmds.append({"op": "rect", "x": x + 2, "y": y + 2, "w": w - 4, "h": h - 4,
+                                 "fill": "#252932" if dark else "#eef1f6",
+                                 "outline": "#383f4d" if dark else "#c3c9d6", "r": 4})
+                    lbl = n.props.get("img") or n.props.get("desc") or n.text or "IMG"
+                    cmds.append({"op": "text", "x": x + w / 2, "y": y + h / 2,
+                                 "text": lbl, "color": txt_muted, "anchor": "c"})
         elif cls == "TextView":
             bg_spec = n.props.get("bg_drawable")
             in_card = False
@@ -2705,26 +3027,7 @@ def _paint_commands_locked(tree):
         elif cls == "ComposeCanvas":
             crec = n.props.get("_compose_canvas_rec")
             cw0, ch0 = n.props.get("_compose_canvas_size") or (float(w or 1), float(h or 1))
-            sx_c = float(w) / float(cw0) if cw0 > 0 else 1.0
-            sy_c = float(h) / float(ch0) if ch0 > 0 else 1.0
-            if crec is not None and hasattr(crec, "paint"):
-                for rc in crec.paint():
-                    c2 = dict(rc)
-                    if "x" in c2:
-                        c2["x"] = x + float(c2["x"]) * sx_c
-                    if "y" in c2:
-                        c2["y"] = y + float(c2["y"]) * sy_c
-                    if "w" in c2:
-                        c2["w"] = float(c2["w"]) * sx_c
-                    if "h" in c2:
-                        c2["h"] = float(c2["h"]) * sy_c
-                    if "x2" in c2:
-                        c2["x2"] = x + float(c2["x2"]) * sx_c
-                    if "y2" in c2:
-                        c2["y2"] = y + float(c2["y2"]) * sy_c
-                    if c2.get("op") == "text" and "size" in c2 and "font_size" not in c2:
-                        c2["font_size"] = max(7, min(14, int(round(float(c2["size"]) * 0.75))))
-                    cmds.append(c2)
+            _append_canvas_rec_cmds(crec, cw0, ch0, x, y, w, h, f"compose_canvas_{n.vid}", cmds, scale_text=True)
         else:
             bg_spec = n.props.get("bg_drawable")
             bg_drawn = False
@@ -2789,6 +3092,14 @@ def _paint_commands_locked(tree):
                 dy0, dh0 = div_info
                 cmds.append({"op": "rect", "x": x + w / 2 - 0.5, "y": dy0, "w": 1, "h": max(6, dh0),
                              "fill": "#ffffff", "outline": "", "r": 0})
+            _gles_png = n.props.get("gles_frame_png")
+            if _gles_png and w > 0 and h > 0:
+                cmds.append({"op": "image", "x": x, "y": y, "w": w, "h": h,
+                             "data": bytes(_gles_png), "name": f"gles_{n.vid}", "scale": "stretch"})
+            _crec = n.props.get("_canvas_rec")
+            if _crec is not None and getattr(_crec, "cmds", None) and w > 0 and h > 0:
+                _cw0, _ch0 = n.props.get("_canvas_size") or (float(getattr(_crec, "width", w) or w), float(getattr(_crec, "height", h) or h))
+                _append_canvas_rec_cmds(_crec, _cw0, _ch0, x, y, w, h, f"canvas_{n.vid}", cmds, scale_text=False)
       if _fixed_pass:
           for _fc in cmds[_pass_cmd_start:]:
               _fc["fixed_y"] = True
@@ -3013,6 +3324,18 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
             node._jobj = jo
         else:
             jo.fields["$view"] = node
+        if jo.fields.get("id") in (None, -1):
+            rid = getattr(node, "res_id", None) or (
+                node.props.get("res_id") if isinstance(getattr(node, "props", None), dict) else None
+            )
+            if not rid and getattr(node, "vid", None):
+                rev = getattr(stubs, "_rev_res_idmap", None) or getattr(stubs, "_rev_idmap", None) or {}
+                rid = rev.get(node.vid)
+            if isinstance(rid, int) and rid not in (0, -1):
+                jo.fields["id"] = rid
+                node.res_id = rid
+        if "tag" in node.props and "_tag" not in jo.fields:
+            jo.fields["_tag"] = JString(str(node.props["tag"]))
         return jo
 
     def _text(v):
@@ -3091,7 +3414,13 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
     def _set_tag(a):
         if a and isinstance(a[0], JObject):
             if len(a) > 2:
-                a[0].fields.setdefault("_tags", {})[int(a[1] or 0)] = a[2]
+                k = int(a[1] or 0)
+                a[0].fields.setdefault("_tags", {})[k] = a[2]
+                if a[0].fields.get("__role") == "DecorView":
+                    _vn_d = a[0].fields.get("$view")
+                    _rjo = getattr(_vn_d, "_jobj", None) if _vn_d is not None else None
+                    if isinstance(_rjo, JObject) and _rjo is not a[0]:
+                        _rjo.fields.setdefault("_tags", {})[k] = a[2]
             elif len(a) > 1:
                 a[0].fields["_tag"] = a[1]
         return None
@@ -3099,8 +3428,20 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
     def _get_tag(a):
         if a and isinstance(a[0], JObject):
             if len(a) > 1:
-                return a[0].fields.get("_tags", {}).get(int(a[1] or 0))
-            return a[0].fields.get("_tag")
+                k = int(a[1] or 0)
+                val = a[0].fields.get("_tags", {}).get(k)
+                if val is not None:
+                    return val
+                _vn_g = a[0].fields.get("$view")
+                _rjo = getattr(_vn_g, "_jobj", None) if _vn_g is not None else None
+                if isinstance(_rjo, JObject) and _rjo is not a[0]:
+                    return _rjo.fields.get("_tags", {}).get(k)
+                return None
+            if "_tag" in a[0].fields:
+                return a[0].fields.get("_tag")
+            vn = a[0].fields.get("$view")
+            if vn is not None and isinstance(getattr(vn, "props", None), dict) and "tag" in vn.props:
+                return JString(str(vn.props["tag"]))
         return None
     stubs.register_by_name("setTag", "(Ljava/lang/Object;)V", _set_tag)
     stubs.register_by_name("getTag", "()Ljava/lang/Object;", _get_tag)
@@ -3155,6 +3496,8 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 except ValueError:
                     from core.java.dalvik import DalvikException
                     raise DalvikException("java.lang.IllegalStateException: child cycle or already has parent")
+                if getattr(p, "_tree", None) is not None or p is tree.root:
+                    _dispatch_attached_to_window(c)
                 tree.touch()
         return None
     stubs.register_by_name("addView", "(Landroid/view/View;)V", _add_view)
@@ -3191,6 +3534,36 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 raise
             return None
 
+    def _is_dynamic_adapter_vg(vm_o, desc):
+        if vm_o is None or not desc or not hasattr(vm_o, "_is_subclass"):
+            return False
+        if not vm_o._is_subclass(desc, "Landroid/view/ViewGroup;"):
+            return False
+        if vm_o._resolve_method(desc, desc, "onLayout", "(ZIIII)V") is None:
+            return False
+        cur = desc
+        seen = set()
+        reg = getattr(vm_o, "registry", None) or {}
+        super_fn = getattr(vm_o, "_superclass", None)
+        while cur and cur not in seen and cur != "Ljava/lang/Object;" and not cur.startswith("Landroid/"):
+            seen.add(cur)
+            if hasattr(vm_o, "_lazy_class"):
+                vm_o._lazy_class(cur)
+            if any(c == cur and nm in ("setAdapter", "setLayoutManager") for (c, nm, _sg) in reg):
+                return True
+            cur = super_fn(cur) if callable(super_fn) else None
+        return False
+
+    def _make_attribute_set(node):
+        if node is None:
+            return JObject("Landroid/util/AttributeSet;", {})
+        return JObject("Landroid/util/AttributeSet;", {
+            "$xml_attrs": dict(node.props.get("$xml_attrs") or {}),
+            "$xml_attr_list": list(node.props.get("$xml_attr_list") or ()),
+            "$view": node,
+            "style": node.props.get("style", ""),
+        })
+
     def _init_custom_views(root_node):
         if root_node is None:
             return
@@ -3198,24 +3571,220 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
         if vm_obj is None or not hasattr(vm_obj, "_resolve_method"):
             return
         ctx = getattr(stubs, "_current_activity", None) or getattr(stubs, "application", None)
+        gate_on = bool(getattr(vm_obj, "hook_gate_enabled", False))
         for node in list(root_node.walk()):
             fcls = node.props.get("full_cls")
             if not fcls or node.props.get("$custom_init"):
                 continue
             node.props["$custom_init"] = True
-            if fcls.startswith(("android.", "androidx.", "com.google.android.")):
+            if fcls.startswith("android."):
                 continue
             jcls = "L" + str(fcls).replace(".", "/") + ";"
+            if fcls.startswith(("androidx.", "com.google.android.")):
+                if not gate_on or vm_obj._is_pkg_hook_allowed(jcls) or not _is_dynamic_adapter_vg(vm_obj, jcls):
+                    continue
             md2 = vm_obj._resolve_method(jcls, jcls, "<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V")
             if md2 is not None:
                 jo = _wrap_node(node)
-                attrs = JObject("Landroid/util/AttributeSet;", {})
+                attrs = _make_attribute_set(node)
                 _safe_frag_call(vm_obj, jo, "<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V", (jo, ctx, attrs))
+                continue
+            md3 = vm_obj._resolve_method(jcls, jcls, "<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V")
+            if md3 is not None:
+                jo = _wrap_node(node)
+                attrs = _make_attribute_set(node)
+                _safe_frag_call(vm_obj, jo, "<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V", (jo, ctx, attrs, 0))
                 continue
             md1 = vm_obj._resolve_method(jcls, jcls, "<init>", "(Landroid/content/Context;)V")
             if md1 is not None:
                 jo = _wrap_node(node)
                 _safe_frag_call(vm_obj, jo, "<init>", "(Landroid/content/Context;)V", (jo, ctx))
+
+    def _perform_view_traversals(vm_override=None):
+        if getattr(stubs, "_in_view_traversal", False):
+            return False
+        vm_obj = vm_override or getattr(stubs, "vm", None)
+        if tree.root is None or vm_obj is None or not getattr(vm_obj, "hook_gate_enabled", False):
+            return False
+        if not (hasattr(vm_obj, "_resolve_method") and hasattr(vm_obj, "_is_subclass")):
+            return False
+        stubs._in_view_traversal = True
+        prev_vm = getattr(stubs, "vm", None)
+        if prev_vm is None:
+            stubs.vm = vm_obj
+        import time as _tmod
+        did_work = False
+        try:
+            tree.ensure_layout()
+            EXACTLY = 0x40000000
+            for node in list(tree.root.walk()):
+                jo = getattr(node, "_jobj", None)
+                if not isinstance(jo, JObject) or not jo.cls or jo.cls.startswith("Landroid/"):
+                    continue
+                if vm_obj._is_pkg_hook_allowed(jo.cls):
+                    continue
+                if not vm_obj._is_subclass(jo.cls, "Landroid/view/ViewGroup;"):
+                    continue
+                if vm_obj._resolve_method(jo.cls, jo.cls, "onLayout", "(ZIIII)V") is None:
+                    continue
+                needs_layout = bool(jo.fields.get("_layout_req")) or (not jo.fields.get("_laid_out") and len(node.children) == 0)
+                if not needs_layout:
+                    continue
+                wd = getattr(vm_obj, "wall_deadline", None)
+                if wd is not None and _tmod.monotonic() >= wd:
+                    break
+                old_b = getattr(vm_obj, "step_budget", None)
+                max_s = getattr(vm_obj, "max_steps", None)
+                cur_s = int(getattr(vm_obj, "steps", 0) or 0)
+                if isinstance(old_b, int) and old_b > 0 and cur_s >= old_b:
+                    break
+                if isinstance(max_s, int) and max_s > 0 and cur_s >= max_s:
+                    break
+                cap = cur_s + 150_000
+                if isinstance(old_b, int) and old_b > 0:
+                    cap = min(cap, old_b)
+                if isinstance(max_s, int) and max_s > 0:
+                    cap = min(cap, max_s)
+                bx, by, bw, bh = getattr(node, "_bounds", (0, 0, 0, 0))
+                w = int(bw) if bw > 0 else int(getattr(tree, "width", 380) or 380)
+                h = int(bh) if bh > 0 else int(getattr(tree, "height", 800) or 800)
+                vm_obj.step_budget = cap
+                hit_budget = False
+                try:
+                    if not jo.fields.get("_attached_dispatched"):
+                        jo.fields["_attached_dispatched"] = True
+                        jo.fields["_attached"] = 1
+                        if vm_obj._resolve_method(jo.cls, jo.cls, "onAttachedToWindow", "()V") is not None:
+                            _safe_frag_call(vm_obj, jo, "onAttachedToWindow", "()V", (jo,))
+                    stubs.resolve("Landroid/view/View;", "measure", "(II)V", [jo, EXACTLY | w, EXACTLY | h], False)
+                    stubs.resolve("Landroid/view/View;", "layout", "(IIII)V", [jo, int(bx), int(by), int(bx) + w, int(by) + h], False)
+                    did_work = True
+                except Exception as _et:
+                    emsg = str(_et)
+                    if type(_et).__name__ in ("DebugStop", "DalvikUnknownOpcode"):
+                        raise
+                    if type(_et).__name__ == "VmBudgetExceeded" or any(
+                        k in emsg for k in ("StepBudget", "WallBudget", "StackOverflow", "max_depth")
+                    ):
+                        hit_budget = True
+                    else:
+                        raise
+                finally:
+                    vm_obj.step_budget = old_b
+                if hit_budget:
+                    break
+            # Custom-View onDraw(Canvas) Pass (nur echte App-Subklassen mit eigenem onDraw)
+            for node in list(tree.root.walk()):
+                if not getattr(node, "visible", True):
+                    continue
+                jo = getattr(node, "_jobj", None)
+                if not isinstance(jo, JObject) or not jo.cls or jo.cls.startswith("Landroid/"):
+                    continue
+                if vm_obj._is_pkg_hook_allowed(jo.cls):
+                    continue
+                if jo.fields.get("_drawn_once") and not jo.fields.get("_invalidated"):
+                    continue
+                md_od = vm_obj._resolve_method(jo.cls, jo.cls, "onDraw", "(Landroid/graphics/Canvas;)V")
+                if md_od is None or str(getattr(md_od, "cls", "")).startswith("Landroid/"):
+                    continue
+                wd = getattr(vm_obj, "wall_deadline", None)
+                if wd is not None and _tmod.monotonic() >= wd:
+                    break
+                old_b = getattr(vm_obj, "step_budget", None)
+                max_s = getattr(vm_obj, "max_steps", None)
+                cur_s = int(getattr(vm_obj, "steps", 0) or 0)
+                if isinstance(old_b, int) and old_b > 0 and cur_s >= old_b:
+                    break
+                if isinstance(max_s, int) and max_s > 0 and cur_s >= max_s:
+                    break
+                cap = cur_s + 40_000
+                if isinstance(old_b, int) and old_b > 0:
+                    cap = min(cap, old_b)
+                if isinstance(max_s, int) and max_s > 0:
+                    cap = min(cap, max_s)
+                bx, by, bw, bh = getattr(node, "_bounds", (0, 0, 0, 0))
+                w = int(bw) if bw > 0 else int(getattr(tree, "width", 380) or 380)
+                h = int(bh) if bh > 0 else int(getattr(tree, "height", 800) or 800)
+                from core.java.canvas_recorder import CanvasRecorder
+                draw_rec = CanvasRecorder(w, h)
+                c_jo = JObject("Landroid/graphics/Canvas;", {"$rec": draw_rec, "_w": w, "_h": h})
+                vm_obj.step_budget = cap
+                hit_draw_budget = False
+                try:
+                    jo.fields["_drawn_once"] = True
+                    jo.fields["_invalidated"] = False
+                    _safe_frag_call(vm_obj, jo, "onDraw", "(Landroid/graphics/Canvas;)V", (jo, c_jo))
+                    if draw_rec.cmds:
+                        node.props["_canvas_rec"] = draw_rec
+                        node.props["_canvas_size"] = (w, h)
+                        did_work = True
+                except Exception as _ed:
+                    emsg = str(_ed)
+                    if type(_ed).__name__ in ("DebugStop", "DalvikUnknownOpcode"):
+                        raise
+                    if type(_ed).__name__ == "VmBudgetExceeded" or any(
+                        k in emsg for k in ("StepBudget", "WallBudget", "StackOverflow", "max_depth")
+                    ):
+                        hit_draw_budget = True
+                    else:
+                        raise
+                finally:
+                    vm_obj.step_budget = old_b
+                if hit_draw_budget:
+                    break
+            # SurfaceHolder / TextureView / GLSurfaceView Callback- & Render-Pass
+            for node in list(tree.root.walk()):
+                if not getattr(node, "visible", True):
+                    continue
+                jo = getattr(node, "_jobj", None)
+                if not isinstance(jo, JObject):
+                    continue
+                holder = jo.fields.get("_holder")
+                tex_lst = jo.fields.get("_surface_tex_listener")
+                gl_rend = jo.fields.get("_renderer")
+                if holder is None and tex_lst is None and gl_rend is None:
+                    continue
+                bx, by, bw, bh = getattr(node, "_bounds", (0, 0, 0, 0))
+                w = int(bw) if bw > 0 else int(getattr(tree, "width", 380) or 380)
+                h = int(bh) if bh > 0 else int(getattr(tree, "height", 800) or 800)
+                old_b = getattr(vm_obj, "step_budget", None)
+                cur_s = int(getattr(vm_obj, "steps", 0) or 0)
+                cap = cur_s + 50_000
+                if isinstance(old_b, int) and old_b > 0:
+                    cap = min(cap, old_b)
+                vm_obj.step_budget = cap
+                try:
+                    if isinstance(holder, JObject) and holder.fields.get("_callbacks") and not holder.fields.get("_surface_created_sent"):
+                        holder.fields["_surface_created_sent"] = True
+                        for cb in list(holder.fields.get("_callbacks") or ()):
+                            if isinstance(cb, JObject):
+                                _safe_frag_call(vm_obj, cb, "surfaceCreated", "(Landroid/view/SurfaceHolder;)V", (cb, holder))
+                                _safe_frag_call(vm_obj, cb, "surfaceChanged", "(Landroid/view/SurfaceHolder;III)V", (cb, holder, 1, w, h))
+                                did_work = True
+                    if isinstance(tex_lst, JObject) and not jo.fields.get("_tex_avail_sent"):
+                        jo.fields["_tex_avail_sent"] = True
+                        stx = jo.fields.setdefault("_surface_tex", JObject("Landroid/graphics/SurfaceTexture;", {"$view": node, "_w": w, "_h": h}))
+                        _safe_frag_call(vm_obj, tex_lst, "onSurfaceTextureAvailable", "(Landroid/graphics/SurfaceTexture;II)V", (tex_lst, stx, w, h))
+                        did_work = True
+                    if isinstance(gl_rend, JObject) and not jo.fields.get("_gl_drawn_once"):
+                        jo.fields["_gl_drawn_once"] = True
+                        from core.java.opengl_java_bridge import render_gl_surface_view
+                        if render_gl_surface_view(stubs, node, jo, w, h, vm=vm_obj):
+                            did_work = True
+                except Exception as _es:
+                    if type(_es).__name__ in ("DebugStop", "DalvikUnknownOpcode"):
+                        raise
+                finally:
+                    vm_obj.step_budget = old_b
+            if did_work:
+                tree.touch()
+                tree.ensure_layout()
+        finally:
+            if prev_vm is None:
+                stubs.vm = None
+            stubs._in_view_traversal = False
+        return did_work
+    stubs._perform_view_traversals = _perform_view_traversals
 
     def _is_act_finishing():
         ca = getattr(stubs, "_current_activity", None)
@@ -3273,6 +3842,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 if vnode is not None and vnode not in container_node.children:
                     container_node.add(vnode)
                 frag.fields["_view"] = v_obj
+                frag.fields.setdefault("mView", v_obj)
                 _init_custom_views(vnode)
                 _safe_frag_call(vm_obj, frag, "onViewCreated", "(Landroid/view/View;Landroid/os/Bundle;)V",
                                 (frag, v_obj, None))
@@ -3358,6 +3928,16 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                     if cnode is None and host_node is not None:
                         cnode = host_node
                     if cnode is not None and isinstance(frag, JObject):
+                        if tx.get("add_to_backstack") and isinstance(fm, JObject):
+                            bs = fm.fields.setdefault("_backstack", [])
+                            bs.append({
+                                "name": tx.get("backstack_name"),
+                                "cnode": cnode,
+                                "prev_children": list(cnode.children),
+                                "prev_fragments": list(fm_list or ()),
+                                "prev_by_id": dict(fm_by_id or {}),
+                                "prev_by_tag": dict(fm_by_tag or {}),
+                            })
                         if kind == "replace":
                             cnode.children.clear()
                         _mount_fragment_instance(frag, cnode, tag=ftag)
@@ -3397,6 +3977,13 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
         vm_obj = getattr(stubs, "vm", None)
         cur_act = getattr(stubs, "_current_activity", None)
         pkg = getattr(getattr(stubs, "profile", None), "package", None) or ""
+        rev_map = getattr(stubs, "_rev_res_idmap", None) or getattr(stubs, "_rev_idmap", None) or _rev_idmap
+        gate_on = bool(
+            vm_obj is not None
+            and getattr(vm_obj, "hook_gate_enabled", False)
+            and hasattr(vm_obj, "_resolve_method")
+            and not vm_obj._is_pkg_hook_allowed("Landroidx/fragment/app/FragmentManager;")
+        )
         for fc in list(root_node.walk()):
             fname = fc.props.get("fragment_name")
             if not fname or fc.props.get("$frag_mounted"):
@@ -3411,6 +3998,61 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
             frag = JObject(fdesc, {"$is_fragment": True, "_host_act": cur_act})
             if vm_obj is not None:
                 _safe_frag_call(vm_obj, frag, "<init>", "()V", (frag,))
+            res_id = getattr(fc, "res_id", None) or fc.props.get("res_id") or (rev_map.get(fc.vid) if fc.vid else 0) or 0
+            parent_vn = getattr(fc, "_parent", None)
+            parent_res_id = (
+                getattr(parent_vn, "res_id", None)
+                or (parent_vn.props.get("res_id") if parent_vn else None)
+                or (rev_map.get(parent_vn.vid) if parent_vn and parent_vn.vid else 0)
+                or 0
+            )
+            if gate_on and isinstance(cur_act, JObject):
+                fm = None
+                if vm_obj._resolve_method(cur_act.cls, cur_act.cls, "getSupportFragmentManager", "()Landroidx/fragment/app/FragmentManager;") is not None:
+                    fm = _safe_frag_call(vm_obj, cur_act, "getSupportFragmentManager", "()Landroidx/fragment/app/FragmentManager;", (cur_act,))
+                if isinstance(fm, JObject) and isinstance(fm.fields.get("mHost"), JObject):
+                    frag.fields["mFromLayout"] = 1
+                    frag.fields["mInLayout"] = 1
+                    frag.fields["mFragmentId"] = int(res_id)
+                    frag.fields["mContainerId"] = int(parent_res_id or res_id)
+                    frag.fields["mFragmentManager"] = fm
+                    frag.fields["mHost"] = fm.fields["mHost"]
+                    ftag = fc.props.get("tag")
+                    if ftag:
+                        frag.fields["mTag"] = JString(str(ftag))
+                    if fc.vid:
+                        stubs._fragments_by_id[fc.vid] = frag
+                    if isinstance(res_id, int) and res_id:
+                        stubs._fragments_by_id[res_id] = frag
+                    if ftag:
+                        if not hasattr(stubs, "_fragments_by_tag"):
+                            stubs._fragments_by_tag = {}
+                        stubs._fragments_by_tag[str(ftag)] = frag
+                    if vm_obj._resolve_method(fm.cls, fm.cls, "addFragment", "(Landroidx/fragment/app/Fragment;)Landroidx/fragment/app/FragmentStateManager;") is not None:
+                        old_budget = getattr(vm_obj, "step_budget", None)
+                        cur_steps = int(getattr(vm_obj, "steps", 0) or 0)
+                        if isinstance(old_budget, int) and old_budget > 0 and not getattr(vm_obj, "_strict_max_steps", False):
+                            vm_obj.step_budget = max(old_budget, cur_steps + 300_000)
+                        try:
+                            fsm = _safe_frag_call(
+                                vm_obj, fm, "addFragment",
+                                "(Landroidx/fragment/app/Fragment;)Landroidx/fragment/app/FragmentStateManager;",
+                                (fm, frag),
+                            )
+                            if isinstance(fsm, JObject):
+                                _safe_frag_call(vm_obj, fsm, "moveToExpectedState", "()V", (fsm,))
+                                _safe_frag_call(vm_obj, fsm, "ensureInflatedView", "()V", (fsm,))
+                                mview = frag.fields.get("mView")
+                                if isinstance(mview, JObject) and "$view" in mview.fields:
+                                    vnode = mview.fields["$view"]
+                                    if vnode is not None and vnode not in fc.children:
+                                        fc.add(vnode)
+                                    frag.fields["_view"] = mview
+                                    _init_custom_views(vnode)
+                                    tree.touch()
+                                    continue
+                        finally:
+                            vm_obj.step_budget = old_budget
             _mount_fragment_instance(frag, fc)
 
     stubs.register("Landroid/view/LayoutInflater;", "from",
@@ -3422,9 +4064,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                            lambda a: len(a[0].fields["$view"].children)
                            if (a and isinstance(a[0], JObject) and "$view" in a[0].fields) else 0)
     stubs.register_by_name("getChildAt", "(I)Landroid/view/View;",
-                           lambda a: (
-                               lambda ch: JObject(_widget_jcls(ch), {"$view": ch})
-                           )(a[0].fields["$view"].children[int(a[1])])
+                           lambda a: _wrap_node(a[0].fields["$view"].children[int(a[1])])
                            if (a and len(a) > 1 and isinstance(a[0], JObject) and "$view" in a[0].fields
                                and 0 <= int(a[1]) < len(a[0].fields["$view"].children)) else None)
     stubs.register_by_name("getLayoutParams", "()Landroid/view/ViewGroup$LayoutParams;",
@@ -3480,33 +4120,113 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
         return None
     stubs.register_by_name("setMargins", "(IIII)V", _lp_set_margins)
 
+    _OWNER_TAG_NAMES = (
+        "view_tree_lifecycle_owner",
+        "view_tree_saved_state_registry_owner",
+        "view_tree_view_model_store_owner",
+        "view_tree_on_back_pressed_dispatcher_owner",
+    )
+
+    def _sync_view_tree_owners(target_jo, act_obj=None):
+        if not isinstance(target_jo, JObject):
+            return
+        cur_act = act_obj or getattr(stubs, "_current_activity", None)
+        if not isinstance(cur_act, JObject):
+            return
+        tags = target_jo.fields.setdefault("_tags", {})
+        if isinstance(_rev_idmap, dict):
+            for onm in _OWNER_TAG_NAMES:
+                rid = _rev_idmap.get(onm)
+                if isinstance(rid, int) and rid:
+                    tags.setdefault(rid, cur_act)
+        if isinstance(_idmap_id_ref, dict):
+            for rid, rnm in _idmap_id_ref.items():
+                if rnm in _OWNER_TAG_NAMES and isinstance(rid, int) and rid:
+                    tags.setdefault(rid, cur_act)
+
+    def _dispatch_attached_to_window(root_node):
+        if root_node is None:
+            return
+        vm_cur = getattr(stubs, "vm", None)
+        for nd in list(root_node.walk()):
+            nd.props["$attached_dispatched"] = True
+            jo = getattr(nd, "_jobj", None)
+            if isinstance(jo, JObject):
+                jo.fields["_attached"] = True
+                listeners = list(jo.fields.get("_attach_listeners") or ())
+                if not listeners and isinstance(jo.fields.get("_addOnAttachStateChangeListener"), JObject):
+                    listeners = [jo.fields["_addOnAttachStateChangeListener"]]
+                if listeners and vm_cur is not None and hasattr(vm_cur, "invoke_virtual"):
+                    for lstn in listeners:
+                        if isinstance(lstn, JObject):
+                            try:
+                                vm_cur.invoke_virtual(lstn, "onViewAttachedToWindow", "(Landroid/view/View;)V", (lstn, jo))
+                            except Exception as e:
+                                emsg = str(e)
+                                if type(e).__name__ in ("DebugStop", "DalvikUnknownOpcode") or any(
+                                    k in emsg for k in ("StepBudget", "WallBudget", "StackOverflow", "max_depth")
+                                ):
+                                    raise
+
     def _refresh_decor_after_root():
         cands = [getattr(stubs, "_window_singleton", None)]
         cur_act = getattr(stubs, "_current_activity", None)
         if isinstance(cur_act, JObject):
             cands.append(cur_act.fields.get("_window"))
+        root_jo = _wrap_node(tree.root) if tree.root is not None else None
+        if isinstance(root_jo, JObject):
+            _sync_view_tree_owners(root_jo, cur_act)
         for w_obj in cands:
-            if isinstance(w_obj, JObject):
+            if isinstance(w_obj, JObject) and not w_obj.fields.get("_is_dialog_window"):
                 dc = w_obj.fields.get("decor")
-                if isinstance(dc, JObject) and dc.fields.get("$decor_placeholder") and tree.root is not None:
-                    dc.fields["$view"] = tree.root
-                    dc.fields.pop("$decor_placeholder", None)
+                if isinstance(dc, JObject):
+                    _sync_view_tree_owners(dc, cur_act)
+                    if tree.root is not None:
+                        if dc.fields.get("$view") is not tree.root:
+                            dc.fields["$view"] = tree.root
+                            dc.fields.pop("$decor_placeholder", None)
+                        if isinstance(root_jo, JObject):
+                            if dc is not root_jo:
+                                root_jo.fields["_decor_parent"] = dc
+                            dc_tags = dc.fields.get("_tags")
+                            if isinstance(dc_tags, dict):
+                                r_tags = root_jo.fields.setdefault("_tags", {})
+                                for tk, tv in dc_tags.items():
+                                    r_tags.setdefault(tk, tv)
 
     def _ensure_decor_view(win_obj):
         if not isinstance(win_obj, JObject):
             win_obj = stubs._mk_window() if hasattr(stubs, "_mk_window") else JObject("Landroid/view/Window;", {})
         deco = win_obj.fields.get("decor")
         if not isinstance(deco, JObject):
-            deco = JObject("Landroid/view/View;", {"__role": "DecorView"})
+            deco = JObject("Landroid/view/View;", {"__role": "DecorView", "_attached": True})
             win_obj.fields["decor"] = deco
-        if tree.root is not None:
-            if deco.fields.get("$view") is None or deco.fields.get("$decor_placeholder"):
+        _sync_view_tree_owners(deco)
+        if tree.root is not None and not win_obj.fields.get("_is_dialog_window"):
+            cur_v = deco.fields.get("$view")
+            if cur_v is None or deco.fields.get("$decor_placeholder") or (
+                cur_v is not tree.root and getattr(cur_v, "_parent", None) is None
+            ):
                 deco.fields["$view"] = tree.root
                 deco.fields.pop("$decor_placeholder", None)
+            root_jo = _wrap_node(tree.root)
+            if isinstance(root_jo, JObject):
+                if deco is not root_jo:
+                    root_jo.fields["_decor_parent"] = deco
+                _sync_view_tree_owners(root_jo)
+                dc_tags = deco.fields.get("_tags")
+                if isinstance(dc_tags, dict):
+                    r_tags = root_jo.fields.setdefault("_tags", {})
+                    for tk, tv in dc_tags.items():
+                        r_tags.setdefault(tk, tv)
         elif deco.fields.get("$view") is None:
             vn = ViewNode(cls="FrameLayout", vid="decor")
+            content_vn = ViewNode(cls="FrameLayout", vid="content",
+                                  props={"id": "content", "res_id": 0x01020002})
+            vn.add(content_vn)
             vn._jobj = deco
             vn._tree = tree
+            content_vn._tree = tree
             deco.fields["$view"] = vn
             deco.fields["$decor_placeholder"] = True
         return deco
@@ -3570,6 +4290,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 _mount_fragments(n)
                 tree.set_root(n)
                 _refresh_decor_after_root()
+                _dispatch_attached_to_window(n)
         return None
     stubs.register_by_name("setContentView", "(Landroid/view/View;)V", _set_content)
     stubs.register_by_name("setContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V", _set_content)
@@ -3733,6 +4454,12 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
         dr = getattr(ar, "_drain_runnables", None) if ar is not None else None
         if callable(dr):
             dr()
+        tk = getattr(stubs, "tick_choreographer_frame", None)
+        if callable(tk):
+            try:
+                tk(max_frames=1)
+            except Exception:
+                pass
 
     def _invoke_dlg_listener(dlg_obj, blst, which):
         vm_i = getattr(stubs, "vm", None)
@@ -3771,7 +4498,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
 
     def _mount_dialog_overlay(dlg_obj, title="", msg="", custom_vn=None, buttons=None):
         if tree.root is None:
-            return
+            tree.set_root(ViewNode("FrameLayout", props={"role": "dialog_host"}))
         # Alte Instanz dieses Dialogs entfernen
         tree.root.children = [
             c for c in tree.root.children
@@ -3909,6 +4636,50 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
     stubs.register_by_name("dismiss", "()V", lambda a: _dismiss_dialog_overlay(a[0] if a else None))
     stubs.register_by_name("cancel", "()V", lambda a: _dismiss_dialog_overlay(a[0] if a else None))
 
+    def _gms_task_listener(name):
+        def _fn(a):
+            task_obj = a[0] if a and isinstance(a[0], JObject) else JObject("Lcom/google/android/gms/tasks/Task;", {"$done": True})
+            listener = a[-1] if len(a) > 1 else None
+            vm_i = getattr(stubs, "vm", None)
+            if isinstance(listener, JObject) and vm_i is not None:
+                res_val = task_obj.fields.get("$res")
+                exc_val = task_obj.fields.get("$exc")
+                try:
+                    if name == "addOnCompleteListener":
+                        vm_i.invoke(listener.cls, "onComplete", "(Lcom/google/android/gms/tasks/Task;)V", (listener, task_obj))
+                    elif name == "addOnSuccessListener" and exc_val is None:
+                        vm_i.invoke(listener.cls, "onSuccess", "(Ljava/lang/Object;)V", (listener, res_val))
+                    elif name == "addOnFailureListener" and exc_val is not None:
+                        vm_i.invoke(listener.cls, "onFailure", "(Ljava/lang/Exception;)V", (listener, exc_val))
+                    elif name == "continueWith":
+                        c_res = vm_i.invoke(listener.cls, "then", "(Lcom/google/android/gms/tasks/Task;)Ljava/lang/Object;", (listener, task_obj))
+                        return JObject("Lcom/google/android/gms/tasks/Task;", {"$done": True, "$res": c_res})
+                except _VM_STOP_EXCS:
+                    raise
+                except Exception:
+                    pass
+            return task_obj
+        return _fn
+
+    _GMS_T = "Lcom/google/android/gms/tasks/Task;"
+    stubs.register(_GMS_T, "isComplete", "()Z", lambda a: 1)
+    stubs.register(_GMS_T, "isSuccessful", "()Z", lambda a: 1)
+    stubs.register(_GMS_T, "isCanceled", "()Z", lambda a: 0)
+    stubs.register(_GMS_T, "getException", "()Ljava/lang/Exception;", lambda a: None)
+    stubs.register(_GMS_T, "getResult", "()Ljava/lang/Object;",
+                   lambda a: a[0].fields.get("$res") if a and isinstance(a[0], JObject) and "$res" in a[0].fields else JString("stub-fcm-token"))
+    for _tm, _ts in (
+        ("addOnCompleteListener", "(Lcom/google/android/gms/tasks/OnCompleteListener;)Lcom/google/android/gms/tasks/Task;"),
+        ("addOnCompleteListener", "(Landroid/app/Activity;Lcom/google/android/gms/tasks/OnCompleteListener;)Lcom/google/android/gms/tasks/Task;"),
+        ("addOnCompleteListener", "(Ljava/util/concurrent/Executor;Lcom/google/android/gms/tasks/OnCompleteListener;)Lcom/google/android/gms/tasks/Task;"),
+        ("addOnSuccessListener", "(Lcom/google/android/gms/tasks/OnSuccessListener;)Lcom/google/android/gms/tasks/Task;"),
+        ("addOnSuccessListener", "(Landroid/app/Activity;Lcom/google/android/gms/tasks/OnSuccessListener;)Lcom/google/android/gms/tasks/Task;"),
+        ("addOnSuccessListener", "(Ljava/util/concurrent/Executor;Lcom/google/android/gms/tasks/OnSuccessListener;)Lcom/google/android/gms/tasks/Task;"),
+        ("addOnFailureListener", "(Lcom/google/android/gms/tasks/OnFailureListener;)Lcom/google/android/gms/tasks/Task;"),
+        ("continueWith", "(Lcom/google/android/gms/tasks/Continuation;)Lcom/google/android/gms/tasks/Task;"),
+    ):
+        stubs.register(_GMS_T, _tm, _ts, _gms_task_listener(_tm))
+
     for _ab_cls in ("Landroid/app/AlertDialog$Builder;", "Landroidx/appcompat/app/AlertDialog$Builder;"):
         stubs.register(_ab_cls, "<init>", "(Landroid/content/Context;)V", lambda a: a[0] if a else None)
         stubs.register(_ab_cls, "<init>", "(Landroid/content/Context;I)V", lambda a: a[0] if a else None)
@@ -3949,6 +4720,15 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
             stubs.register(_ab_cls, "setNegativeButton", _bsig, _ab_set_btn(-2))
             stubs.register(_ab_cls, "setNeutralButton", _bsig, _ab_set_btn(-3))
         stubs.register(_ab_cls, "setView", "(Landroid/view/View;)%s" % _ab_cls, _ab_set_view)
+        stubs.register(_ab_cls, "setCancelable", "(Z)%s" % _ab_cls,
+                       lambda a: (a[0].fields.__setitem__("$dlg_cancelable", bool(a[1] if len(a) > 1 else True)), a[0])[1] if a and isinstance(a[0], JObject) else None)
+        stubs.register(_ab_cls, "setIcon", "(I)%s" % _ab_cls, lambda a: a[0] if a else None)
+        stubs.register(_ab_cls, "setIcon", "(Landroid/graphics/drawable/Drawable;)%s" % _ab_cls, lambda a: a[0] if a else None)
+        stubs.register(_ab_cls, "setOnCancelListener", "(Landroid/content/DialogInterface$OnCancelListener;)%s" % _ab_cls,
+                       lambda a: (a[0].fields.__setitem__("_on_cancel", a[1] if len(a) > 1 else None), a[0])[1] if a and isinstance(a[0], JObject) else None)
+        stubs.register(_ab_cls, "setOnDismissListener", "(Landroid/content/DialogInterface$OnDismissListener;)%s" % _ab_cls,
+                       lambda a: (a[0].fields.__setitem__("_on_dismiss", a[1] if len(a) > 1 else None), a[0])[1] if a and isinstance(a[0], JObject) else None)
+        stubs.register(_ab_cls, "setOnKeyListener", "(Landroid/content/DialogInterface$OnKeyListener;)%s" % _ab_cls, lambda a: a[0] if a else None)
         def _ab_create(a):
             b = a[0] if a and isinstance(a[0], JObject) else JObject(_ab_cls)
             dfields = {
@@ -4138,6 +4918,12 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
     def _apply_bmp_to_node(n, bmp):
         if n is None or not isinstance(bmp, JObject):
             return False
+        if bmp.fields.get("_canvas_dirty"):
+            try:
+                from core.java.canvas_rasterizer import sync_bitmap_from_recorder
+                sync_bitmap_from_recorder(bmp)
+            except Exception:
+                pass
         raw = bmp.fields.get("_bytes")
         if not raw and ("_pixels" in bmp.fields or "_erase" in bmp.fields):
             try:
@@ -4305,16 +5091,228 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
     _name2str = {}
     _menu_idmap = {}
     _parse_menu_fn = None
+    _ANDROID_ATTR_IDS = {
+        0x0101000e: "enabled",
+        0x01010031: "colorBackground",
+        0x01010036: "textColorPrimary",
+        0x01010056: "windowNoTitle",
+        0x01010057: "windowIsFloating",
+        0x01010095: "textSize",
+        0x01010098: "textColor",
+        0x010100af: "gravity",
+        0x010100c4: "orientation",
+        0x010100d0: "id",
+        0x010100d4: "background",
+        0x010100dc: "visibility",
+        0x010100f2: "layout",
+        0x010100f4: "layout_width",
+        0x010100f5: "layout_height",
+        0x01010119: "src",
+        0x0101014f: "text",
+        0x01010150: "hint",
+        0x010101eb: "widgetLayout",
+        0x010103ac: "fontFamily",
+        0x01010433: "colorPrimary",
+        0x01010434: "colorPrimaryDark",
+        0x01010435: "colorAccent",
+    }
+    _MATERIAL_DEFAULT_ATTRS = {
+        "colorPrimary": "#6200EE",
+        "colorPrimaryDark": "#3700B3",
+        "colorAccent": "#03DAC5",
+        "colorPrimaryVariant": "#3700B3",
+        "colorOnPrimary": "#FFFFFF",
+        "colorSecondary": "#03DAC5",
+        "colorSecondaryVariant": "#018786",
+        "colorOnSecondary": "#000000",
+        "colorSurface": "#FFFFFF",
+        "colorOnSurface": "#000000",
+        "colorBackground": "#FFFFFF",
+        "colorOnBackground": "#000000",
+        "colorError": "#B00020",
+        "colorOnError": "#FFFFFF",
+        "isMaterialTheme": "true",
+        "isMaterial3Theme": "true",
+        "windowNoTitle": "true",
+        "windowActionBar": "false",
+        "windowIsFloating": "false",
+    }
+
+    def _parse_attr_val(raw_val):
+        s = str(raw_val or "").strip()
+        low = s.lower()
+        out_t = {"raw": s, "str": s}
+        if low in ("true", "false"):
+            b = 1 if low == "true" else 0
+            out_t["bool"] = b
+            out_t["int"] = b
+            return out_t
+        if s.startswith("#"):
+            hx = s[1:]
+            try:
+                if len(hx) == 6:
+                    cval = 0xFF000000 | int(hx, 16)
+                elif len(hx) == 8:
+                    cval = int(hx, 16)
+                elif len(hx) == 3:
+                    r, g, b = (int(c * 2, 16) for c in hx)
+                    cval = (0xFF << 24) | (r << 16) | (g << 8) | b
+                else:
+                    cval = None
+                if cval is not None:
+                    sc = cval - 0x100000000 if cval >= 0x80000000 else cval
+                    out_t["color"] = sc
+                    out_t["int"] = sc
+                    return out_t
+            except Exception:
+                pass
+        if s.startswith("@"):
+            ref = s.split("/", 1)[-1]
+            if s.startswith("@string/"):
+                sv = (getattr(stubs, "_strmap_name", None) or {}).get(ref)
+                if sv is not None:
+                    out_t["str"] = sv
+                rid = (getattr(stubs, "_str_rev_idmap", None) or {}).get(ref)
+                if rid:
+                    out_t["res_id"] = rid
+            elif s.startswith("@color/"):
+                col = (getattr(stubs, "_color_name2int", None) or {}).get(ref)
+                if col is not None:
+                    out_t["color"] = col
+                    out_t["int"] = col
+            elif s.startswith("@dimen/"):
+                px = (getattr(stubs, "_dimen_name2px", None) or {}).get(ref)
+                if px is not None:
+                    out_t["float"] = float(px)
+                    out_t["int"] = int(round(px))
+            elif s.startswith("@id/") or s.startswith("@+id/"):
+                rid = _rev_idmap.get(ref)
+                if rid:
+                    out_t["res_id"] = rid
+                    out_t["int"] = rid
+            elif s.startswith(("@drawable/", "@mipmap/")):
+                rid = (getattr(stubs, "_draw_rev_idmap", None) or {}).get(ref)
+                if rid:
+                    out_t["res_id"] = rid
+                    out_t["int"] = rid
+            elif s.startswith("@layout/"):
+                lid = (_idmap_by_name.get(ref) if isinstance(_idmap_by_name, dict) else None)
+                if lid:
+                    out_t["res_id"] = lid
+                    out_t["int"] = lid
+            return out_t
+        for suf, mul in (("dip", 2.75), ("dp", 2.75), ("sp", 2.75), ("px", 1.0)):
+            if low.endswith(suf):
+                try:
+                    fv = float(low[:-len(suf)]) * mul
+                    out_t["float"] = fv
+                    out_t["int"] = int(round(fv))
+                    return out_t
+                except Exception:
+                    pass
+        try:
+            if "." in s:
+                fv = float(s)
+                out_t["float"] = fv
+                out_t["int"] = int(round(fv))
+            else:
+                iv = int(s, 0)
+                out_t["int"] = iv
+                out_t["float"] = float(iv)
+        except Exception:
+            pass
+        return out_t
+
+    _idmap_by_name = {}
+    _pref_styles_ref = {"by_attr": {}, "by_layout_name": {}}
+
+    def _resolve_styled_attrs(a, vm_cur):
+        def_attr = int(a[3]) if (len(a) > 3 and isinstance(a[3], int)) else 0
+        by_attr = _pref_styles_ref.get("by_attr") or {}
+        by_lname = _pref_styles_ref.get("by_layout_name") or {}
+        info = dict(by_attr.get(def_attr) or {})
+        if "widgetLayout" not in info and vm_cur is not None:
+            for fr in reversed(getattr(vm_cur, "_frames", ()) or ()):
+                fcls = getattr(getattr(fr, "md", None), "cls", "") or ""
+                if "SwitchPreferenceCompat" in fcls:
+                    wid = by_lname.get("preference_widget_switch_compat") or by_lname.get("preference_switch")
+                    if wid:
+                        info["widgetLayout"] = wid
+                    break
+                if "SwitchPreference" in fcls:
+                    wid = by_lname.get("preference_widget_switch") or by_lname.get("preference_switch")
+                    if wid:
+                        info["widgetLayout"] = wid
+                    break
+                if "CheckBoxPreference" in fcls:
+                    wid = by_lname.get("preference_widget_checkbox")
+                    if wid:
+                        info["widgetLayout"] = wid
+                    break
+        out = {}
+        if info.get("layout"):
+            out[3] = info["layout"]
+            out[27] = info["layout"]
+        if info.get("widgetLayout"):
+            out[9] = info["widgetLayout"]
+            out[35] = info["widgetLayout"]
+
+        attr_set = None
+        styleable = None
+        for _arg in a[1:]:
+            if attr_set is None and isinstance(_arg, JObject) and (
+                "$xml_attrs" in _arg.fields or "AttributeSet" in (_arg.cls or "")
+            ):
+                attr_set = _arg
+            elif styleable is None and getattr(_arg, "eltype", None) == "[I":
+                styleable = list(getattr(_arg, "data", None) or ())
+        if styleable:
+            xml_attrs = (attr_set.fields.get("$xml_attrs") or {}) if attr_set is not None else {}
+            amap = getattr(stubs, "_attr_idmap", None) or {}
+            tmap = getattr(stubs, "_theme_attr_map", None) or {}
+            typed = {}
+            for _idx, _raw_aid in enumerate(styleable):
+                _aid = int(_raw_aid or 0)
+                _aname = amap.get(_aid) or _ANDROID_ATTR_IDS.get(_aid)
+                if not _aname:
+                    continue
+                _raw_v = None
+                for _cand_k in (_aname, f"android:{_aname}", f"app:{_aname}"):
+                    if _cand_k in xml_attrs:
+                        _raw_v = xml_attrs[_cand_k]
+                        break
+                if _raw_v is None:
+                    for _cand_k in (_aname, f"android:{_aname}"):
+                        if _cand_k in tmap:
+                            _raw_v = tmap[_cand_k]
+                            break
+                if _raw_v is None and _aname in _MATERIAL_DEFAULT_ATTRS:
+                    _raw_v = _MATERIAL_DEFAULT_ATTRS[_aname]
+                if _raw_v is not None:
+                    _parsed = _parse_attr_val(_raw_v)
+                    typed[_idx] = _parsed
+                    if _idx not in out and "int" in _parsed:
+                        out[_idx] = _parsed["int"]
+            if typed:
+                out["__typed__"] = typed
+        return out
+
+    stubs._styled_attrs_resolver = _resolve_styled_attrs
+    stubs._material_default_attrs = dict(_MATERIAL_DEFAULT_ATTRS)
+
     if app_root:
         from core.java.layout_inflater import (
             build_resmap, inflate_res, build_id_map, build_string_map,
             build_drawable_map, build_array_map, build_pref_style_map,
             build_bool_map, build_integer_map, _public_type_map,
             build_menu_map, parse_menu_xml,
+            build_font_map, build_color_map, build_dimen_map, build_theme_attr_map,
         )
         _parse_menu_fn = parse_menu_xml
         _idmap = build_resmap(app_root)
+        _idmap_by_name.update({nm: rid for rid, nm in (_idmap or {}).items()})
         _idmap_id = build_id_map(app_root)
+        _idmap_id.setdefault(0x01020002, "content")
         _idmap_id_ref.update(_idmap_id)
         for _rid, _rnm in _idmap_id.items():
             _rev_idmap[_rnm] = _rid
@@ -4326,9 +5324,22 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
         _bool_idmap, _ = build_bool_map(app_root)
         _int_idmap, _ = build_integer_map(app_root)
         _, _dim_id2name = _public_type_map(app_root, "dimen")
+        _, _attr_id2name = _public_type_map(app_root, "attr")
+        _font_idmap = build_font_map(app_root)
+        _col_idmap, _col_name2int = build_color_map(app_root)
+        _dim_idmap, _dim_name2px = build_dimen_map(app_root)
+        _theme_attr_map = build_theme_attr_map(app_root)
+        stubs._attr_idmap = _attr_id2name
+        stubs._font_idmap = _font_idmap
+        stubs._color_idmap = _col_idmap
+        stubs._color_name2int = _col_name2int
+        stubs._dimen_idmap = _dim_idmap
+        stubs._dimen_name2px = _dim_name2px
+        stubs._theme_attr_map = _theme_attr_map
         stubs._drawmap = build_drawable_map(app_root)
         stubs._res_idmap = _idmap_id
         stubs._rev_idmap = _rev_idmap
+        stubs._rev_res_idmap = _rev_idmap
         stubs._strmap_id = _strmap_id
         stubs._strmap_name = _name2str
         stubs._str_rev_idmap = {nm: rid for rid, nm in _str_id2name.items()}
@@ -4338,40 +5349,8 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
         stubs._int_idmap = _int_idmap
         stubs._app_root = app_root
         _pref_styles = build_pref_style_map(app_root)
-
-        def _resolve_styled_attrs(a, vm_cur):
-            def_attr = int(a[3]) if (len(a) > 3 and isinstance(a[3], int)) else 0
-            by_attr = _pref_styles.get("by_attr") or {}
-            by_lname = _pref_styles.get("by_layout_name") or {}
-            info = dict(by_attr.get(def_attr) or {})
-            if "widgetLayout" not in info and vm_cur is not None:
-                for fr in reversed(getattr(vm_cur, "_frames", ()) or ()):
-                    fcls = getattr(getattr(fr, "md", None), "cls", "") or ""
-                    if "SwitchPreferenceCompat" in fcls:
-                        wid = by_lname.get("preference_widget_switch_compat") or by_lname.get("preference_switch")
-                        if wid:
-                            info["widgetLayout"] = wid
-                        break
-                    if "SwitchPreference" in fcls:
-                        wid = by_lname.get("preference_widget_switch") or by_lname.get("preference_switch")
-                        if wid:
-                            info["widgetLayout"] = wid
-                        break
-                    if "CheckBoxPreference" in fcls:
-                        wid = by_lname.get("preference_widget_checkbox")
-                        if wid:
-                            info["widgetLayout"] = wid
-                        break
-            out = {}
-            if info.get("layout"):
-                out[3] = info["layout"]
-                out[27] = info["layout"]
-            if info.get("widgetLayout"):
-                out[9] = info["widgetLayout"]
-                out[35] = info["widgetLayout"]
-            return out
-
-        stubs._styled_attrs_resolver = _resolve_styled_attrs
+        _pref_styles_ref.update(_pref_styles)
+        _refresh_decor_after_root()
         try:
             from core.java.drawable_loader import get_drawable_resolver
             _resv = get_drawable_resolver(app_root)
@@ -4402,6 +5381,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                     _mount_fragments(n)
                     tree.set_root(n)
                     _refresh_decor_after_root()
+                    _dispatch_attached_to_window(n)
             return None
         stubs.register_by_name("setContentView", "(I)V", _set_content_res)
 
@@ -4421,6 +5401,8 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                                         parent_node.add(_mc)
                             elif n not in parent_node.children:
                                 parent_node.add(n)
+                            if getattr(parent_node, "_tree", None) is not None or parent_node is tree.root:
+                                _dispatch_attached_to_window(n)
                             tree.touch()
                             return a[2]
                     return _wrap_node(n)
@@ -4430,23 +5412,52 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                      "(ILandroid/view/ViewGroup;Z)Landroid/view/View;"):
             stubs.register_by_name("inflate", _sig, _inflate)
 
+        def _find_by_resid(vn_cur, want_id):
+            if vn_cur is None:
+                return None
+            if getattr(vn_cur, "res_id", None) == want_id or (getattr(vn_cur, "props", None) or {}).get("res_id") == want_id:
+                return vn_cur
+            for _ch in getattr(vn_cur, "children", ()) or ():
+                _hit = _find_by_resid(_ch, want_id)
+                if _hit is not None:
+                    return _hit
+            return None
+
         def _find_view(a):
             if len(a) > 1:
                 try:
-                    name = _idmap_id.get(int(a[1]))
+                    tid = int(a[1])
                 except Exception:
-                    name = None
-                if name:
-                    root_search = None
-                    if a and isinstance(a[0], JObject) and "$view" in a[0].fields:
-                        root_search = a[0].fields["$view"]
-                    elif a and isinstance(a[0], JObject):
-                        root_search = _dialog_content_node(a[0]) or tree.root
-                    elif tree.root is not None:
-                        root_search = tree.root
-                    node = root_search.find(name) if root_search is not None else None
+                    return 0
+                name = _idmap_id.get(tid)
+                root_search = None
+                if a and isinstance(a[0], JObject) and "$view" in a[0].fields:
+                    root_search = a[0].fields["$view"]
+                elif a and isinstance(a[0], JObject) and isinstance(a[0].fields.get("decor"), JObject) and "$view" in a[0].fields["decor"].fields:
+                    root_search = a[0].fields["decor"].fields["$view"]
+                elif a and isinstance(a[0], JObject):
+                    root_search = _dialog_content_node(a[0]) or tree.root
+                elif tree.root is not None:
+                    root_search = tree.root
+                if root_search is not None:
+                    node = root_search.find(name) if name else None
+                    if node is None:
+                        node = _find_by_resid(root_search, tid)
                     if node is not None:
                         return _wrap_node(node)
+                if tree.root is not None and root_search is not tree.root and a and isinstance(a[0], JObject):
+                    is_win_like = (
+                        a[0].fields.get("__role") == "DecorView"
+                        or "decor" in a[0].fields
+                        or "Window" in (a[0].cls or "")
+                        or "$view" not in a[0].fields
+                    ) and not _is_dialog_obj(a[0])
+                    if is_win_like:
+                        node = tree.root.find(name) if name else None
+                        if node is None:
+                            node = _find_by_resid(tree.root, tid)
+                        if node is not None:
+                            return _wrap_node(node)
             return 0
         stubs.register_by_name("findViewById", "(I)Landroid/view/View;", _find_view)
         stubs._strmap_id = _strmap_id
@@ -4577,9 +5588,20 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
     stubs.register("Landroid/content/ComponentName;", "<init>",
                    "(Landroid/content/Context;Ljava/lang/Class;)V",
                    lambda a: a[0].fields.__setitem__("cls", a[2].fields.get("name") if isinstance(a[2], JObject) else None) if len(a) > 2 and isinstance(a[0], JObject) else None)
+    def _cn_init_str(a):
+        if len(a) > 2 and isinstance(a[0], JObject):
+            pkg = _text(a[1]) or ""
+            cls_nm = _text(a[2]) or ""
+            if cls_nm.startswith(".") and pkg:
+                cls_nm = pkg + cls_nm
+            a[0].fields["pkg"] = pkg
+            a[0].fields["cls"] = cls_nm
+        return None
     stubs.register("Landroid/content/ComponentName;", "<init>",
                    "(Landroid/content/Context;Ljava/lang/String;)V",
                    lambda a: a[0].fields.__setitem__("cls", _text(a[2])) if len(a) > 2 and isinstance(a[0], JObject) else None)
+    stubs.register("Landroid/content/ComponentName;", "<init>",
+                   "(Ljava/lang/String;Ljava/lang/String;)V", _cn_init_str)
 
     def _start_activity(a):
         if len(a) > 1 and isinstance(a[1], JObject):
@@ -4591,6 +5613,16 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
             if uri.startswith(("http://", "https://", "file:///android_asset/")):
                 _record_web_event("action_view", uri)
             tgt = a[1].fields.get("$target")
+            if not tgt:
+                comp = a[1].fields.get("component")
+                if isinstance(comp, JObject):
+                    cls_nm = _text(comp.fields.get("cls") or comp.fields.get("mClass") or comp.fields.get("className") or comp.fields.get("name")) or ""
+                    pkg_nm = _text(comp.fields.get("pkg") or comp.fields.get("mPackage")) or ""
+                    if cls_nm.startswith(".") and pkg_nm:
+                        cls_nm = pkg_nm + cls_nm
+                    tgt = cls_nm or None
+                    if tgt:
+                        a[1].fields["$target"] = tgt
             if tgt:
                 stubs._pending_nav_target = tgt
                 stubs._pending_nav_intent = a[1]
@@ -5356,24 +6388,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 if logical and isinstance(logical[0], JObject):
                     _node(logical[0], "FrameLayout")
                 return True, None
-            if static and cls == "Landroidx/security/crypto/EncryptedSharedPreferences;" and name == "create":
-                ctx = next(
-                    (a for a in logical if isinstance(a, JObject) and ("Context" in a.cls or "Activity" in a.cls or "Application" in a.cls)),
-                    None,
-                )
-                if ctx is None:
-                    ctx = getattr(stubs, "_current_activity", None) or getattr(stubs, "application", None)
-                ptypes = _sig_param_types(sig)
-                fname_arg = logical[1] if (ptypes and ptypes[0] == "Landroid/content/Context;" and len(logical) > 1) else (logical[0] if logical else None)
-                fname_str = _text(fname_arg) or "encrypted_prefs"
-                _, sp_obj = stubs.resolve(
-                    "Landroid/content/Context;",
-                    "getSharedPreferences",
-                    "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
-                    [ctx, JString(fname_str), 0],
-                    False,
-                )
-                return True, sp_obj
+            # Schritt 4f: EncryptedSharedPreferences.create-Bypass abgeklemmt -> echte APK-Tink-Klasse laeuft.
             if static and name == "getColor" and sig.endswith(")I") and cls in (
                 "Landroidx/core/content/ContextCompat;",
                 "Landroidx/core/content/res/ResourcesCompat;",
@@ -5451,132 +6466,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                     _flush_fragment_transactions()
                     tree.touch()
                 return True, None
-            if (cls == "Lcom/squareup/picasso/Utils$1;" or recv.cls == "Lcom/squareup/picasso/Utils$1;") and name == "handleMessage":
-                return True, None
-            if (
-                cls in ("Lcom/google/zxing/MultiFormatWriter;", "Lcom/google/zxing/qrcode/QRCodeWriter;", "Lcom/google/zxing/Writer;")
-                or recv.cls in ("Lcom/google/zxing/MultiFormatWriter;", "Lcom/google/zxing/qrcode/QRCodeWriter;")
-            ) and sig.endswith(")Lcom/google/zxing/common/BitMatrix;") and len(logical) >= 5:
-                content_z = _text(logical[1])
-                if not content_z:
-                    return False, None
-                fmt_z = logical[2]
-                rw_z = int(logical[3] or 0) if isinstance(logical[3], int) else 0
-                rh_z = int(logical[4] or 0) if isinstance(logical[4], int) else 0
-                return True, _build_zxing_bitmatrix(content_z, fmt_z, rw_z, rh_z)
-            if cls == "Lcom/google/zxing/common/BitMatrix;" or recv.cls == "Lcom/google/zxing/common/BitMatrix;":
-                if name in ("b", "get") and sig == "(II)Z" and len(logical) >= 3:
-                    fx_z, fy_z = int(logical[1] or 0), int(logical[2] or 0)
-                    fr_z = recv.fields.get("_fast_rows")
-                    if isinstance(fr_z, list):
-                        return True, (1 if (0 <= fy_z < len(fr_z) and 0 <= fx_z < len(fr_z[fy_z]) and fr_z[fy_z][fx_z]) else 0)
-                    rs_z = int(recv.fields.get("c") or recv.fields.get("rowSize") or 0)
-                    da_z = recv.fields.get("d") or recv.fields.get("bits")
-                    if rs_z > 0 and hasattr(da_z, "data") and fy_z >= 0 and fx_z >= 0:
-                        bi_z = fy_z * rs_z + (fx_z >> 5)
-                        if 0 <= bi_z < len(da_z.data):
-                            return True, ((int(da_z.data[bi_z]) >> (fx_z & 31)) & 1)
-                    return True, 0
-                if name == "getWidth" and sig == "()I":
-                    return True, int(recv.fields.get("a") or recv.fields.get("width") or 0)
-                if name == "getHeight" and sig == "()I":
-                    return True, int(recv.fields.get("b") or recv.fields.get("height") or 0)
-            if (cls == "Lcom/journeyapps/barcodescanner/BarcodeEncoder;" or recv.cls == "Lcom/journeyapps/barcodescanner/BarcodeEncoder;") and name == "createBitmap" and sig == "(Lcom/google/zxing/common/BitMatrix;)Landroid/graphics/Bitmap;" and len(logical) >= 2 and isinstance(logical[1], JObject):
-                bm_in = logical[1]
-                bw_e = max(1, int(bm_in.fields.get("a") or bm_in.fields.get("width") or 64))
-                bh_e = max(1, int(bm_in.fields.get("b") or bm_in.fields.get("height") or 64))
-                fr_e = bm_in.fields.get("_fast_rows")
-                pxs_e = [-1] * (bw_e * bh_e)
-                if isinstance(fr_e, list):
-                    for yy_e in range(min(bh_e, len(fr_e))):
-                        rb_e = fr_e[yy_e]
-                        for xx_e in range(min(bw_e, len(rb_e))):
-                            if rb_e[xx_e]:
-                                pxs_e[yy_e * bw_e + xx_e] = -0x1000000
-                out_bmp_e = JObject("Landroid/graphics/Bitmap;", {"_w": bw_e, "_h": bh_e, "_pixels": pxs_e, "_mut": 1, "_alpha": 1})
-                try:
-                    from core.java.view_breadth_g16 import encode_bitmap_png
-                    encode_bitmap_png(out_bmp_e)
-                except Exception:
-                    pass
-                return True, out_bmp_e
-            if (cls == "Lcom/squareup/picasso/Picasso;" or "Picasso" in (recv.cls or "")) and name in ("load", "d") and sig.endswith(")Lcom/squareup/picasso/RequestCreator;") and len(logical) > 1:
-                if isinstance(logical[1], int):
-                    rid_p = int(logical[1])
-                    return True, JObject("Lcom/squareup/picasso/RequestCreator;", {
-                        "a": recv,
-                        "b": JObject("Lcom/squareup/picasso/Request$Builder;", {"b": rid_p}),
-                        "_res_id": rid_p,
-                        "e": 0,
-                    })
-                u_str = _text(logical[1])
-                u_obj = logical[1] if (isinstance(logical[1], JObject) and logical[1].cls == "Landroid/net/Uri;") else JObject("Landroid/net/Uri;", {"$uri": u_str})
-                return True, JObject("Lcom/squareup/picasso/RequestCreator;", {
-                    "a": recv,
-                    "b": JObject("Lcom/squareup/picasso/Request$Builder;", {"a": u_obj, "b": 0}),
-                    "_url": u_str,
-                    "_res_id": 0,
-                    "e": 0,
-                })
-            if (cls == "Lcom/squareup/picasso/RequestCreator;" or recv.cls == "Lcom/squareup/picasso/RequestCreator;") and name in ("into", "c") and len(logical) > 1 and isinstance(logical[1], JObject):
-                iv = logical[1]
-                cb = logical[2] if (len(logical) > 2 and isinstance(logical[2], JObject)) else None
-                req_b = recv.fields.get("b")
-                uri_o = req_b.fields.get("a") if isinstance(req_b, JObject) else None
-                url_s = str(recv.fields.get("_url") or _text(uri_o) or "").strip()
-                res_id = int((req_b.fields.get("b") if isinstance(req_b, JObject) else 0) or recv.fields.get("_res_id") or 0)
-                err_id = int(recv.fields.get("e") or 0)
-
-                def _fire_picasso_cb():
-                    if not isinstance(cb, JObject):
-                        return
-                    for cm in ("onSuccess", "a"):
-                        if _vm._resolve_method(cb.cls, cb.cls, cm, "()V") is not None:
-                            try:
-                                _vm.invoke_virtual(cb, cm, "()V", (cb,))
-                            except Exception:
-                                pass
-                            break
-
-                loaded_ok = False
-                if url_s.startswith(("http://", "https://")):
-                    cache = stubs.__dict__.setdefault("_picasso_img_cache", {})
-                    if url_s not in cache:
-                        nf = getattr(stubs, "net_fire", None)
-                        raw_b = b""
-                        if callable(nf):
-                            try:
-                                resp = nf("GET", url_s, {}, b"")
-                                raw_b = resp.body if hasattr(resp, "body") else (resp[1] if isinstance(resp, tuple) and len(resp) > 1 else b"")
-                            except Exception:
-                                raw_b = b""
-                        is_img = (
-                            isinstance(raw_b, (bytes, bytearray))
-                            and len(raw_b) >= 24
-                            and (
-                                raw_b[:4] == b"\x89PNG"
-                                or raw_b[:2] == b"\xff\xd8"
-                                or (raw_b[:4] == b"RIFF" and raw_b[8:12] == b"WEBP")
-                                or raw_b[:4] == b"GIF8"
-                            )
-                        )
-                        cache[url_s] = bytes(raw_b) if is_img else None
-                    img_b = cache.get(url_s)
-                    if img_b:
-                        iv_n = _node(iv, "ImageView")
-                        if iv_n is not None:
-                            iv_n.props.pop("src_null", None)
-                            iv_n.props["img_bytes"] = img_b
-                            tree.touch()
-                        loaded_ok = True
-                        _fire_picasso_cb()
-                if not loaded_ok and res_id > 0:
-                    _set_image_res([iv, res_id])
-                    loaded_ok = True
-                    _fire_picasso_cb()
-                elif not loaded_ok and err_id > 0:
-                    _set_image_res([iv, err_id])
-                return True, None
+            # Schritt 4d/4f: ZXing/BitMatrix/BarcodeEncoder- sowie Picasso-Hooks abgeklemmt.
             if cls == "Landroid/view/ViewTreeObserver;" or "ViewTreeObserver" in (recv.cls or ""):
                 if name == "addOnPreDrawListener" and len(logical) > 1 and isinstance(logical[1], JObject):
                     lst = recv.fields.setdefault("_pre_draw", [])
@@ -5858,6 +6748,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 return True, None
             elif name in ("getSupportFragmentManager", "getChildFragmentManager", "getParentFragmentManager", "getFragmentManager"):
                 _std_fm_sig = sig in ("()Landroidx/fragment/app/FragmentManager;", "()Landroid/app/FragmentManager;")
+                is_platform_fm = (name == "getFragmentManager" or sig == "()Landroid/app/FragmentManager;")
                 if ((_is_act_recv or recv.fields.get("$is_fragment")) and _std_fm_sig) or _vm._resolve_method(recv.cls, recv.cls, name, sig) is None:
                     if name == "getParentFragmentManager" and recv.fields.get("$is_fragment"):
                         pfm = recv.fields.get("_parent_fm")
@@ -5870,7 +6761,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                                 pfm.fields["_host_node"] = tree.root
                             return True, pfm
                     is_child_fm = (name == "getChildFragmentManager")
-                    cache_k = "$synth_child_fm_inst" if is_child_fm else "$synth_fm_inst"
+                    cache_k = "$synth_platform_fm_inst" if is_platform_fm else ("$synth_child_fm_inst" if is_child_fm else "$synth_fm_inst")
                     cached_fm = recv.fields.get(cache_k)
                     if isinstance(cached_fm, JObject) and cached_fm.fields.get("$synth_fm"):
                         if _is_act_recv and tree.root is not None:
@@ -5878,10 +6769,12 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                         return True, cached_fm
                     hview = recv.fields.get("_view")
                     hnode = (tree.root if _is_act_recv else (hview.fields.get("$view") if isinstance(hview, JObject) else None))
-                    fm_obj = JObject("Landroidx/fragment/app/FragmentManager;", {
+                    fm_cls = "Landroid/app/FragmentManager;" if is_platform_fm else "Landroidx/fragment/app/FragmentManager;"
+                    fm_obj = JObject(fm_cls, {
                         "$synth_fm": True,
                         "_host_node": hnode,
                         "_is_child_fm": is_child_fm,
+                        "_is_platform_fm": is_platform_fm,
                         "_fragments": [],
                         "_by_id": {},
                         "_by_tag": {},
@@ -5889,20 +6782,38 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                     recv.fields[cache_k] = fm_obj
                     return True, fm_obj
                 return False, None
-            elif (recv.cls == "Landroidx/fragment/app/FragmentManager;" and recv.fields.get("$synth_fm")) or recv.fields.get("$synth_fm"):
-                if name == "beginTransaction" or sig in ("()Landroidx/fragment/app/FragmentTransaction;", "()Landroidx/fragment/app/d0;"):
-                    return True, JObject("Landroidx/fragment/app/FragmentTransaction;", {"$fm": recv, "$ops": []})
+            elif (recv.cls in ("Landroidx/fragment/app/FragmentManager;", "Landroid/app/FragmentManager;") and recv.fields.get("$synth_fm")) or recv.fields.get("$synth_fm"):
+                if name == "beginTransaction" or sig in ("()Landroidx/fragment/app/FragmentTransaction;", "()Landroid/app/FragmentTransaction;", "()Landroidx/fragment/app/d0;"):
+                    tx_cls = "Landroid/app/FragmentTransaction;" if (recv.fields.get("_is_platform_fm") or sig == "()Landroid/app/FragmentTransaction;") else "Landroidx/fragment/app/FragmentTransaction;"
+                    return True, JObject(tx_cls, {"$fm": recv, "$ops": []})
                 if name in ("executePendingTransactions", "execPendingActions"):
                     return True, 1 if _flush_fragment_transactions() else 0
-                if name in ("isStateSaved", "isDestroyed", "getBackStackEntryCount", "popBackStackImmediate"):
+                if name in ("isStateSaved", "isDestroyed"):
                     return True, 0
+                if name == "getBackStackEntryCount":
+                    return True, len(recv.fields.get("_backstack") or ())
+                if name in ("popBackStack", "popBackStackImmediate"):
+                    bs = recv.fields.get("_backstack")
+                    if isinstance(bs, list) and bs:
+                        snap = bs.pop()
+                        cnode = snap.get("cnode")
+                        if cnode is not None:
+                            cnode.children = list(snap.get("prev_children") or ())
+                            for _pc in cnode.children:
+                                _pc._parent = cnode
+                        recv.fields["_fragments"] = list(snap.get("prev_fragments") or ())
+                        recv.fields["_by_id"] = dict(snap.get("prev_by_id") or {})
+                        recv.fields["_by_tag"] = dict(snap.get("prev_by_tag") or {})
+                        tree.touch()
+                        return True, (1 if name == "popBackStackImmediate" else None)
+                    return True, (0 if name == "popBackStackImmediate" else None)
                 if name in (
-                    "popBackStack", "registerFragmentLifecycleCallbacks", "unregisterFragmentLifecycleCallbacks",
+                    "registerFragmentLifecycleCallbacks", "unregisterFragmentLifecycleCallbacks",
                     "addOnBackStackChangedListener", "removeOnBackStackChangedListener",
                     "addFragmentOnAttachListener", "removeFragmentOnAttachListener", "saveFragmentInstanceState",
                 ):
                     return True, None
-                if (name == "findFragmentByTag" or sig == "(Ljava/lang/String;)Landroidx/fragment/app/Fragment;") and len(logical) > 1:
+                if (name == "findFragmentByTag" or sig in ("(Ljava/lang/String;)Landroidx/fragment/app/Fragment;", "(Ljava/lang/String;)Landroid/app/Fragment;")) and len(logical) > 1:
                     t_arg = logical[1]
                     t_s = (
                         t_arg if isinstance(t_arg, str)
@@ -5916,7 +6827,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 if name == "getFragments":
                     own = [fv for fv in (recv.fields.get("_fragments") or ()) if isinstance(fv, JObject)]
                     return True, JObject("Ljava/util/ArrayList;", {"__items": own, "$items": own})
-                if (name == "findFragmentById" or sig == "(I)Landroidx/fragment/app/Fragment;") and len(logical) > 1:
+                if (name == "findFragmentById" or sig in ("(I)Landroidx/fragment/app/Fragment;", "(I)Landroid/app/Fragment;")) and len(logical) > 1:
                     fid = logical[1]
                     fby = recv.fields.get("_by_id") or {}
                     frag = fby.get(fid) or (fby.get(_idmap_id_ref[fid]) if fid in _idmap_id_ref else None)
@@ -5951,19 +6862,34 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 if name in ("show", "hide") and len(logical) > 1:
                     recv.fields["$ops"].append((name, logical[1]))
                     return True, (None if sig.endswith(")V") else recv)
+                if name == "addToBackStack":
+                    recv.fields["$add_to_backstack"] = True
+                    if len(logical) > 1 and logical[1] is not None:
+                        recv.fields["$backstack_name"] = _text(logical[1])
+                    return True, (None if sig.endswith(")V") else recv)
                 if name in (
-                    "addToBackStack", "setReorderingAllowed", "setCustomAnimations",
+                    "setReorderingAllowed", "setCustomAnimations",
                     "setTransition", "attach", "detach", "setMaxLifecycle",
                     "setPrimaryNavigationFragment", "runOnCommit",
                 ):
                     return True, (None if sig.endswith(")V") else recv)
                 if name in ("commit", "commitAllowingStateLoss") or sig in ("()I", "(ZZ)I"):
-                    stubs._pending_fragment_txs.append({"fm": recv.fields.get("$fm"), "ops": list(recv.fields.get("$ops", []))})
+                    stubs._pending_fragment_txs.append({
+                        "fm": recv.fields.get("$fm"),
+                        "ops": list(recv.fields.get("$ops", [])),
+                        "add_to_backstack": bool(recv.fields.get("$add_to_backstack")),
+                        "backstack_name": recv.fields.get("$backstack_name"),
+                    })
                     if tree.root is not None and not getattr(stubs, "_in_activity_oncreate", False):
                         _flush_fragment_transactions()
                     return True, 1
                 if name in ("commitNow", "commitNowAllowingStateLoss"):
-                    stubs._pending_fragment_txs.append({"fm": recv.fields.get("$fm"), "ops": list(recv.fields.get("$ops", []))})
+                    stubs._pending_fragment_txs.append({
+                        "fm": recv.fields.get("$fm"),
+                        "ops": list(recv.fields.get("$ops", [])),
+                        "add_to_backstack": bool(recv.fields.get("$add_to_backstack")),
+                        "backstack_name": recv.fields.get("$backstack_name"),
+                    })
                     _flush_fragment_transactions()
                     return True, None
             elif name == "findFragmentById" and sig == "(I)Landroidx/fragment/app/Fragment;" and len(logical) > 1:
@@ -6030,7 +6956,11 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                     vm_inst = _vm_create_for(_vm, logical[1])
                     if vm_inst is not None:
                         return True, vm_inst
-            elif recv.fields.get("$is_fragment") or _vm._is_subclass(recv.cls, "Landroidx/fragment/app/Fragment;"):
+            elif (
+                recv.fields.get("$is_fragment")
+                or "DialogFragment" in (recv.cls or "")
+                or _vm._is_subclass(recv.cls, "Landroidx/fragment/app/Fragment;")
+            ):
                 if cls == "Landroidx/fragment/app/Fragment;" and name in (
                     "<init>", "onCreate", "onViewCreated", "onStart", "onResume", "onAttach"
                 ):
@@ -6081,10 +7011,35 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                 if name == "show" and (
                     "DialogFragment" in (recv.cls or "") or _vm._is_subclass(recv.cls, "Landroidx/fragment/app/DialogFragment;")
                 ):
-                    if sig == "(Landroidx/fragment/app/FragmentManager;Ljava/lang/String;)V":
-                        return True, None
+                    cur_act = getattr(stubs, "_current_activity", None)
+                    recv.fields["$is_fragment"] = True
+                    recv.fields.setdefault("_host_act", cur_act)
+                    if not recv.fields.get("$frag_created"):
+                        recv.fields["$frag_created"] = True
+                        _safe_frag_call(_vm, recv, "onAttach", "(Landroid/content/Context;)V", (recv, cur_act))
+                        _safe_frag_call(_vm, recv, "onCreate", "(Landroid/os/Bundle;)V", (recv, None))
+                    infl = JObject("Landroid/view/LayoutInflater;", {})
+                    v_res = _safe_frag_call(
+                        _vm, recv, "onCreateView",
+                        "(Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)Landroid/view/View;",
+                        (infl, None, None),
+                    )
+                    dlg_node = v_res.fields.get("$view") if isinstance(v_res, JObject) else None
+                    if dlg_node is None:
+                        d_res = _safe_frag_call(_vm, recv, "onCreateDialog", "(Landroid/os/Bundle;)Landroid/app/Dialog;", (None,))
+                        if isinstance(d_res, JObject):
+                            dlg_node = _dialog_content_node(d_res)
+                    _mount_dialog_overlay(recv, title=(str(logical[2]) if len(logical) > 2 else "Dialog"), custom_vn=dlg_node)
+                    _safe_frag_call(_vm, recv, "onStart", "()V", (recv,))
+                    _safe_frag_call(_vm, recv, "onResume", "()V", (recv,))
                     if sig == "(Landroidx/fragment/app/FragmentTransaction;Ljava/lang/String;)I":
                         return True, 1
+                    return True, None
+                if name in ("dismiss", "dismissAllowingStateLoss") and (
+                    "DialogFragment" in (recv.cls or "") or _vm._is_subclass(recv.cls, "Landroidx/fragment/app/DialogFragment;")
+                ):
+                    _dismiss_dialog_overlay(recv)
+                    return True, None
             elif _is_act_recv and name in ("getViewModelStore", "getDefaultViewModelProviderFactory", "getDefaultViewModelCreationExtras", "getLifecycle"):
                 if _vm._resolve_method(recv.cls, recv.cls, name, sig) is None:
                     if name == "getLifecycle":
@@ -6131,7 +7086,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                         return True, None
                 else:
                     return True, recv if name in ("<init>", "setOrdering", "setDuration", "addTransition") else None
-            elif "$view" in recv.fields:
+            elif "$view" in recv.fields and isinstance(recv.fields.get("$view"), ViewNode):
                 vn = recv.fields["$view"]
                 if (
                     "ViewPager" in (recv.cls or "")
@@ -6214,7 +7169,17 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                     return True, (getattr(stubs, "_current_activity", None) or getattr(stubs, "application", None))
                 if name == "getParent" and sig == "()Landroid/view/ViewParent;":
                     p = vn._parent
-                    return True, (_wrap_node(p) if p is not None else None)
+                    if p is not None:
+                        return True, _wrap_node(p)
+                    if vn is tree.root and recv.fields.get("__role") != "DecorView":
+                        dp = recv.fields.get("_decor_parent")
+                        if isinstance(dp, JObject) and dp is not recv:
+                            return True, dp
+                        win = getattr(stubs, "_window_singleton", None)
+                        dc = win.fields.get("decor") if isinstance(win, JObject) else None
+                        if isinstance(dc, JObject) and dc is not recv:
+                            return True, dc
+                    return True, None
                 if name == "addView" and sig.startswith("(Landroid/view/View;"):
                     return True, _add_view(logical)
                 if name == "removeAllViews" and sig == "()V":
@@ -6251,19 +7216,28 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                         if tw not in lst:
                             lst.append(tw)
                         def _fire_tw(_arg=None, _tw_lst=lst, _recv=recv, _nd=_tw_node):
+                            old_txt = str(_nd.text or "") if _nd is not None else ""
+                            new_txt = str(_arg) if isinstance(_arg, str) else old_txt
                             if isinstance(_arg, str) and _nd is not None:
-                                _nd.text = _arg
+                                _nd.text = new_txt
                             ed = _get_editable((_recv,))
                             vm_cur = getattr(stubs, "vm", None) or _vm
+                            cs_old = JString(old_txt)
+                            cs_new = JString(new_txt)
                             for w in list(_tw_lst):
                                 if isinstance(w, JObject) and vm_cur is not None:
-                                    try:
-                                        if hasattr(vm_cur, "invoke_virtual"):
-                                            vm_cur.invoke_virtual(w, "afterTextChanged", "(Landroid/text/Editable;)V", (w, ed))
-                                        else:
-                                            vm_cur.invoke(w.cls, "afterTextChanged", "(Landroid/text/Editable;)V", (w, ed))
-                                    except Exception:
-                                        pass
+                                    for cb_nm, cb_sig, cb_args in (
+                                        ("beforeTextChanged", "(Ljava/lang/CharSequence;III)V", (w, cs_old, 0, len(old_txt), len(new_txt))),
+                                        ("onTextChanged", "(Ljava/lang/CharSequence;III)V", (w, cs_new, 0, len(old_txt), len(new_txt))),
+                                        ("afterTextChanged", "(Landroid/text/Editable;)V", (w, ed)),
+                                    ):
+                                        try:
+                                            if hasattr(vm_cur, "invoke_virtual"):
+                                                vm_cur.invoke_virtual(w, cb_nm, cb_sig, cb_args)
+                                            else:
+                                                vm_cur.invoke(w.cls, cb_nm, cb_sig, cb_args)
+                                        except Exception:
+                                            pass
                             q = getattr(stubs, "pending_runnables", None)
                             if isinstance(q, list) and q and vm_cur is not None:
                                 kept = []
@@ -6403,6 +7377,35 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                     return True, None
                 if name == "setOnClickListener" and sig == "(Landroid/view/View$OnClickListener;)V":
                     return True, _set_click(logical)
+                if name == "setOnLongClickListener" and len(logical) > 1:
+                    l_obj = logical[1]
+                    if isinstance(l_obj, JObject):
+                        def _fire_long_clk(_l=l_obj, _v=recv):
+                            try:
+                                rv = _vm.invoke_virtual(_l, "onLongClick", "(Landroid/view/View;)Z", (_l, _v)) if hasattr(_vm, "invoke_virtual") else _vm.invoke(_l.cls, "onLongClick", "(Landroid/view/View;)Z", (_l, _v))
+                                return bool(rv)
+                            except Exception:
+                                return False
+                        vn.props["$long_click_fn"] = _fire_long_clk
+                        vn.props["$long_click_listener"] = l_obj
+                    else:
+                        vn.props.pop("$long_click_fn", None)
+                    return True, None
+                if name == "performLongClick":
+                    lc_fn = vn.props.get("$long_click_fn")
+                    return True, (1 if (callable(lc_fn) and lc_fn()) else 0)
+                if name == "setOnEditorActionListener" and len(logical) > 1:
+                    ea_obj = logical[1]
+                    if isinstance(ea_obj, JObject):
+                        def _fire_editor_act(act_id=6, _l=ea_obj, _v=recv):
+                            try:
+                                rv = _vm.invoke_virtual(_l, "onEditorAction", "(Landroid/widget/TextView;ILandroid/view/KeyEvent;)Z", (_l, _v, int(act_id), None)) if hasattr(_vm, "invoke_virtual") else _vm.invoke(_l.cls, "onEditorAction", "(Landroid/widget/TextView;ILandroid/view/KeyEvent;)Z", (_l, _v, int(act_id), None))
+                                return bool(rv)
+                            except Exception:
+                                return False
+                        vn.props["$editor_action_fn"] = _fire_editor_act
+                        vn.props["$editor_action_listener"] = ea_obj
+                    return True, None
                 if name == "getChildCount" and sig == "()I":
                     return True, len(vn.children)
                 if name == "getChildAt" and sig == "(I)Landroid/view/View;" and len(logical) > 1:
@@ -7236,7 +8239,7 @@ def _install_compose_bridge(stubs, tree):
         "root_comp": None,
         "viewmodels": {},
         "coroutine_depth": 0,
-        "prefs": {},
+        "prefs": stubs.__dict__.setdefault("_prefs", {}).setdefault("__datastore__", {}),
         "ds_collectors": [],
         "ds_flow": None,
         "collect_depth": 0,
@@ -7706,9 +8709,6 @@ def _install_compose_bridge(stubs, tree):
         cands = [norm_url]
         if norm_url != s_raw:
             cands.append(s_raw)
-        if "/images/profile_pic.png" in norm_url and "/thumb/userpic/" not in norm_url:
-            host_p = rest.split("/", 1)[0]
-            cands.append(f"{scheme}://{host_p}/thumb/userpic/l/images/profile_pic.png")
         for cand_u in cands:
             if cand_u not in cache:
                 nf = getattr(stubs, "net_fire", None)
@@ -7781,7 +8781,13 @@ def _install_compose_bridge(stubs, tree):
         if cls == "Landroidx/activity/OnBackPressedDispatcher;":
             if name == "<init>":
                 return True, None
-            if name == "addCallback" and args:
+            if (
+                name == "addCallback"
+                or sig in (
+                    "(Landroidx/lifecycle/LifecycleOwner;Landroidx/activity/OnBackPressedCallback;)V",
+                    "(Landroidx/activity/OnBackPressedCallback;)V",
+                )
+            ) and args:
                 disp = args[0] if isinstance(args[0], JObject) else None
                 cb = next(
                     (
@@ -7835,84 +8841,7 @@ def _install_compose_bridge(stubs, tree):
                 or JObject("Landroidx/activity/OnBackPressedDispatcherOwner;")
             )
 
-        if cls == "Lcoil/request/ImageRequest$Builder;" and not static and args and isinstance(args[0], JObject):
-            b = args[0]
-            if name == "<init>":
-                return True, None
-            if name in ("build", "a") and sig == "()Lcoil/request/ImageRequest;":
-                return True, JObject("Lcoil/request/ImageRequest;", {
-                    "$data": b.fields.get("$data", b.fields.get("c")),
-                    "$fallback_res": b.fields.get("$fallback_res", 0),
-                })
-            if name in ("error", "placeholder", "fallback") and len(args) > 1 and isinstance(args[1], int):
-                b.fields["$fallback_res"] = int(args[1])
-                return True, b
-            if name in ("data", "c") and len(args) > 1:
-                b.fields["$data"] = args[1]
-                return True, b
-            return True, (None if sig.endswith(")V") else b)
-
-        if cls in ("Lcoil/compose/SingletonAsyncImagePainterKt;", "Lcoil/compose/AsyncImagePainterKt;"):
-            if name == "<clinit>":
-                return True, None
-            img_b, rid, url_s, fb_rid = _coil_extract_model(args[0] if args else None)
-            if not fb_rid and len(args) > 1:
-                for extra_a in args[1:]:
-                    if isinstance(extra_a, JObject) and extra_a.fields.get("$res_id"):
-                        fb_rid = int(extra_a.fields["$res_id"])
-                        break
-            return True, JObject("Lcoil/compose/AsyncImagePainter;", {
-                "$img_bytes": img_b,
-                "$res_id": rid or fb_rid,
-                "$coil_url": url_s,
-            })
-
-        if cls == "Lcoil/compose/AsyncImagePainter;":
-            if name == "<clinit>":
-                return True, None
-            if name == "getState" or "State" in sig.rsplit(")", 1)[-1]:
-                return True, JObject("Lcoil/compose/AsyncImagePainter$State$Empty;")
-            return True, (None if sig.endswith(")V") else 0)
-
-        if cls in (
-            "Lcoil/compose/AsyncImageKt;",
-            "Lcoil/compose/SingletonAsyncImageKt;",
-            "Lcoil/compose/SubcomposeAsyncImageKt;",
-            "Lcoil/compose/SingletonSubcomposeAsyncImageKt;",
-        ):
-            if name == "<clinit>":
-                return True, None
-            pairs = _args_by_type(sig, static, args)
-            img_b, rid, url_s, fb_rid = _coil_extract_model(args[0] if args else None)
-            desc = next((_txt(v) for i, (pt, v) in enumerate(pairs) if i >= 1 and "String" in pt), "")
-            mod = next((v for pt, v in pairs if "Modifier" in pt and isinstance(v, JObject)), None)
-            spec = None
-            img_name = url_s or desc or "coil_image"
-            eff_rid = rid or fb_rid
-            if not img_b and eff_rid:
-                dm = getattr(stubs, "_drawmap", None)
-                try:
-                    nm_r = dm.get(int(eff_rid)) if dm else None
-                except Exception:
-                    nm_r = None
-                resv = getattr(stubs, "_drawable_resolver", None)
-                if resv is not None:
-                    try:
-                        spec = resv.resolve(nm_r if nm_r is not None else int(eff_rid))
-                    except Exception:
-                        spec = None
-                img_name = nm_r or f"res#{eff_rid}"
-            if img_b or spec is not None:
-                props = {"img": img_name, "desc": desc, "h": 84}
-                if img_b:
-                    props["img_bytes"] = img_b
-                if spec is not None:
-                    props["drawable"] = spec
-                iv_n = ViewNode(cls="ImageView", props=props)
-                _apply_mod_layout_props(iv_n, mod)
-                _cur_parent().add(iv_n)
-                tree.touch()
-            return True, None
+        # Schritt 4f: Coil-Compose/ImageRequest-Hooks sind abgeklemmt.
 
         if cls == "Lkotlin/jvm/JvmClassMappingKt;":
             if name == "getKotlinClass":
@@ -8327,6 +9256,22 @@ def _install_compose_bridge(stubs, tree):
             if state["ds_flow"] is None:
                 state["ds_flow"] = JObject("Lkotlinx/coroutines/flow/MutableStateFlow;", {"$ds_flow": True})
             return True, state["ds_flow"]
+        if cls == "Landroidx/datastore/core/DataStore;" and name == "updateData" and len(args) > 1:
+            blk = _unwrap_fn(args[1])
+            cont = args[2] if len(args) > 2 else JObject("Lkotlin/coroutines/Continuation;")
+            mprefs = JObject("Landroidx/datastore/preferences/core/MutablePreferences;", {"$prefs": state["prefs"]})
+            res_u = mprefs
+            if isinstance(blk, JObject):
+                try:
+                    rv = _vm.invoke(blk.cls, "invoke", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                    (blk, mprefs, cont))
+                    if isinstance(rv, JObject):
+                        res_u = rv
+                except _VM_STOP_EXCS:
+                    raise
+                except Exception:
+                    pass
+            return True, res_u
 
         def _pref_sig(val):
             if isinstance(val, JString):
@@ -8916,8 +9861,27 @@ def _install_compose_bridge(stubs, tree):
                 return True, None
             if name == "getResult":
                 return True, (args[0].fields.get("$res") if args and isinstance(args[0], JObject) and "$res" in args[0].fields else JString("stub-fcm-token"))
-            if "Listener" in name or "Continuation" in sig:
-                return True, args[0] if args else JObject("Lcom/google/android/gms/tasks/Task;")
+            if "Listener" in name or "Continuation" in sig or name == "continueWith":
+                task_obj = args[0] if args and isinstance(args[0], JObject) else JObject("Lcom/google/android/gms/tasks/Task;", {"$done": True})
+                listener = args[-1] if len(args) > 1 else None
+                if isinstance(listener, JObject):
+                    res_val = task_obj.fields.get("$res")
+                    exc_val = task_obj.fields.get("$exc")
+                    try:
+                        if name == "addOnCompleteListener":
+                            _vm.invoke(listener.cls, "onComplete", "(Lcom/google/android/gms/tasks/Task;)V", (listener, task_obj))
+                        elif name == "addOnSuccessListener" and exc_val is None:
+                            _vm.invoke(listener.cls, "onSuccess", "(Ljava/lang/Object;)V", (listener, res_val))
+                        elif name == "addOnFailureListener" and exc_val is not None:
+                            _vm.invoke(listener.cls, "onFailure", "(Ljava/lang/Exception;)V", (listener, exc_val))
+                        elif name == "continueWith":
+                            c_res = _vm.invoke(listener.cls, "then", "(Lcom/google/android/gms/tasks/Task;)Ljava/lang/Object;", (listener, task_obj))
+                            return True, JObject("Lcom/google/android/gms/tasks/Task;", {"$done": True, "$res": c_res})
+                    except _VM_STOP_EXCS:
+                        raise
+                    except Exception:
+                        pass
+                return True, task_obj
             if sig.endswith(")Z"):
                 return True, 1
             return True, args[0] if args else JObject("Lcom/google/android/gms/tasks/Task;")
@@ -9330,6 +10294,50 @@ def _install_compose_bridge(stubs, tree):
                 args[0].fields["$val"] = args[1]
                 _mark_compose_mutation()
                 return True, None
+
+        if (
+            cls == "Landroidx/compose/foundation/layout/BoxWithConstraintsKt;"
+            and (name == "BoxWithConstraints" or name.startswith("BoxWithConstraints-"))
+        ):
+            pairs = _args_by_type(sig, static, args)
+            mod = next((v for pt, v in pairs if "Modifier" in pt and isinstance(v, JObject)), None)
+            content = next((_unwrap_fn(v) for pt, v in pairs if ("Function3" in pt or "Function4" in pt) and isinstance(v, JObject)), None)
+            bn = ViewNode(cls="FrameLayout", props={"compose_kind": "Box"})
+            _apply_mod_layout_props(bn, mod)
+            par_nd = _cur_parent()
+            max_w = float(bn.props.get("w") or (par_nd.props.get("w") if par_nd else None) or getattr(tree, "width", 380))
+            max_h = float(bn.props.get("h") or (par_nd.props.get("h") if par_nd else None) or getattr(tree, "height", 800))
+            scope_o = JObject("Landroidx/compose/foundation/layout/BoxWithConstraintsScopeImpl;", {
+                "maxWidth": max_w, "maxHeight": max_h, "minWidth": 0.0, "minHeight": 0.0,
+            })
+            par_nd.add(bn)
+            if isinstance(content, JObject):
+                state["stack"].append(bn)
+                try:
+                    _vm.invoke(
+                        content.cls, "invoke",
+                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                        (content, scope_o, composer_obj, 0),
+                    )
+                except Exception:
+                    pass
+                finally:
+                    state["stack"].pop()
+            tree.touch()
+            return True, None
+        if cls in (
+            "Landroidx/compose/foundation/layout/BoxWithConstraintsScope;",
+            "Landroidx/compose/foundation/layout/BoxWithConstraintsScopeImpl;",
+        ):
+            sc = args[0] if args and isinstance(args[0], JObject) else None
+            if name.startswith("getMaxWidth"):
+                return True, float(sc.fields.get("maxWidth", getattr(tree, "width", 380)) if sc else 380.0)
+            if name.startswith("getMaxHeight"):
+                return True, float(sc.fields.get("maxHeight", getattr(tree, "height", 800)) if sc else 800.0)
+            if name.startswith("getMinWidth"):
+                return True, float(sc.fields.get("minWidth", 0.0) if sc else 0.0)
+            if name.startswith("getMinHeight"):
+                return True, float(sc.fields.get("minHeight", 0.0) if sc else 0.0)
 
         # 4b) Inlined Compose MeasurePolicies, Modifier.clickable & Modifier-Chain Passthrough
         if cls == "Landroidx/compose/ui/Alignment$Companion;" and name.startswith("get"):
@@ -9851,7 +10859,37 @@ def _install_compose_bridge(stubs, tree):
             if name in ("Checkbox", "Switch") or name.startswith(("Checkbox-", "Switch-")):
                 chk = bool(args[0]) if args else False
                 wcls = "CheckBox" if "Checkbox" in name else "Switch"
+                mod = next((v for pt, v in pairs if "Modifier" in pt and isinstance(v, JObject)), None)
+                on_chk = next((_unwrap_fn(v) for pt, v in pairs if "Function1" in pt and isinstance(v, JObject)), None)
                 wn = ViewNode(cls=wcls, text=wcls, clickable=True, props={"checked": chk})
+                _apply_mod_layout_props(wn, mod)
+                if isinstance(on_chk, JObject):
+                    _rc0 = getattr(tree, "_compose_recompose", None)
+                    def _on_toggle(_v=None, _wn=wn, _fn=on_chk, _rc_fn=_rc0):
+                        new_val = not bool(_wn.props.get("checked"))
+                        _wn.props["checked"] = new_val
+                        _mark_compose_mutation()
+                        old_b = getattr(_vm, "step_budget", None)
+                        cur_s = getattr(_vm, "steps", 0)
+                        _vm.step_budget = (cur_s + 250_000) if old_b is None else max(old_b, cur_s + 250_000)
+                        try:
+                            _vm.invoke(_fn.cls, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;",
+                                       (_fn, JObject("Ljava/lang/Boolean;", {"value": 1 if new_val else 0})))
+                        except _VM_STOP_EXCS:
+                            raise
+                        except Exception:
+                            pass
+                        finally:
+                            _vm.step_budget = old_b
+                        if state.get("depth", 0) == 0 and not (
+                            getattr(stubs, "_pending_nav_target", None)
+                            or getattr(stubs, "_activity_finished", False)
+                        ):
+                            rc_fn = _rc_fn or getattr(tree, "_compose_recompose", None)
+                            if callable(rc_fn):
+                                rc_fn()
+                        tree.touch()
+                    wn.on_click = _on_toggle
                 _cur_parent().add(wn)
                 tree.touch()
                 return True, None

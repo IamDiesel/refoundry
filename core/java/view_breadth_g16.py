@@ -107,6 +107,12 @@ def encode_bitmap_png(bmp: Any) -> bytes:
     """Kodiert `_pixels` eines `Landroid/graphics/Bitmap;`-JObjects verlustfrei nach PNG (`_bytes`)."""
     if not isinstance(bmp, JObject):
         return b""
+    if bmp.fields.get("_canvas_dirty"):
+        try:
+            from core.java.canvas_rasterizer import sync_bitmap_from_recorder
+            sync_bitmap_from_recorder(bmp)
+        except Exception:
+            pass
     existing = bmp.fields.get("_bytes")
     if existing:
         return bytes(existing)
@@ -311,6 +317,7 @@ def install_g16_stubs(stubs: Any) -> None:
         if not isinstance(obj, JObject):
             return 0, 0, 0, 0
         vn = _vn(obj)
+        bx = by = bw = bh = 0
         if vn is not None:
             t = getattr(vn, "_tree", None)
             if t is not None:
@@ -320,7 +327,7 @@ def install_g16_stubs(stubs: Any) -> None:
                     except Exception:
                         pass
             bx, by, bw, bh = getattr(vn, "_bounds", (0, 0, 0, 0))
-            if bw > 0 or bh > 0 or t is not None:
+            if bw > 0 or bh > 0:
                 return int(bx), int(by), int(bw), int(bh)
         f = obj.fields
         l = int(f.get("_left", 0) or 0)
@@ -329,6 +336,8 @@ def install_g16_stubs(stubs: Any) -> None:
             r = int(f.get("_right", l) or 0)
             b = int(f.get("_bottom", t_y) or 0)
             return l, t_y, max(0, r - l), max(0, b - t_y)
+        if vn is not None:
+            return int(bx), int(by), int(bw), int(bh)
         w = int(f.get("$w", f.get("_m_w", 0)) or 0)
         h = int(f.get("$h", f.get("_m_h", 0)) or 0)
         return l, t_y, max(0, w), max(0, h)
@@ -385,12 +394,32 @@ def install_g16_stubs(stubs: Any) -> None:
                 _touch_vt()
         return None
 
+    def _node_res_id(vn):
+        if vn is None:
+            return None
+        rid = getattr(vn, "res_id", None)
+        if not (isinstance(rid, int) and rid not in (0, -1)):
+            props = getattr(vn, "props", None)
+            if isinstance(props, dict):
+                rid = props.get("res_id")
+        if not (isinstance(rid, int) and rid not in (0, -1)) and getattr(vn, "vid", None):
+            rev = getattr(stubs, "_rev_res_idmap", None) or getattr(stubs, "_rev_idmap", None) or {}
+            rid = rev.get(vn.vid)
+        return int(rid) if (isinstance(rid, int) and rid not in (0, -1)) else None
+
     def _wrap_vn(vn):
         if vn is None:
             return None
         jo = getattr(vn, "_jobj", None)
         if isinstance(jo, JObject):
             jo.fields["$view"] = vn
+            if jo.fields.get("id") in (None, -1):
+                rid = _node_res_id(vn)
+                if rid is not None:
+                    jo.fields["id"] = rid
+                    vn.res_id = rid
+            if "tag" in vn.props and "_tag" not in jo.fields:
+                jo.fields["_tag"] = JString(str(vn.props["tag"]))
             return jo
         short = getattr(vn, "cls", "View") or "View"
         wmap = {
@@ -402,7 +431,14 @@ def install_g16_stubs(stubs: Any) -> None:
             "ScrollView": "Landroid/widget/ScrollView;",
         }
         jcls = wmap.get(short, f"Landroid/widget/{short};")
-        jo = JObject(jcls, {"$view": vn})
+        fields = {"$view": vn}
+        rid = _node_res_id(vn)
+        if rid is not None:
+            fields["id"] = rid
+            vn.res_id = rid
+        if "tag" in vn.props:
+            fields["_tag"] = JString(str(vn.props["tag"]))
+        jo = JObject(jcls, fields)
         vn._jobj = jo
         return jo
 
@@ -456,16 +492,51 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(V, "getRight", "()I", lambda a: (lambda b: b[0] + b[2])(_view_bounds(a[0] if a else None)))
     _add(V, "getBottom", "()I", lambda a: (lambda b: b[1] + b[3])(_view_bounds(a[0] if a else None)))
 
+    def _is_fatal_dispatch_exc(exc: Exception) -> bool:
+        emsg = str(exc)
+        return type(exc).__name__ in ("DebugStop", "DalvikUnknownOpcode", "VmBudgetExceeded") or any(
+            k in emsg for k in ("StepBudget", "WallBudget", "StackOverflow", "max_depth")
+        )
+
     def _v_set_ltrb(a):
         if len(a) >= 5 and isinstance(a[0], JObject):
             l, t_y, r, b = int(a[1]), int(a[2]), int(a[3]), int(a[4])
             a[0].fields.update({"_left": l, "_top": t_y, "_right": r, "_bottom": b, "_laid_out": True})
             vn = _vn(a[0])
-            if vn is not None and getattr(vn, "_tree", None) is None:
+            if vn is not None and (getattr(vn, "_tree", None) is None or getattr(vn, "_bounds", (0, 0, 0, 0)) == (0, 0, 0, 0)):
                 vn._bounds = (l, t_y, max(0, r - l), max(0, b - t_y))
         return None
     _add(V, "setLeftTopRightBottom", "(IIII)V", _v_set_ltrb)
-    _add(V, "layout", "(IIII)V", _v_set_ltrb)
+
+    def _v_layout(a):
+        if len(a) < 5 or not isinstance(a[0], JObject):
+            return None
+        f = a[0].fields
+        l, t_y, r, b = int(a[1]), int(a[2]), int(a[3]), int(a[4])
+        old = (f.get("_left"), f.get("_top"), f.get("_right"), f.get("_bottom"))
+        was_laid = bool(f.get("_laid_out"))
+        _v_set_ltrb(a)
+        f["_layout_req"] = False
+        changed = (not was_laid) or (old != (l, t_y, r, b))
+        vm = getattr(stubs, "vm", None)
+        if (
+            vm is not None
+            and not f.get("_in_layout")
+            and hasattr(vm, "_resolve_method")
+            and hasattr(vm, "invoke_virtual")
+            and vm._resolve_method(a[0].cls, a[0].cls, "onLayout", "(ZIIII)V") is not None
+        ):
+            f["_in_layout"] = True
+            try:
+                vm.invoke_virtual(a[0], "onLayout", "(ZIIII)V", (a[0], 1 if changed else 0, l, t_y, r, b))
+            except Exception as _el:
+                if _is_fatal_dispatch_exc(_el) or not getattr(vm, "lenient", False):
+                    raise
+            finally:
+                f.pop("_in_layout", None)
+        return None
+    _add(V, "layout", "(IIII)V", _v_layout)
+    _add("Landroid/view/ViewGroup;", "layout", "(IIII)V", _v_layout)
     _add(V, "onLayout", "(ZIIII)V", lambda a: None)
 
     def _v_set_measured(a):
@@ -476,7 +547,7 @@ def install_g16_stubs(stubs: Any) -> None:
         return None
     _add(V, "setMeasuredDimension", "(II)V", _v_set_measured)
 
-    def _v_measure(a):
+    def _v_on_measure(a):
         if a and isinstance(a[0], JObject):
             ws = int(a[1]) if len(a) > 1 and a[1] is not None else 0
             hs = int(a[2]) if len(a) > 2 and a[2] is not None else 0
@@ -485,8 +556,36 @@ def install_g16_stubs(stubs: Any) -> None:
             a[0].fields["_m_w"] = mw
             a[0].fields["_m_h"] = mh
         return None
+    _add(V, "onMeasure", "(II)V", _v_on_measure)
+
+    def _v_measure(a):
+        if not a or not isinstance(a[0], JObject):
+            return None
+        ws = int(a[1]) if len(a) > 1 and a[1] is not None else 0
+        hs = int(a[2]) if len(a) > 2 and a[2] is not None else 0
+        f = a[0].fields
+        vm = getattr(stubs, "vm", None)
+        if (
+            vm is not None
+            and not f.get("_in_measure")
+            and hasattr(vm, "_resolve_method")
+            and hasattr(vm, "invoke_virtual")
+            and vm._resolve_method(a[0].cls, a[0].cls, "onMeasure", "(II)V") is not None
+        ):
+            f["_in_measure"] = True
+            try:
+                vm.invoke_virtual(a[0], "onMeasure", "(II)V", (a[0], ws, hs))
+            except Exception as _em:
+                if _is_fatal_dispatch_exc(_em) or not getattr(vm, "lenient", False):
+                    raise
+            finally:
+                f.pop("_in_measure", None)
+            if "_m_w" not in f or "_m_h" not in f:
+                _v_on_measure(a)
+        else:
+            _v_on_measure(a)
+        return None
     _add(V, "measure", "(II)V", _v_measure)
-    _add(V, "onMeasure", "(II)V", _v_measure)
 
     def _v_offset(a, horiz: bool):
         if len(a) > 1 and isinstance(a[0], JObject):
@@ -600,6 +699,13 @@ def install_g16_stubs(stubs: Any) -> None:
          }) if len(a) > 2 and isinstance(a[0], JObject) else None)
     _add(V, "canScrollHorizontally", "(I)Z", lambda a: 0)
     _add(V, "canScrollVertically", "(I)Z", lambda a: 0)
+    _add(V, "awakenScrollBars", "()Z", lambda a: 0)
+    _add(V, "awakenScrollBars", "(I)Z", lambda a: 0)
+    _add(V, "awakenScrollBars", "(IZ)Z", lambda a: 0)
+    _add(V, "setScrollContainer", "(Z)V",
+         lambda a: a[0].fields.__setitem__("_scroll_container", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
+    _add(V, "isScrollContainer", "()Z",
+         lambda a: int(a[0].fields.get("_scroll_container", 0)) if a and isinstance(a[0], JObject) else 0)
 
     # Visibility & State
     _add(V, "getVisibility", "()I", lambda a: _view_get_vis(a[0] if a else None))
@@ -627,6 +733,8 @@ def install_g16_stubs(stubs: Any) -> None:
             return 0
         if "_attached" in a[0].fields:
             return 1 if a[0].fields["_attached"] else 0
+        if a[0].fields.get("__role") == "DecorView":
+            return 1
         vn = _vn(a[0])
         if vn is not None:
             if getattr(vn, "_tree", None) is not None or getattr(vn, "_parent", None) is not None:
@@ -742,12 +850,27 @@ def install_g16_stubs(stubs: Any) -> None:
         ("setOnHoverListener", "(Landroid/view/View$OnHoverListener;)V"),
         ("setOnKeyListener", "(Landroid/view/View$OnKeyListener;)V"),
         ("setOnApplyWindowInsetsListener", "(Landroid/view/View$OnApplyWindowInsetsListener;)V"),
-        ("addOnAttachStateChangeListener", "(Landroid/view/View$OnAttachStateChangeListener;)V"),
-        ("removeOnAttachStateChangeListener", "(Landroid/view/View$OnAttachStateChangeListener;)V"),
         ("addOnLayoutChangeListener", "(Landroid/view/View$OnLayoutChangeListener;)V"),
         ("removeOnLayoutChangeListener", "(Landroid/view/View$OnLayoutChangeListener;)V"),
     ):
         _add(V, _lset, _lf, lambda a, k=f"_{_lset}": a[0].fields.__setitem__(k, a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+
+    def _v_add_attach_l(a):
+        if len(a) > 1 and isinstance(a[0], JObject) and a[1] is not None:
+            lst = a[0].fields.setdefault("_attach_listeners", [])
+            if a[1] not in lst:
+                lst.append(a[1])
+        return None
+
+    def _v_rem_attach_l(a):
+        if len(a) > 1 and isinstance(a[0], JObject) and a[1] is not None:
+            lst = a[0].fields.get("_attach_listeners")
+            if isinstance(lst, list):
+                lst[:] = [x for x in lst if x is not a[1]]
+        return None
+
+    _add(V, "addOnAttachStateChangeListener", "(Landroid/view/View$OnAttachStateChangeListener;)V", _v_add_attach_l)
+    _add(V, "removeOnAttachStateChangeListener", "(Landroid/view/View$OnAttachStateChangeListener;)V", _v_rem_attach_l)
 
     _add(V, "onTouchEvent", "(Landroid/view/MotionEvent;)Z", lambda a: 0)
     _add(V, "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z", lambda a: 0)
@@ -803,8 +926,43 @@ def install_g16_stubs(stubs: Any) -> None:
         _NEXT_VIEW_ID[0] += 1
         return _NEXT_VIEW_ID[0]
     _add(V, "generateViewId", "()I", _v_gen_id)
-    _add(V, "getId", "()I", lambda a: int(a[0].fields.get("id", a[0].fields.get("$id", -1))) if a and isinstance(a[0], JObject) else -1)
-    _add(V, "setId", "(I)V", lambda a: a[0].fields.__setitem__("id", int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
+
+    def _v_get_id(a):
+        if a and isinstance(a[0], JObject):
+            raw = a[0].fields.get("id", a[0].fields.get("$id"))
+            if isinstance(raw, int) and raw != -1:
+                return raw
+            rid = _node_res_id(_vn(a[0]))
+            if rid is not None:
+                a[0].fields["id"] = rid
+                return rid
+        return -1
+    _add(V, "getId", "()I", _v_get_id)
+
+    _add(V, "getSuggestedMinimumWidth", "()I",
+         lambda a: int(a[0].fields.get("_min_w", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(V, "getSuggestedMinimumHeight", "()I",
+         lambda a: int(a[0].fields.get("_min_h", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(V, "onScrollChanged", "(IIII)V", lambda a: None)
+    _add(V, "setSaveEnabled", "(Z)V",
+         lambda a: a[0].fields.__setitem__("_save_enabled", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
+    _add(V, "isSaveEnabled", "()Z",
+         lambda a: int(a[0].fields.get("_save_enabled", 1)) if a and isinstance(a[0], JObject) else 1)
+    def _v_set_id(a):
+        if len(a) > 1 and isinstance(a[0], JObject):
+            tid = int(a[1] or 0)
+            a[0].fields["id"] = tid
+            vn = _vn(a[0])
+            if vn is not None:
+                vn.res_id = tid
+                vn.props["res_id"] = tid
+                rname = (getattr(stubs, "_res_idmap", None) or {}).get(tid)
+                if tid == 0x01020002:
+                    vn.vid = "content"
+                elif rname:
+                    vn.vid = rname
+        return None
+    _add(V, "setId", "(I)V", _v_set_id)
 
     def _v_find_by_id(a):
         bn = _vt_bn("findViewById", "(I)Landroid/view/View;")
@@ -825,9 +983,19 @@ def install_g16_stubs(stubs: Any) -> None:
     def _v_get_parent(a):
         if a and isinstance(a[0], JObject):
             vn = _vn(a[0])
-            if vn is not None and getattr(vn, "_parent", None) is not None:
-                return _wrap_vn(vn._parent)
-            return a[0].fields.get("_parent")
+            if vn is not None:
+                if getattr(vn, "_parent", None) is not None:
+                    return _wrap_vn(vn._parent)
+                vt = getattr(stubs, "view_tree", None)
+                if vt is not None and vn is vt.root and a[0].fields.get("__role") != "DecorView":
+                    dp = a[0].fields.get("_decor_parent")
+                    if isinstance(dp, JObject) and dp is not a[0]:
+                        return dp
+                    win = getattr(stubs, "_window_singleton", None)
+                    dc = win.fields.get("decor") if isinstance(win, JObject) else None
+                    if isinstance(dc, JObject) and dc is not a[0]:
+                        return dc
+            return a[0].fields.get("_parent") or a[0].fields.get("_decor_parent")
         return None
     _add(V, "getParent", "()Landroid/view/ViewParent;", _v_get_parent)
     _add(V, "getParentForAccessibility", "()Landroid/view/ViewParent;", _v_get_parent)
@@ -939,10 +1107,60 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(V, "getBackgroundTintMode", "()Landroid/graphics/PorterDuff$Mode;",
          lambda a: a[0].fields.get("_bg_tint_mode") if a and isinstance(a[0], JObject) else None)
 
+    def _g16_get_tag(a):
+        bn = _vt_bn("getTag", "()Ljava/lang/Object;")
+        if bn is not None:
+            return bn(a)
+        if a and isinstance(a[0], JObject):
+            if "_tag" in a[0].fields:
+                return a[0].fields.get("_tag")
+            vn = _vn(a[0])
+            if vn is not None and isinstance(getattr(vn, "props", None), dict) and "tag" in vn.props:
+                return JString(str(vn.props["tag"]))
+        return None
+    def _g16_set_tag_k(a):
+        if len(a) > 2 and isinstance(a[0], JObject):
+            k = int(a[1] or 0)
+            v = a[2]
+            a[0].fields.setdefault("_tags", {})[k] = v
+            if a[0].fields.get("__role") == "DecorView":
+                vn = a[0].fields.get("$view")
+                rjo = getattr(vn, "_jobj", None) if vn is not None else None
+                if isinstance(rjo, JObject) and rjo is not a[0]:
+                    rjo.fields.setdefault("_tags", {})[k] = v
+        return None
+
+    def _g16_get_tag_k(a):
+        if len(a) > 1 and isinstance(a[0], JObject):
+            k = int(a[1] or 0)
+            val = a[0].fields.get("_tags", {}).get(k)
+            if val is not None:
+                return val
+            vn = _vn(a[0])
+            if vn is not None:
+                rjo = getattr(vn, "_jobj", None)
+                if isinstance(rjo, JObject) and rjo is not a[0]:
+                    return rjo.fields.get("_tags", {}).get(k)
+        return None
+
     _add(V, "setTag", "(Ljava/lang/Object;)V", lambda a: a[0].fields.__setitem__("_tag", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
-    _add(V, "getTag", "()Ljava/lang/Object;", lambda a: a[0].fields.get("_tag") if a and isinstance(a[0], JObject) else None)
-    _add(V, "setTag", "(ILjava/lang/Object;)V", lambda a: a[0].fields.setdefault("_tags", {}).__setitem__(int(a[1] or 0), a[2]) if len(a) > 2 and isinstance(a[0], JObject) else None)
-    _add(V, "getTag", "(I)Ljava/lang/Object;", lambda a: a[0].fields.get("_tags", {}).get(int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(V, "getTag", "()Ljava/lang/Object;", _g16_get_tag)
+    _add(V, "setTag", "(ILjava/lang/Object;)V", _g16_set_tag_k)
+    _add(V, "getTag", "(I)Ljava/lang/Object;", _g16_get_tag_k)
+
+    _add(V, "setOverScrollMode", "(I)V", lambda a: a[0].fields.__setitem__("_overscroll", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(V, "getOverScrollMode", "()I", lambda a: int(a[0].fields.get("_overscroll", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(V, "setScrollBarStyle", "(I)V", lambda a: a[0].fields.__setitem__("_sb_style", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(V, "getScrollBarStyle", "()I", lambda a: int(a[0].fields.get("_sb_style", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(V, "setHorizontalScrollBarEnabled", "(Z)V", lambda a: a[0].fields.__setitem__("_hsb_en", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
+    _add(V, "isHorizontalScrollBarEnabled", "()Z", lambda a: int(a[0].fields.get("_hsb_en", 1)) if a and isinstance(a[0], JObject) else 1)
+    _add(V, "setVerticalScrollBarEnabled", "(Z)V", lambda a: a[0].fields.__setitem__("_vsb_en", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
+    _add(V, "isVerticalScrollBarEnabled", "()Z", lambda a: int(a[0].fields.get("_vsb_en", 1)) if a and isinstance(a[0], JObject) else 1)
+    _add(V, "setTop", "(I)V", lambda a: a[0].fields.__setitem__("_top", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(V, "setLeft", "(I)V", lambda a: a[0].fields.__setitem__("_left", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(V, "setRight", "(I)V", lambda a: a[0].fields.__setitem__("_right", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(V, "setBottom", "(I)V", lambda a: a[0].fields.__setitem__("_bottom", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(V, "getWindowId", "()Landroid/view/WindowId;", lambda a: JObject("Landroid/view/WindowId;", {}))
 
     for _vm_nm, _vm_sig, _vm_ret in (
         ("setWillNotDraw", "(Z)V", None),
@@ -976,6 +1194,7 @@ def install_g16_stubs(stubs: Any) -> None:
         ("drawableHotspotChanged", "(FF)V", None),
         ("jumpDrawablesToCurrentState", "()V", None),
         ("drawableStateChanged", "()V", None),
+        ("refreshDrawableState", "()V", None),
         ("hasOverlappingRendering", "()Z", 1),
         ("hasTransientState", "()Z", 0),
         ("setHasTransientState", "(Z)V", None),
@@ -986,6 +1205,8 @@ def install_g16_stubs(stubs: Any) -> None:
     ):
         _add(V, _vm_nm, _vm_sig, (lambda rv: (lambda a: rv))(_vm_ret))
     _add(V, "getDrawableState", "()[I", lambda a: JArray("[I", []))
+    _add(V, "setOnCreateContextMenuListener", "(Landroid/view/View$OnCreateContextMenuListener;)V",
+         lambda a: a[0].fields.__setitem__("_ctx_menu_l", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(V, "performReceiveContent", "(Landroid/view/ContentInfo;)Landroid/view/ContentInfo;", lambda a: a[1] if len(a) > 1 else None)
     _add(V, "findOnBackInvokedDispatcher", "()Landroid/window/OnBackInvokedDispatcher;",
          lambda a: JObject("Landroid/window/OnBackInvokedDispatcher;", {}))
@@ -1114,6 +1335,9 @@ def install_g16_stubs(stubs: Any) -> None:
         "(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;)V",
     ):
         _add(VG, "addView", _avsig, _vg_add)
+    _add(VG, "attachViewToParent", "(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;)V", _vg_add)
+    _add(VG, "addViewInLayout", "(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;)Z", lambda a: (_vg_add(a), 1)[1])
+    _add(VG, "addViewInLayout", "(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;Z)Z", lambda a: (_vg_add(a[:4]), 1)[1])
 
     def _vg_count(a):
         if a and isinstance(a[0], JObject):
@@ -1206,11 +1430,17 @@ def install_g16_stubs(stubs: Any) -> None:
         return None
     _add(VG, "removeAllViews", "()V", _vg_remove_all)
     _add(VG, "removeAllViewsInLayout", "()V", _vg_remove_all)
+    _add(VG, "detachViewFromParent", "(I)V", lambda a: _vg_remove_at(a, 1))
+    _add(VG, "detachViewFromParent", "(Landroid/view/View;)V", _vg_remove_view)
+    _add(VG, "detachViewsFromParent", "(II)V", lambda a: _vg_remove_at(a, 1))
+    _add(VG, "detachAllViewsFromParent", "()V", _vg_remove_all)
 
     _add(VG, "setClipToPadding", "(Z)V", lambda a: a[0].fields.__setitem__("_clip_pad", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
     _add(VG, "getClipToPadding", "()Z", lambda a: int(a[0].fields.get("_clip_pad", 1)) if a and isinstance(a[0], JObject) else 1)
     _add(VG, "setClipChildren", "(Z)V", lambda a: a[0].fields.__setitem__("_clip_ch", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
     _add(VG, "getClipChildren", "()Z", lambda a: int(a[0].fields.get("_clip_ch", 1)) if a and isinstance(a[0], JObject) else 1)
+    _add(VG, "setDescendantFocusability", "(I)V", lambda a: a[0].fields.__setitem__("_desc_focus", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(VG, "getDescendantFocusability", "()I", lambda a: int(a[0].fields.get("_desc_focus", 0x20000)) if a and isinstance(a[0], JObject) else 0x20000)
     _add(VG, "bringChildToFront", "(Landroid/view/View;)V", lambda a: None)
     _add(VG, "requestDisallowInterceptTouchEvent", "(Z)V", lambda a: None)
     _add(VG, "requestChildFocus", "(Landroid/view/View;Landroid/view/View;)V", lambda a: None)
@@ -1234,14 +1464,31 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(VG, "addFocusables", "(Ljava/util/ArrayList;II)V", lambda a: None)
     _add(VG, "checkLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)Z", lambda a: 1)
     _add(VG, "getChildDrawingOrder", "(II)I", lambda a: int(a[2]) if len(a) > 2 else 0)
+    _add(VG, "setChildrenDrawingOrderEnabled", "(Z)V",
+         lambda a: a[0].fields.__setitem__("_child_draw_order", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
+    _add(VG, "isChildrenDrawingOrderEnabled", "()Z",
+         lambda a: int(a[0].fields.get("_child_draw_order", 0)) if a and isinstance(a[0], JObject) else 0)
     _add(VG, "getOverlay", "()Landroid/view/ViewGroupOverlay;", lambda a: JObject("Landroid/view/ViewGroupOverlay;", {}))
     _add(VG, "isTransitionGroup", "()Z", lambda a: 0)
     _add(VG, "setTransitionGroup", "(Z)V", lambda a: None)
     _add(VG, "setMotionEventSplittingEnabled", "(Z)V", lambda a: None)
     _add(VG, "setOnHierarchyChangeListener", "(Landroid/view/ViewGroup$OnHierarchyChangeListener;)V", lambda a: None)
+    _add(VG, "getLayoutTransition", "()Landroid/animation/LayoutTransition;", lambda a: a[0].fields.get("_layout_trans") if a and isinstance(a[0], JObject) else None)
+    _add(VG, "setLayoutTransition", "(Landroid/animation/LayoutTransition;)V", lambda a: a[0].fields.__setitem__("_layout_trans", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(VG, "focusableViewAvailable", "(Landroid/view/View;)V", lambda a: None)
     _add(VG, "suppressLayout", "(Z)V", lambda a: None)
     _add(VG, "startViewTransition", "(Landroid/view/View;)V", lambda a: None)
     _add(VG, "endViewTransition", "(Landroid/view/View;)V", lambda a: None)
+
+    RLLP = "Landroid/widget/RelativeLayout$LayoutParams;"
+    _add(RLLP, "addRule", "(I)V",
+         lambda a: a[0].fields.setdefault("_rules", {}).__setitem__(int(a[1]), -1) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(RLLP, "addRule", "(II)V",
+         lambda a: a[0].fields.setdefault("_rules", {}).__setitem__(int(a[1]), int(a[2])) if len(a) > 2 and isinstance(a[0], JObject) else None)
+    _add(RLLP, "removeRule", "(I)V",
+         lambda a: a[0].fields.get("_rules", {}).pop(int(a[1]), None) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(RLLP, "getRule", "(I)I",
+         lambda a: int(a[0].fields.get("_rules", {}).get(int(a[1]), 0)) if len(a) > 1 and isinstance(a[0], JObject) else 0)
 
     _add("Landroid/view/ViewOverlay;", "add", "(Landroid/graphics/drawable/Drawable;)V", lambda a: None)
     _add("Landroid/view/ViewGroupOverlay;", "add", "(Landroid/view/View;)V", lambda a: None)
@@ -1309,10 +1556,63 @@ def install_g16_stubs(stubs: Any) -> None:
         ("removeOnDrawListener", "(Landroid/view/ViewTreeObserver$OnDrawListener;)V"),
         ("addOnScrollChangedListener", "(Landroid/view/ViewTreeObserver$OnScrollChangedListener;)V"),
         ("removeOnScrollChangedListener", "(Landroid/view/ViewTreeObserver$OnScrollChangedListener;)V"),
+        ("addOnWindowAttachListener", "(Landroid/view/ViewTreeObserver$OnWindowAttachListener;)V"),
+        ("removeOnWindowAttachListener", "(Landroid/view/ViewTreeObserver$OnWindowAttachListener;)V"),
+        ("addOnWindowFocusChangeListener", "(Landroid/view/ViewTreeObserver$OnWindowFocusChangeListener;)V"),
+        ("removeOnWindowFocusChangeListener", "(Landroid/view/ViewTreeObserver$OnWindowFocusChangeListener;)V"),
+        ("dispatchOnGlobalLayout", "()V"),
     ):
         _add(VTO, _vtom, _vtos, lambda a: None)
-    _add("Landroid/view/ViewStub;", "inflate", "()Landroid/view/View;", lambda a: JObject(V, {}))
-    _add("Landroid/view/TextureView;", "setSurfaceTextureListener", "(Landroid/view/TextureView$SurfaceTextureListener;)V", lambda a: None)
+    def _vs_inflate(a):
+        vs = a[0] if a and isinstance(a[0], JObject) else None
+        nd = vs.fields.get("$view") if vs is not None else None
+        tree = getattr(stubs, "view_tree", None)
+        if vs is None or nd is None or nd.props.get("$inflated"):
+            return vs or JObject(V, {})
+        nd.props["$inflated"] = True
+        lid = nd.props.get("viewstub_layout") or vs.fields.get("_layout_res")
+        inf_node = None
+        if lid and tree is not None:
+            try:
+                from core.java.layout_inflater import inflate_res
+                app_root = getattr(stubs, "app_root", None) or getattr(stubs, "_app_root", None)
+                if isinstance(lid, str) and lid.startswith("@layout/"):
+                    nm = lid.split("/", 1)[-1]
+                    from core.java.layout_inflater import build_resmap
+                    rmap = build_resmap(app_root) if app_root else {}
+                    rev = {v: k for k, v in rmap.items()}
+                    if nm in rev:
+                        inf_node = inflate_res(app_root, rev[nm], idmap=rmap)
+                elif isinstance(lid, int):
+                    inf_node = inflate_res(app_root, lid)
+            except Exception:
+                inf_node = None
+        if inf_node is None:
+            from core.java.view_tree import ViewNode
+            inf_node = ViewNode(cls="FrameLayout", vid=nd.props.get("viewstub_inflated_id") or nd.vid, visible=True)
+        elif nd.props.get("viewstub_inflated_id"):
+            inf_node.vid = nd.props["viewstub_inflated_id"]
+        parent = getattr(nd, "_parent", None)
+        if parent is not None and nd in parent.children:
+            idx = parent.children.index(nd)
+            inf_node._parent = parent
+            parent.children[idx] = inf_node
+        if tree is not None:
+            tree.touch()
+        return JObject(V, {"$view": inf_node})
+    _add("Landroid/view/ViewStub;", "setLayoutResource", "(I)V",
+         lambda a: a[0].fields.__setitem__("_layout_res", int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add("Landroid/view/ViewStub;", "inflate", "()Landroid/view/View;", _vs_inflate)
+    def _tv_set_listener(a):
+        if len(a) > 1 and isinstance(a[0], JObject):
+            a[0].fields["_surface_tex_listener"] = a[1]
+        return None
+    _add("Landroid/view/TextureView;", "setSurfaceTextureListener", "(Landroid/view/TextureView$SurfaceTextureListener;)V", _tv_set_listener)
+    _add("Landroid/view/TextureView;", "getSurfaceTextureListener", "()Landroid/view/TextureView$SurfaceTextureListener;",
+         lambda a: a[0].fields.get("_surface_tex_listener") if a and isinstance(a[0], JObject) else None)
+    _add("Landroid/view/TextureView;", "getSurfaceTexture", "()Landroid/graphics/SurfaceTexture;",
+         lambda a: a[0].fields.setdefault("_surface_tex", JObject("Landroid/graphics/SurfaceTexture;", {"$view": a[0].fields.get("$view")})) if a and isinstance(a[0], JObject) else JObject("Landroid/graphics/SurfaceTexture;", {}))
+    _add("Landroid/view/TextureView;", "isAvailable", "()Z", lambda a: 1)
     _add("Landroid/view/Surface;", "<init>", "(Landroid/graphics/SurfaceTexture;)V", lambda a: a[0] if a else None)
     _add("Landroid/view/View$BaseSavedState;", "<init>", "(Landroid/os/Parcel;)V", lambda a: a[0] if a else None)
     _add("Landroid/view/View$BaseSavedState;", "<init>", "(Landroid/os/Parcelable;)V", lambda a: a[0] if a else None)
@@ -1419,6 +1719,26 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(TV, "removeTextChangedListener", "(Landroid/text/TextWatcher;)V",
          lambda a: a[0].fields.get("_tws", []).remove(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] in a[0].fields.get("_tws", []) else None)
     _add(TV, "setFilters", "([Landroid/text/InputFilter;)V", lambda a: a[0].fields.__setitem__("_filters", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(TV, "getFilters", "()[Landroid/text/InputFilter;",
+         lambda a: a[0].fields.get("_filters") if (a and isinstance(a[0], JObject) and isinstance(a[0].fields.get("_filters"), JArray)) else JArray("[Landroid/text/InputFilter;", []))
+    _add(TV, "setOnEditorActionListener", "(Landroid/widget/TextView$OnEditorActionListener;)V",
+         lambda a: a[0].fields.__setitem__("_ed_action_l", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(TV, "setHintTextColor", "(I)V",
+         lambda a: a[0].fields.__setitem__("_hint_color", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(TV, "setHintTextColor", "(Landroid/content/res/ColorStateList;)V",
+         lambda a: a[0].fields.__setitem__("_hint_csl", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(TV, "setCompoundDrawablePadding", "(I)V",
+         lambda a: a[0].fields.__setitem__("_cd_pad", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(TV, "getCompoundDrawablePadding", "()I",
+         lambda a: int(a[0].fields.get("_cd_pad", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(TV, "setInputType", "(I)V",
+         lambda a: a[0].fields.__setitem__("_input_type", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(TV, "getInputType", "()I",
+         lambda a: int(a[0].fields.get("_input_type", 1)) if a and isinstance(a[0], JObject) else 1)
+    _add(TV, "setHighlightColor", "(I)V",
+         lambda a: a[0].fields.__setitem__("_hi_color", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(TV, "getHighlightColor", "()I",
+         lambda a: int(a[0].fields.get("_hi_color", 0)) if a and isinstance(a[0], JObject) else 0)
     _add(TV, "setTransformationMethod", "(Landroid/text/method/TransformationMethod;)V", lambda a: a[0].fields.__setitem__("_trans_m", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(TV, "getTransformationMethod", "()Landroid/text/method/TransformationMethod;", lambda a: a[0].fields.get("_trans_m") if a and isinstance(a[0], JObject) else None)
     _add(TV, "setMovementMethod", "(Landroid/text/method/MovementMethod;)V", lambda a: a[0].fields.__setitem__("_move_m", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
@@ -1536,6 +1856,8 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(IV, "getImageTintList", "()Landroid/content/res/ColorStateList;", lambda a: a[0].fields.get("_img_tint") if a and isinstance(a[0], JObject) else None)
     _add(IV, "setImageTintMode", "(Landroid/graphics/PorterDuff$Mode;)V", lambda a: a[0].fields.__setitem__("_img_tmode", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(IV, "getImageTintMode", "()Landroid/graphics/PorterDuff$Mode;", lambda a: a[0].fields.get("_img_tmode") if a and isinstance(a[0], JObject) else None)
+    _add(IV, "setImageMatrix", "(Landroid/graphics/Matrix;)V", lambda a: a[0].fields.__setitem__("_img_matrix", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(IV, "getImageMatrix", "()Landroid/graphics/Matrix;", lambda a: a[0].fields.get("_img_matrix") if (a and isinstance(a[0], JObject) and isinstance(a[0].fields.get("_img_matrix"), JObject)) else JObject("Landroid/graphics/Matrix;", {}))
     _add(IV, "drawableStateChanged", "()V", lambda a: None)
     _add(IV, "hasOverlappingRendering", "()Z", lambda a: 1)
     _add(IV, "onMeasure", "(II)V", _v_measure)
@@ -1564,6 +1886,37 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(PB, "getProgress", "()I", lambda a: int((_vn(a[0]).props.get("progress") if _vn(a[0]) is not None and "progress" in _vn(a[0]).props else a[0].fields.get("_progress", 0))) if a and isinstance(a[0], JObject) else 0)
     _add(PB, "setProgressDrawable", "(Landroid/graphics/drawable/Drawable;)V", lambda a: a[0].fields.__setitem__("_prog_drv", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(PB, "setIndeterminateDrawable", "(Landroid/graphics/drawable/Drawable;)V", lambda a: a[0].fields.__setitem__("_indet_drv", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(PB, "setIndeterminate", "(Z)V",
+         lambda a: a[0].fields.__setitem__("_indeterminate", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
+    _add(PB, "isIndeterminate", "()Z",
+         lambda a: int(a[0].fields.get("_indeterminate", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(TV, "setLinkTextColor", "(Landroid/content/res/ColorStateList;)V",
+         lambda a: a[0].fields.__setitem__("_link_color", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(TV, "setLinkTextColor", "(I)V",
+         lambda a: a[0].fields.__setitem__("_link_color", int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
+
+    def _init_named_view(cls_short: str):
+        def _fn(a):
+            _v_init(a)
+            if a and isinstance(a[0], JObject) and a[0].fields.get("$view") is None:
+                from core.java.view_tree import ViewNode
+                vn = ViewNode(cls_short)
+                vn._jobj = a[0]
+                a[0].fields["$view"] = vn
+            return a[0] if a else None
+        return _fn
+
+    for _nv_cls, _nv_short in (
+        ("Landroid/webkit/WebView;", "WebView"),
+        ("Landroid/widget/AbsoluteLayout;", "AbsoluteLayout"),
+    ):
+        for _nvsig in (
+            "(Landroid/content/Context;)V",
+            "(Landroid/content/Context;Landroid/util/AttributeSet;)V",
+            "(Landroid/content/Context;Landroid/util/AttributeSet;I)V",
+        ):
+            _add(_nv_cls, "<init>", _nvsig, _init_named_view(_nv_short))
+
     _add(PB, "onAttachedToWindow", "()V", lambda a: None)
     _add(PB, "onDetachedFromWindow", "()V", lambda a: None)
     _add("Landroid/widget/RatingBar;", "onMeasure", "(II)V", _v_measure)
@@ -1572,7 +1925,43 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(AV, "setOnItemClickListener", "(Landroid/widget/AdapterView$OnItemClickListener;)V", lambda a: a[0].fields.__setitem__("_item_clk", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(AV, "getSelectedItemPosition", "()I", lambda a: int(a[0].fields.get("_sel_pos", 0)) if a and isinstance(a[0], JObject) else 0)
 
-    _add(SP, "setAdapter", "(Landroid/widget/SpinnerAdapter;)V", lambda a: a[0].fields.__setitem__("_adapter", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    def _materialize_list_adapter(view_obj, adp):
+        if isinstance(view_obj, JObject):
+            view_obj.fields["_adapter"] = adp
+        vn = view_obj.fields.get("$view") if isinstance(view_obj, JObject) else None
+        if vn is None or not isinstance(adp, JObject):
+            return None
+        from core.java.view_tree import ViewNode
+        items = adp.fields.get("_items")
+        cnt = len(items) if isinstance(items, (list, tuple)) else 0
+        vm_cur = getattr(stubs, "vm", None)
+        if cnt == 0 and vm_cur is not None and hasattr(vm_cur, "invoke_virtual"):
+            try:
+                cnt = int(vm_cur.invoke_virtual(adp, "getCount", "()I", (adp,)) or 0)
+            except Exception:
+                cnt = 0
+        cnt = min(max(0, cnt), 32)
+        vn.children.clear()
+        for idx in range(cnt):
+            child_nd = None
+            if vm_cur is not None and hasattr(vm_cur, "invoke_virtual"):
+                try:
+                    if vm_cur._resolve_method(adp.cls, adp.cls, "getView", "(ILandroid/view/View;Landroid/view/ViewGroup;)Landroid/view/View;") is not None:
+                        cv = vm_cur.invoke_virtual(adp, "getView", "(ILandroid/view/View;Landroid/view/ViewGroup;)Landroid/view/View;", (adp, idx, None, view_obj))
+                        if isinstance(cv, JObject) and cv.fields.get("$view") is not None:
+                            child_nd = cv.fields["$view"]
+                except Exception:
+                    child_nd = None
+            if child_nd is None:
+                raw_it = items[idx] if isinstance(items, (list, tuple)) and idx < len(items) else f"Item {idx}"
+                lbl = _txt(raw_it) if isinstance(raw_it, (JObject, JString)) else str(raw_it)
+                child_nd = ViewNode(cls="TextView", vid=f"{vn.vid or 'list'}_item_{idx}", text=lbl, clickable=True)
+            vn.add(child_nd)
+        tree = getattr(stubs, "view_tree", None)
+        if tree is not None:
+            tree.touch()
+        return None
+    _add(SP, "setAdapter", "(Landroid/widget/SpinnerAdapter;)V", lambda a: _materialize_list_adapter(a[0], a[1]) if len(a) > 1 else None)
     _add(SP, "getAdapter", "()Landroid/widget/SpinnerAdapter;", lambda a: a[0].fields.get("_adapter") if a and isinstance(a[0], JObject) else None)
     _add(SP, "setPrompt", "(Ljava/lang/CharSequence;)V", lambda a: a[0].fields.__setitem__("_prompt", _txt(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(SP, "getPrompt", "()Ljava/lang/CharSequence;", lambda a: JString(a[0].fields["_prompt"]) if a and isinstance(a[0], JObject) and "_prompt" in a[0].fields else None)
@@ -1589,7 +1978,7 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(SP, "onTouchEvent", "(Landroid/view/MotionEvent;)Z", lambda a: 0)
     _add(SP, "performClick", "()Z", lambda a: 1)
 
-    _add(LV, "setAdapter", "(Landroid/widget/ListAdapter;)V", lambda a: a[0].fields.__setitem__("_adapter", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(LV, "setAdapter", "(Landroid/widget/ListAdapter;)V", lambda a: _materialize_list_adapter(a[0], a[1]) if len(a) > 1 else None)
     _add(LV, "getAdapter", "()Landroid/widget/ListAdapter;", lambda a: a[0].fields.get("_adapter") if a and isinstance(a[0], JObject) else None)
     _add(LV, "addHeaderView", "(Landroid/view/View;Ljava/lang/Object;Z)V", lambda a: a[0].fields.setdefault("_headers", []).append(a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(LV, "setSelection", "(I)V", lambda a: a[0].fields.__setitem__("_sel_pos", int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
@@ -1891,12 +2280,19 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(WIN, "findViewById", "(I)Landroid/view/View;", _v_find_by_id)
     _add(WIN, "setContentView", "(I)V", lambda a: (_vt_bn("setContentView", "(I)V")(a) if _vt_bn("setContentView", "(I)V") else None))
     _add(WIN, "setContentView", "(Landroid/view/View;)V", lambda a: (_vt_bn("setContentView", "(Landroid/view/View;)V")(a) if _vt_bn("setContentView", "(Landroid/view/View;)V") else None))
+    _add(WIN, "setContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V", lambda a: (_vt_bn("setContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V")(a) if _vt_bn("setContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") else None))
+    _add(WIN, "getCallback", "()Landroid/view/Window$Callback;", lambda a: a[0].fields.get("callback") if a and isinstance(a[0], JObject) else None)
+    _add(WIN, "setCallback", "(Landroid/view/Window$Callback;)V", lambda a: a[0].fields.__setitem__("callback", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(WIN, "getContext", "()Landroid/content/Context;", lambda a: _ctx_default())
     _add(WIN, "getLayoutInflater", "()Landroid/view/LayoutInflater;", lambda a: JObject("Landroid/view/LayoutInflater;", {}))
     _add(WIN, "peekDecorView", "()Landroid/view/View;", lambda a: a[0].fields.get("decor") if a and isinstance(a[0], JObject) else None)
     _add(WIN, "getWindowManager", "()Landroid/view/WindowManager;", lambda a: JObject("Landroid/view/WindowManager;", {}))
     _add(WIN, "getCurrentFocus", "()Landroid/view/View;", lambda a: None)
     _add(WIN, "isFloating", "()Z", lambda a: 0)
+    _add(WIN, "getNavigationBarColor", "()I", lambda a: int(a[0].fields.get("_nav_bar_color", _s32_px(0xFF000000))) if a and isinstance(a[0], JObject) else _s32_px(0xFF000000))
+    _add(WIN, "setNavigationBarColor", "(I)V", lambda a: a[0].fields.__setitem__("_nav_bar_color", _s32_px(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(WIN, "getStatusBarColor", "()I", lambda a: int(a[0].fields.get("_status_bar_color", _s32_px(0xFF000000))) if a and isinstance(a[0], JObject) else _s32_px(0xFF000000))
+    _add(WIN, "setStatusBarColor", "(I)V", lambda a: a[0].fields.__setitem__("_status_bar_color", _s32_px(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
     for _wn, _ws, _wr in (
         ("addFlags", "(I)V", None), ("clearFlags", "(I)V", None), ("setFlags", "(II)V", None),
         ("hasFeature", "(I)Z", 0), ("requestFeature", "(I)Z", 1), ("superDispatchKeyEvent", "(Landroid/view/KeyEvent;)Z", 0),
@@ -1905,18 +2301,88 @@ def install_g16_stubs(stubs: Any) -> None:
         ("setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V", None),
         ("setBackgroundDrawable", "(Landroid/graphics/drawable/Drawable;)V", None),
         ("setLayout", "(II)V", None), ("setSoftInputMode", "(I)V", None),
+        ("setFormat", "(I)V", None),
     ):
         _add(WIN, _wn, _ws, (lambda rv: (lambda a: rv))(_wr))
 
     _add("Landroid/view/WindowManager;", "getDefaultDisplay", "()Landroid/view/Display;", lambda a: JObject("Landroid/view/Display;", {}))
     _add("Landroid/view/WindowManager;", "getCurrentWindowMetrics", "()Landroid/view/WindowMetrics;", lambda a: JObject("Landroid/view/WindowMetrics;", {}))
+    _add("Landroid/view/WindowManager;", "getMaximumWindowMetrics", "()Landroid/view/WindowMetrics;", lambda a: JObject("Landroid/view/WindowMetrics;", {}))
     _add("Landroid/view/WindowMetrics;", "getBounds", "()Landroid/graphics/Rect;", lambda a: JObject("Landroid/graphics/Rect;", {"left": 0, "top": 0, "right": 1080, "bottom": 2280}))
+    _add("Landroid/view/WindowMetrics;", "getWindowInsets", "()Landroid/view/WindowInsets;", lambda a: JObject("Landroid/view/WindowInsets;", {}))
+    for _vn_void in (
+        ("Landroid/view/View;", "bringToFront", "()V"),
+        ("Landroid/view/View;", "setHapticFeedbackEnabled", "(Z)V"),
+        ("Landroid/view/View;", "setSoundEffectsEnabled", "(Z)V"),
+        ("Landroid/view/View;", "setOnSystemUiVisibilityChangeListener", "(Landroid/view/View$OnSystemUiVisibilityChangeListener;)V"),
+        ("Landroid/view/SurfaceHolder;", "setFormat", "(I)V"),
+    ):
+        _add(_vn_void[0], _vn_void[1], _vn_void[2], lambda a: None)
+    _add("Landroid/view/SurfaceHolder;", "addCallback", "(Landroid/view/SurfaceHolder$Callback;)V",
+         lambda a: (a[0].fields.setdefault("_callbacks", []).append(a[1]) if (len(a) > 1 and isinstance(a[0], JObject) and a[1] is not None and a[1] not in a[0].fields.setdefault("_callbacks", [])) else None))
+    _add("Landroid/view/SurfaceHolder;", "removeCallback", "(Landroid/view/SurfaceHolder$Callback;)V",
+         lambda a: ([a[0].fields["_callbacks"].remove(a[1])] if (len(a) > 1 and isinstance(a[0], JObject) and a[1] in (a[0].fields.get("_callbacks") or ())) else None))
+    _add(V, "setFilterTouchesWhenObscured", "(Z)V",
+         lambda a: a[0].fields.__setitem__("_filter_obscured", 1 if len(a) > 1 and a[1] else 0) if a and isinstance(a[0], JObject) else None)
+    _add(V, "getFilterTouchesWhenObscured", "()Z",
+         lambda a: int(a[0].fields.get("_filter_obscured", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add("Landroid/view/WindowManager$LayoutParams;", "copyFrom", "(Landroid/view/WindowManager$LayoutParams;)I",
+         lambda a: (a[0].fields.update(a[1].fields), 0)[1] if len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JObject) else 0)
+    _add("Landroid/view/Display;", "getSize", "(Landroid/graphics/Point;)V",
+         lambda a: a[1].fields.update({"x": 1080, "y": 2280}) if len(a) > 1 and isinstance(a[1], JObject) else None)
+    _add("Landroid/view/SurfaceView;", "<init>", "(Landroid/content/Context;)V", lambda a: a[0] if a else None)
+    _add("Landroid/view/SurfaceView;", "<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V", lambda a: a[0] if a else None)
+    _add("Landroid/view/SurfaceView;", "<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V", lambda a: a[0] if a else None)
+    def _sh_lock_canvas(a):
+        holder = a[0] if a and isinstance(a[0], JObject) else None
+        vnode = holder.fields.get("$view") if holder is not None else None
+        bw, bh = getattr(vnode, "_bounds", (0, 0, 380, 800))[2:] if vnode is not None else (380, 800)
+        bw = max(1, int(bw or 380))
+        bh = max(1, int(bh or 800))
+        from core.java.canvas_recorder import CanvasRecorder
+        crec = CanvasRecorder(bw, bh)
+        cobj = JObject("Landroid/graphics/Canvas;", {"$rec": crec, "_w": bw, "_h": bh, "_holder": holder})
+        if holder is not None:
+            holder.fields["_locked_canvas"] = cobj
+        return cobj
+
+    def _sh_unlock_post(a):
+        holder = a[0] if a and isinstance(a[0], JObject) else None
+        cobj = a[1] if len(a) > 1 and isinstance(a[1], JObject) else (holder.fields.get("_locked_canvas") if holder else None)
+        vnode = holder.fields.get("$view") if holder is not None else None
+        if isinstance(cobj, JObject):
+            crec = cobj.fields.get("$rec")
+            if crec is not None and getattr(crec, "cmds", None):
+                try:
+                    png = crec.to_png()
+                    if vnode is not None and hasattr(vnode, "props") and png:
+                        vnode.props["gles_frame_png"] = png
+                        vnode.props["gles_size"] = (int(crec.width), int(crec.height))
+                        vt = getattr(stubs, "view_tree", None)
+                        if vt is not None:
+                            vt.touch()
+                except Exception:
+                    pass
+        return None
+
+    _add("Landroid/view/SurfaceHolder;", "getSurface", "()Landroid/view/Surface;",
+         lambda a: a[0].fields.setdefault("_surface", JObject("Landroid/view/Surface;", {"$view": a[0].fields.get("$view") if isinstance(a[0], JObject) else None})) if a and isinstance(a[0], JObject) else JObject("Landroid/view/Surface;", {}))
+    _add("Landroid/view/SurfaceHolder;", "lockCanvas", "()Landroid/graphics/Canvas;", _sh_lock_canvas)
+    _add("Landroid/view/SurfaceHolder;", "lockCanvas", "(Landroid/graphics/Rect;)Landroid/graphics/Canvas;", _sh_lock_canvas)
+    _add("Landroid/view/SurfaceHolder;", "unlockCanvasAndPost", "(Landroid/graphics/Canvas;)V", _sh_unlock_post)
+    _add("Landroid/view/SurfaceView;", "getHolder", "()Landroid/view/SurfaceHolder;",
+         lambda a: a[0].fields.setdefault("_holder", JObject("Landroid/view/SurfaceHolder;", {"$view": a[0].fields.get("$view")})) if a and isinstance(a[0], JObject) else JObject("Landroid/view/SurfaceHolder;", {}))
     _add("Landroid/view/WindowManager$LayoutParams;", "<init>", "(IIIIIII)V", lambda a: a[0] if a else None)
     _add("Landroid/view/WindowManager$LayoutParams;", "setTitle", "(Ljava/lang/CharSequence;)V", lambda a: None)
     _add("Landroid/view/Display;", "getRealSize", "(Landroid/graphics/Point;)V", lambda a: a[1].fields.update({"x": 1080, "y": 2280}) if len(a) > 1 and isinstance(a[1], JObject) else None)
     _add("Landroid/view/Display;", "getRectSize", "(Landroid/graphics/Rect;)V", lambda a: _rect_write(a[1], 0, 0, 1080, 2280) if len(a) > 1 and isinstance(a[1], JObject) else None)
+    _dm_vals = {"widthPixels": 1080, "heightPixels": 2280, "density": 2.75, "densityDpi": 440, "scaledDensity": 2.75, "xdpi": 440.0, "ydpi": 440.0}
     _add("Landroid/view/Display;", "getMetrics", "(Landroid/util/DisplayMetrics;)V",
-         lambda a: a[1].fields.update({"widthPixels": 1080, "heightPixels": 2280, "density": 2.75, "densityDpi": 440, "scaledDensity": 2.75}) if len(a) > 1 and isinstance(a[1], JObject) else None)
+         lambda a: a[1].fields.update(_dm_vals) if len(a) > 1 and isinstance(a[1], JObject) else None)
+    _add("Landroid/view/Display;", "getRealMetrics", "(Landroid/util/DisplayMetrics;)V",
+         lambda a: a[1].fields.update(_dm_vals) if len(a) > 1 and isinstance(a[1], JObject) else None)
+    _add("Landroid/util/DisplayMetrics;", "setTo", "(Landroid/util/DisplayMetrics;)V",
+         lambda a: a[0].fields.update(a[1].fields) if len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JObject) else None)
     _add("Landroid/view/Display;", "getRefreshRate", "()F", lambda a: 60.0)
     _add("Landroid/view/Display;", "getRotation", "()I", lambda a: 0)
     _add("Landroid/hardware/display/DisplayManager;", "getDisplay", "(I)Landroid/view/Display;", lambda a: JObject("Landroid/view/Display;", {}))
@@ -2043,6 +2509,8 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(VA, "setFloatValues", "([F)V", lambda a: a[0].fields.__setitem__("_vals", list(getattr(a[1], "data", ()) or ())) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(VA, "setRepeatCount", "(I)V", lambda a: None)
     _add(VA, "setRepeatMode", "(I)V", lambda a: None)
+    _add(VA, "areAnimatorsEnabled", "()Z", lambda a: 1)
+    _add(VA, "getDurationScale", "()F", lambda a: 1.0)
     _add(OA, "ofFloat", f"(Ljava/lang/Object;Landroid/util/Property;[F){OA}",
          lambda a: JObject(OA, {"_target": a[0] if a else None, "_prop": a[1].fields.get("_name", "") if len(a) > 1 and isinstance(a[1], JObject) else "", "_vals": list(getattr(a[2], "data", ()) or ()) if len(a) > 2 else []}))
     _add(OA, "ofObject", f"(Ljava/lang/Object;Landroid/util/Property;Landroid/animation/TypeConverter;Landroid/graphics/Path;){OA}",
@@ -2067,6 +2535,10 @@ def install_g16_stubs(stubs: Any) -> None:
         ("translationY", f"(F){VPA}"),
     ):
         _add(VPA, _vpam, _vpas, lambda a: a[0] if a else None)
+    _add(VPA, "withStartAction", f"(Ljava/lang/Runnable;){VPA}",
+         lambda a: (a[0].fields.__setitem__("_start_action", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None, a[0] if a else None)[1])
+    _add(VPA, "withEndAction", f"(Ljava/lang/Runnable;){VPA}",
+         lambda a: (a[0].fields.__setitem__("_end_action", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None, a[0] if a else None)[1])
 
     for _icls in (
         "Landroid/view/animation/LinearInterpolator;",
@@ -2081,6 +2553,18 @@ def install_g16_stubs(stubs: Any) -> None:
         _add(_icls, "<init>", "(Landroid/graphics/Path;)V", lambda a: a[0] if a else None)
         _add(_icls, "getInterpolation", "(F)F", lambda a: max(0.0, min(1.0, _f32(a[1]))) if len(a) > 1 else 0.0)
 
+    OI = "Landroid/view/animation/OvershootInterpolator;"
+    _add(OI, "<init>", "()V", lambda a: (a[0].fields.__setitem__("_tension", 2.0) if a and isinstance(a[0], JObject) else None, a[0] if a else None)[1])
+    _add(OI, "<init>", "(F)V", lambda a: (a[0].fields.__setitem__("_tension", float(_f32(a[1], 2.0))) if len(a) > 1 and isinstance(a[0], JObject) else None, a[0] if a else None)[1])
+    _add(OI, "<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V",
+         lambda a: (a[0].fields.__setitem__("_tension", 2.0) if a and isinstance(a[0], JObject) else None, a[0] if a else None)[1])
+    def _oi_interp(a):
+        t = float(_f32(a[1], 0.0)) if len(a) > 1 else 0.0
+        tens = float(a[0].fields.get("_tension", 2.0)) if a and isinstance(a[0], JObject) else 2.0
+        t -= 1.0
+        return t * t * ((tens + 1.0) * t + tens) + 1.0
+    _add(OI, "getInterpolation", "(F)F", _oi_interp)
+
     _add("Landroid/view/animation/Animation;", "hasEnded", "()Z", lambda a: 1)
     _add("Landroid/view/animation/Animation;", "hasStarted", "()Z", lambda a: 1)
     _add("Landroid/view/animation/Animation;", "setAnimationListener", "(Landroid/view/animation/Animation$AnimationListener;)V", lambda a: None)
@@ -2093,19 +2577,120 @@ def install_g16_stubs(stubs: Any) -> None:
     _add("Landroid/view/animation/AnimationUtils;", "loadAnimation", "(Landroid/content/Context;I)Landroid/view/animation/Animation;", lambda a: JObject("Landroid/view/animation/Animation;", {}))
     _add("Landroid/transition/Transition;", "addListener", "(Landroid/transition/Transition$TransitionListener;)Landroid/transition/Transition;", lambda a: a[0] if a else None)
 
-    _add("Landroid/view/Choreographer;", "getInstance", "()Landroid/view/Choreographer;", lambda a: JObject("Landroid/view/Choreographer;", {}))
-    _add("Landroid/view/Choreographer;", "postFrameCallback", "(Landroid/view/Choreographer$FrameCallback;)V", lambda a: None)
-    _add("Landroid/view/Choreographer;", "removeFrameCallback", "(Landroid/view/Choreographer$FrameCallback;)V", lambda a: None)
+    _CHOREO = "Landroid/view/Choreographer;"
+    _CHOREO_FC = "Landroid/view/Choreographer$FrameCallback;"
+    _CHOREO_RUNNER = "Landroid/view/Choreographer$FrameDispatchRunnable;"
+    _CHOREO_STEP_NS = 16_666_667
+
+    def _choreo_instance():
+        c = getattr(stubs, "_choreographer_inst", None)
+        if not isinstance(c, JObject):
+            c = JObject(_CHOREO, {"_frame_ns": int(stubs._sys_nanotime()), "_callbacks": []})
+            stubs._choreographer_inst = c
+        return c
+
+    def _choreo_dispatch(a):
+        r = a[0] if a and isinstance(a[0], JObject) else None
+        if r is None or r.fields.get("_cancelled"):
+            return None
+        cb = r.fields.get("_cb")
+        if not isinstance(cb, JObject) or cb.fields.get("_choreo_cancelled"):
+            return None
+        ch = _choreo_instance()
+        vc = getattr(stubs, "virtual_clock", None)
+        if vc is not None and callable(getattr(vc, "advance", None)):
+            try:
+                vc.advance(ms=17)
+            except Exception:
+                stubs._tick_ms(17)
+        else:
+            stubs._tick_ms(17)
+        prev_ns = int(ch.fields.get("_frame_ns", 0) or 0)
+        cur_ns = max(prev_ns + _CHOREO_STEP_NS, int(stubs._sys_nanotime()))
+        ch.fields["_frame_ns"] = cur_ns
+        vm = getattr(stubs, "vm", None)
+        if vm is not None:
+            md = vm._resolve_method(cb.cls, _CHOREO_FC, "doFrame", "(J)V")
+            if md is not None:
+                vm._run_mdef(md, [cb, cur_ns])
+                return None
+        stubs.resolve(cb.cls, "doFrame", "(J)V", [cb, cur_ns], True)
+        return None
+
+    _add(_CHOREO_RUNNER, "run", "()V", _choreo_dispatch)
+
+    def _choreo_post(a, delay_idx=None):
+        cb = a[1] if len(a) > 1 else None
+        if not isinstance(cb, JObject):
+            return None
+        delay_ms = max(0, int(a[delay_idx] or 0)) if (delay_idx is not None and len(a) > delay_idx) else 0
+        # Begrenze Endlos-Re-Postings innerhalb eines Drain-Zyklus (bricht InfiniteTransition$run)
+        pass_cnt = int(getattr(stubs, "_choreo_frames_in_drain", 0) or 0)
+        max_pass = int(getattr(stubs, "_choreo_max_frames_per_drain", 4) or 4)
+        if pass_cnt >= max_pass:
+            return None
+        stubs._choreo_frames_in_drain = pass_cnt + 1
+        cb.fields["_choreo_cancelled"] = False
+        dr = JObject(_CHOREO_RUNNER, {"_cb": cb, "_cancelled": False})
+        _choreo_instance().fields.setdefault("_callbacks", []).append((cb, dr))
+        stubs._queue_runnable(dr, delay_ms)
+        return None
+
+    def _choreo_remove(a):
+        cb = a[1] if len(a) > 1 else None
+        if isinstance(cb, JObject):
+            cb.fields["_choreo_cancelled"] = True
+            q = getattr(stubs, "pending_runnables", None)
+            if isinstance(q, list):
+                q[:] = [x for x in q if not (isinstance(x, JObject) and x.cls == _CHOREO_RUNNER and x.fields.get("_cb") is cb)]
+        return None
+
+    _add(_CHOREO, "getInstance", f"(){_CHOREO}", lambda a: _choreo_instance())
+    _add(_CHOREO, "postFrameCallback", f"({_CHOREO_FC})V", lambda a: _choreo_post(a, None))
+    _add(_CHOREO, "postFrameCallbackDelayed", f"({_CHOREO_FC}J)V", lambda a: _choreo_post(a, 2))
+    _add(_CHOREO, "removeFrameCallback", f"({_CHOREO_FC})V", _choreo_remove)
+    _add(_CHOREO, "getFrameTimeNanos", "()J", lambda a: int(_choreo_instance().fields.get("_frame_ns", stubs._sys_nanotime())))
+    _add(_CHOREO, "getFrameTime", "()J", lambda a: int(_choreo_instance().fields.get("_frame_ns", stubs._sys_nanotime())) // 1_000_000)
+
+    def _tick_choreographer_frame(max_frames: int = 1) -> int:
+        ran = 0
+        for _ in range(max(1, int(max_frames))):
+            stubs._choreo_frames_in_drain = 0
+            q = getattr(stubs, "pending_runnables", None)
+            if not isinstance(q, list):
+                break
+            due = [x for x in list(q) if isinstance(x, JObject) and x.cls == _CHOREO_RUNNER]
+            if not due:
+                break
+            for dr in due:
+                if dr in q:
+                    q.remove(dr)
+                _choreo_dispatch([dr])
+                ran += 1
+        if ran and hasattr(stubs, "_perform_view_traversals"):
+            try:
+                stubs._perform_view_traversals()
+            except Exception:
+                pass
+        return ran
+    stubs.tick_choreographer_frame = _tick_choreographer_frame
     _add("Landroid/view/GestureDetector;", "<init>", "(Landroid/content/Context;Landroid/view/GestureDetector$OnGestureListener;)V", lambda a: a[0] if a else None)
     _add("Landroid/view/GestureDetector;", "<init>", "(Landroid/content/Context;Landroid/view/GestureDetector$OnGestureListener;Landroid/os/Handler;)V", lambda a: a[0] if a else None)
     _add("Landroid/view/GestureDetector;", "onTouchEvent", "(Landroid/view/MotionEvent;)Z", lambda a: 0)
     _add("Landroid/view/FocusFinder;", "getInstance", "()Landroid/view/FocusFinder;", lambda a: JObject("Landroid/view/FocusFinder;", {}))
     _add("Landroid/view/FocusFinder;", "findNextFocus", "(Landroid/view/ViewGroup;Landroid/view/View;I)Landroid/view/View;", lambda a: None)
     _add("Landroid/view/FocusFinder;", "findNextFocusFromRect", "(Landroid/view/ViewGroup;Landroid/graphics/Rect;I)Landroid/view/View;", lambda a: None)
-    _add("Landroid/view/Gravity;", "apply", "(IIILandroid/graphics/Rect;Landroid/graphics/Rect;I)V",
-         lambda a: _rect_write(a[4], _rect_read(a[3])[0], _rect_read(a[3])[1], _rect_read(a[3])[0] + int(a[1]), _rect_read(a[3])[1] + int(a[2])) if len(a) >= 5 and isinstance(a[4], JObject) else None)
+    def _gravity_apply(a):
+        if len(a) >= 5 and isinstance(a[4], JObject):
+            rx, ry = _rect_read(a[3])[:2]
+            _rect_write(a[4], rx, ry, rx + int(a[1]), ry + int(a[2]))
+        return None
+    _add("Landroid/view/Gravity;", "apply", "(IIILandroid/graphics/Rect;Landroid/graphics/Rect;I)V", _gravity_apply)
+    _add("Landroid/view/Gravity;", "apply", "(IIILandroid/graphics/Rect;Landroid/graphics/Rect;)V", _gravity_apply)
     _add("Landroid/view/PointerIcon;", "getSystemIcon", "(Landroid/content/Context;I)Landroid/view/PointerIcon;", lambda a: JObject("Landroid/view/PointerIcon;", {}))
     _add("Landroid/view/ContextThemeWrapper;", "<init>", "(Landroid/content/Context;I)V", lambda a: a[0] if a else None)
+    _add("Landroid/view/ContextThemeWrapper;", "applyOverrideConfiguration", "(Landroid/content/res/Configuration;)V",
+         lambda a: a[0].fields.__setitem__("_override_cfg", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
     _add("Landroid/view/LayoutInflater;", "getFactory2", "()Landroid/view/LayoutInflater$Factory2;", lambda a: a[0].fields.get("_factory") if a and isinstance(a[0], JObject) else None)
     def _li_inflate(a, sig):
         bn = _vt_bn("inflate", sig)
@@ -2485,48 +3070,141 @@ def install_g16_stubs(stubs: Any) -> None:
     def _p_pts(pobj: Any) -> list[tuple[float, float]]:
         return pobj.fields.setdefault("_pts", []) if isinstance(pobj, JObject) else []
 
+    def _p_contours(pobj: Any) -> list[list[tuple[float, float]]]:
+        return pobj.fields.setdefault("_contours", []) if isinstance(pobj, JObject) else []
+
+    def _p_add_pt(pobj: Any, pt: tuple[float, float], new_contour: bool = False) -> None:
+        _p_pts(pobj).append(pt)
+        cons = _p_contours(pobj)
+        if new_contour or not cons:
+            cons.append([pt])
+        else:
+            cons[-1].append(pt)
+
     def _p_init(a):
         if a and isinstance(a[0], JObject):
             if len(a) > 1 and isinstance(a[1], JObject):
                 a[0].fields["_pts"] = list(a[1].fields.get("_pts", []))
+                a[0].fields["_contours"] = [list(c) for c in a[1].fields.get("_contours", [])]
             else:
                 a[0].fields.setdefault("_pts", [])
+                a[0].fields.setdefault("_contours", [])
         return a[0] if a else None
+
+    def _p_clear(pobj: Any) -> None:
+        if isinstance(pobj, JObject):
+            _p_pts(pobj).clear()
+            _p_contours(pobj).clear()
+
+    def _p_close(pobj: Any) -> None:
+        if not isinstance(pobj, JObject):
+            return
+        cons = _p_contours(pobj)
+        if cons and len(cons[-1]) >= 2:
+            p0 = cons[-1][0]
+            if cons[-1][-1] != p0:
+                cons[-1].append(p0)
+                _p_pts(pobj).append(p0)
+        elif _p_pts(pobj):
+            _p_pts(pobj).append(_p_pts(pobj)[0])
+
+    def _p_quad(pobj: Any, x1: float, y1: float, x2: float, y2: float) -> None:
+        cons = _p_contours(pobj)
+        x0, y0 = cons[-1][-1] if (cons and cons[-1]) else (_p_pts(pobj)[-1] if _p_pts(pobj) else (0.0, 0.0))
+        steps = 8
+        for i in range(1, steps + 1):
+            t = i / steps
+            mt = 1.0 - t
+            px = mt * mt * x0 + 2.0 * mt * t * x1 + t * t * x2
+            py = mt * mt * y0 + 2.0 * mt * t * y1 + t * t * y2
+            _p_add_pt(pobj, (px, py), new_contour=False)
+
+    def _p_cubic(pobj: Any, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> None:
+        cons = _p_contours(pobj)
+        x0, y0 = cons[-1][-1] if (cons and cons[-1]) else (_p_pts(pobj)[-1] if _p_pts(pobj) else (0.0, 0.0))
+        steps = 8
+        for i in range(1, steps + 1):
+            t = i / steps
+            mt = 1.0 - t
+            px = (mt ** 3) * x0 + 3.0 * (mt ** 2) * t * x1 + 3.0 * mt * (t ** 2) * x2 + (t ** 3) * x3
+            py = (mt ** 3) * y0 + 3.0 * (mt ** 2) * t * y1 + 3.0 * mt * (t ** 2) * y2 + (t ** 3) * y3
+            _p_add_pt(pobj, (px, py), new_contour=False)
+
+    def _p_add_poly(pobj: Any, poly: list[tuple[float, float]]) -> None:
+        if not poly:
+            return
+        _p_pts(pobj).extend(poly)
+        _p_contours(pobj).append(list(poly))
+
+    def _p_oval_pts(l: float, t: float, r: float, b: float, steps: int = 24) -> list[tuple[float, float]]:
+        cx, cy = (l + r) * 0.5, (t + b) * 0.5
+        rx, ry = (r - l) * 0.5, (b - t) * 0.5
+        pts = [(cx + rx * math.cos(2.0 * math.pi * i / steps), cy + ry * math.sin(2.0 * math.pi * i / steps)) for i in range(steps)]
+        if pts:
+            pts.append(pts[0])
+        return pts
+
     _add(PTH, "<init>", "()V", _p_init)
     _add(PTH, "<init>", f"({PTH})V", _p_init)
-    _add(PTH, "reset", "()V", lambda a: _p_pts(a[0]).clear() if a else None)
-    _add(PTH, "rewind", "()V", lambda a: _p_pts(a[0]).clear() if a else None)
-    _add(PTH, "moveTo", "(FF)V", lambda a: _p_pts(a[0]).append((_f32(a[1]), _f32(a[2]))) if len(a) > 2 else None)
-    _add(PTH, "lineTo", "(FF)V", lambda a: _p_pts(a[0]).append((_f32(a[1]), _f32(a[2]))) if len(a) > 2 else None)
+    _add(PTH, "reset", "()V", lambda a: _p_clear(a[0]) if a else None)
+    _add(PTH, "rewind", "()V", lambda a: _p_clear(a[0]) if a else None)
+    _add(PTH, "moveTo", "(FF)V", lambda a: _p_add_pt(a[0], (_f32(a[1]), _f32(a[2])), new_contour=True) if len(a) > 2 else None)
+    _add(PTH, "lineTo", "(FF)V", lambda a: _p_add_pt(a[0], (_f32(a[1]), _f32(a[2])), new_contour=False) if len(a) > 2 else None)
     def _p_rel(a, kind="line"):
         if not a:
             return None
         pts = _p_pts(a[0])
         lx, ly = pts[-1] if pts else (0.0, 0.0)
-        if kind in ("move", "line") and len(a) > 2:
-            pts.append((lx + _f32(a[1]), ly + _f32(a[2])))
+        if kind == "move" and len(a) > 2:
+            _p_add_pt(a[0], (lx + _f32(a[1]), ly + _f32(a[2])), new_contour=True)
+        elif kind == "line" and len(a) > 2:
+            _p_add_pt(a[0], (lx + _f32(a[1]), ly + _f32(a[2])), new_contour=False)
         elif kind == "quad" and len(a) > 4:
-            pts.append((lx + _f32(a[3]), ly + _f32(a[4])))
+            _p_quad(a[0], lx + _f32(a[1]), ly + _f32(a[2]), lx + _f32(a[3]), ly + _f32(a[4]))
         elif kind == "cubic" and len(a) > 6:
-            pts.append((lx + _f32(a[5]), ly + _f32(a[6])))
+            _p_cubic(a[0], lx + _f32(a[1]), ly + _f32(a[2]), lx + _f32(a[3]), ly + _f32(a[4]), lx + _f32(a[5]), ly + _f32(a[6]))
         return None
     _add(PTH, "rMoveTo", "(FF)V", lambda a: _p_rel(a, "move"))
     _add(PTH, "rLineTo", "(FF)V", lambda a: _p_rel(a, "line"))
-    _add(PTH, "quadTo", "(FFFF)V", lambda a: _p_pts(a[0]).append((_f32(a[3]), _f32(a[4]))) if len(a) > 4 else None)
+    _add(PTH, "quadTo", "(FFFF)V", lambda a: _p_quad(a[0], _f32(a[1]), _f32(a[2]), _f32(a[3]), _f32(a[4])) if len(a) > 4 else None)
     _add(PTH, "rQuadTo", "(FFFF)V", lambda a: _p_rel(a, "quad"))
-    _add(PTH, "cubicTo", "(FFFFFF)V", lambda a: _p_pts(a[0]).append((_f32(a[5]), _f32(a[6]))) if len(a) > 6 else None)
+    _add(PTH, "cubicTo", "(FFFFFF)V", lambda a: _p_cubic(a[0], _f32(a[1]), _f32(a[2]), _f32(a[3]), _f32(a[4]), _f32(a[5]), _f32(a[6])) if len(a) > 6 else None)
     _add(PTH, "rCubicTo", "(FFFFFF)V", lambda a: _p_rel(a, "cubic"))
-    _add(PTH, "close", "()V", lambda a: (_p_pts(a[0]).append(_p_pts(a[0])[0]) if a and _p_pts(a[0]) else None))
+    _add(PTH, "close", "()V", lambda a: _p_close(a[0]) if a else None)
     _add(PTH, "addRect", "(Landroid/graphics/RectF;Landroid/graphics/Path$Direction;)V",
-         lambda a: (lambda l, t, r, b: _p_pts(a[0]).extend([(l, t), (r, t), (r, b), (l, b)]))(*_rect_read(a[1], True)) if len(a) > 1 else None)
+         lambda a: (lambda l, t, r, b: _p_add_poly(a[0], [(l, t), (r, t), (r, b), (l, b), (l, t)]))(*_rect_read(a[1], True)) if len(a) > 1 else None)
+    _add(PTH, "addRect", "(FFFFLandroid/graphics/Path$Direction;)V",
+         lambda a: _p_add_poly(a[0], [(_f32(a[1]), _f32(a[2])), (_f32(a[3]), _f32(a[2])), (_f32(a[3]), _f32(a[4])), (_f32(a[1]), _f32(a[4])), (_f32(a[1]), _f32(a[2]))]) if len(a) > 4 else None)
     _add(PTH, "addRoundRect", "(Landroid/graphics/RectF;[FLandroid/graphics/Path$Direction;)V",
-         lambda a: (lambda l, t, r, b: _p_pts(a[0]).extend([(l, t), (r, t), (r, b), (l, b)]))(*_rect_read(a[1], True)) if len(a) > 1 else None)
-    _add(PTH, "offset", "(FF)V",
-         lambda a: a[0].fields.__setitem__("_pts", [(x + _f32(a[1]), y + _f32(a[2])) for x, y in _p_pts(a[0])]) if len(a) > 2 and isinstance(a[0], JObject) else None)
-    _add(PTH, "transform", f"({MT})V",
-         lambda a: (lambda m: a[0].fields.__setitem__("_pts", [(m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]) for x, y in _p_pts(a[0])]))(_mat_get(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
-    _add(PTH, "addPath", f"({PTH}{MT})V",
-         lambda a: (lambda m: _p_pts(a[0]).extend([(m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]) for x, y in _p_pts(a[1])]))(_mat_get(a[2])) if len(a) > 2 else None)
+         lambda a: (lambda l, t, r, b: _p_add_poly(a[0], [(l, t), (r, t), (r, b), (l, b), (l, t)]))(*_rect_read(a[1], True)) if len(a) > 1 else None)
+    _add(PTH, "addRoundRect", "(Landroid/graphics/RectF;FFLandroid/graphics/Path$Direction;)V",
+         lambda a: (lambda l, t, r, b: _p_add_poly(a[0], [(l, t), (r, t), (r, b), (l, b), (l, t)]))(*_rect_read(a[1], True)) if len(a) > 1 else None)
+    _add(PTH, "addOval", "(Landroid/graphics/RectF;Landroid/graphics/Path$Direction;)V",
+         lambda a: (lambda l, t, r, b: _p_add_poly(a[0], _p_oval_pts(l, t, r, b)))(*_rect_read(a[1], True)) if len(a) > 1 else None)
+    _add(PTH, "addCircle", "(FFFLandroid/graphics/Path$Direction;)V",
+         lambda a: (lambda cx, cy, rad: _p_add_poly(a[0], _p_oval_pts(cx - rad, cy - rad, cx + rad, cy + rad)))(_f32(a[1]), _f32(a[2]), _f32(a[3])) if len(a) > 3 else None)
+    def _p_offset(a):
+        if len(a) > 2 and isinstance(a[0], JObject):
+            dx, dy = _f32(a[1]), _f32(a[2])
+            a[0].fields["_pts"] = [(x + dx, y + dy) for x, y in _p_pts(a[0])]
+            a[0].fields["_contours"] = [[(x + dx, y + dy) for x, y in c] for c in _p_contours(a[0])]
+        return None
+    def _p_transform(a):
+        if len(a) > 1 and isinstance(a[0], JObject):
+            m = _mat_get(a[1])
+            a[0].fields["_pts"] = [(m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]) for x, y in _p_pts(a[0])]
+            a[0].fields["_contours"] = [[(m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]) for x, y in c] for c in _p_contours(a[0])]
+        return None
+    def _p_add_path(a):
+        if len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JObject):
+            m = _mat_get(a[2]) if len(a) > 2 else [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            for c in (_p_contours(a[1]) or ([_p_pts(a[1])] if _p_pts(a[1]) else [])):
+                _p_add_poly(a[0], [(m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]) for x, y in c])
+        return None
+    _add(PTH, "offset", "(FF)V", _p_offset)
+    _add(PTH, "transform", f"({MT})V", _p_transform)
+    _add(PTH, "addPath", f"({PTH})V", _p_add_path)
+    _add(PTH, "addPath", f"({PTH}{MT})V", _p_add_path)
 
     def _p_bounds(a):
         if len(a) > 1 and isinstance(a[1], JObject):
@@ -2901,10 +3579,22 @@ def install_g16_stubs(stubs: Any) -> None:
             if bw * bh <= 1_048_576:
                 a[0].fields["_pixels"] = [col] * (bw * bh)
             a[0].fields.pop("_bytes", None)
+            a[0].fields.pop("_base_bytes", None)
+            crec = a[0].fields.get("$canvas_rec")
+            if crec is not None and hasattr(crec, "cmds"):
+                crec.cmds.clear()
+                crec.regions.clear()
+            a[0].fields["_canvas_dirty"] = False
         return None
 
     def _bm_get_pixel(a):
         if len(a) > 2 and isinstance(a[0], JObject):
+            if a[0].fields.get("_canvas_dirty"):
+                try:
+                    from core.java.canvas_rasterizer import sync_bitmap_from_recorder
+                    sync_bitmap_from_recorder(a[0])
+                except Exception:
+                    pass
             bw = max(1, int(a[0].fields.get("_w", 64) or 64))
             bh = max(1, int(a[0].fields.get("_h", 64) or 64))
             px, py = int(a[1] or 0), int(a[2] or 0)
@@ -2965,6 +3655,12 @@ def install_g16_stubs(stubs: Any) -> None:
     def _bm_get_pixels(a):
         if len(a) >= 8 and isinstance(a[0], JObject) and isinstance(a[1], JArray):
             bmp = a[0]
+            if bmp.fields.get("_canvas_dirty"):
+                try:
+                    from core.java.canvas_rasterizer import sync_bitmap_from_recorder
+                    sync_bitmap_from_recorder(bmp)
+                except Exception:
+                    pass
             dst_data = a[1].data
             off = int(a[2] or 0)
             stride = int(a[3] or 0)
@@ -3020,6 +3716,9 @@ def install_g16_stubs(stubs: Any) -> None:
     _add(BM, "setDensity", "(I)V", lambda a: a[0].fields.__setitem__("_density", int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(BM, "isMutable", "()Z", lambda a: int(a[0].fields.get("_mut", 1)) if a and isinstance(a[0], JObject) else 1)
     _add(BM, "isRecycled", "()Z", lambda a: int(a[0].fields.get("_recycled", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(BM, "getNinePatchChunk", "()[B", lambda a: a[0].fields.get("_nine_patch_chunk") if a and isinstance(a[0], JObject) else None)
+    _add("Landroid/graphics/NinePatch;", "isNinePatchChunk", "([B)Z",
+         lambda a: 1 if (a and isinstance(a[0], JArray) and len(a[0].data) >= 32 and int(a[0].data[0] or 0) != 0) else 0)
     _add(BM, "recycle", "()V", lambda a: a[0].fields.__setitem__("_recycled", 1) if a and isinstance(a[0], JObject) else None)
     _add("Landroid/graphics/BitmapFactory;", "decodeStream", f"(Ljava/io/InputStream;Landroid/graphics/Rect;Landroid/graphics/BitmapFactory$Options;){BM}",
          lambda a: JObject(BM, {"_w": 64, "_h": 64, "_bytes": b""}))
@@ -3049,8 +3748,50 @@ def install_g16_stubs(stubs: Any) -> None:
     _add("Landroid/graphics/ColorSpace;", "get", "(Landroid/graphics/ColorSpace$Named;)Landroid/graphics/ColorSpace;", lambda a: JObject("Landroid/graphics/ColorSpace;", {}))
     _add("Landroid/graphics/BlurMaskFilter;", "<init>", "(FLandroid/graphics/BlurMaskFilter$Blur;)V", lambda a: a[0] if a else None)
     _add("Landroid/graphics/BitmapShader;", "<init>", "(Landroid/graphics/Bitmap;Landroid/graphics/Shader$TileMode;Landroid/graphics/Shader$TileMode;)V", lambda a: a[0] if a else None)
-    _add("Landroid/graphics/LinearGradient;", "<init>", "(FFFF[I[FLandroid/graphics/Shader$TileMode;)V", lambda a: a[0] if a else None)
-    _add("Landroid/graphics/RadialGradient;", "<init>", "(FFF[I[FLandroid/graphics/Shader$TileMode;)V", lambda a: a[0] if a else None)
+    def _grad_linear_arr(a):
+        if len(a) > 5 and isinstance(a[0], JObject):
+            cols = [int(c) for c in (a[5].data if isinstance(a[5], JArray) else (a[5] or []))]
+            pos = [_f32(p) for p in (a[6].data if len(a) > 6 and isinstance(a[6], JArray) else ())]
+            a[0].fields.update({
+                "_shader_kind": "linear", "x0": _f32(a[1]), "y0": _f32(a[2]),
+                "x1": _f32(a[3]), "y1": _f32(a[4]),
+                "colors": cols, "positions": pos or None,
+            })
+        return a[0] if a else None
+
+    def _grad_linear_2(a):
+        if len(a) > 6 and isinstance(a[0], JObject):
+            a[0].fields.update({
+                "_shader_kind": "linear", "x0": _f32(a[1]), "y0": _f32(a[2]),
+                "x1": _f32(a[3]), "y1": _f32(a[4]),
+                "colors": [int(a[5]), int(a[6])], "positions": None,
+            })
+        return a[0] if a else None
+
+    def _grad_radial_arr(a):
+        if len(a) > 4 and isinstance(a[0], JObject):
+            cols = [int(c) for c in (a[4].data if isinstance(a[4], JArray) else (a[4] or []))]
+            pos = [_f32(p) for p in (a[5].data if len(a) > 5 and isinstance(a[5], JArray) else ())]
+            a[0].fields.update({
+                "_shader_kind": "radial", "cx": _f32(a[1]), "cy": _f32(a[2]),
+                "radius": max(1.0, _f32(a[3])),
+                "colors": cols, "positions": pos or None,
+            })
+        return a[0] if a else None
+
+    def _grad_radial_2(a):
+        if len(a) > 5 and isinstance(a[0], JObject):
+            a[0].fields.update({
+                "_shader_kind": "radial", "cx": _f32(a[1]), "cy": _f32(a[2]),
+                "radius": max(1.0, _f32(a[3])),
+                "colors": [int(a[4]), int(a[5])], "positions": None,
+            })
+        return a[0] if a else None
+
+    _add("Landroid/graphics/LinearGradient;", "<init>", "(FFFF[I[FLandroid/graphics/Shader$TileMode;)V", _grad_linear_arr)
+    _add("Landroid/graphics/LinearGradient;", "<init>", "(FFFFIILandroid/graphics/Shader$TileMode;)V", _grad_linear_2)
+    _add("Landroid/graphics/RadialGradient;", "<init>", "(FFF[I[FLandroid/graphics/Shader$TileMode;)V", _grad_radial_arr)
+    _add("Landroid/graphics/RadialGradient;", "<init>", "(FFFIILandroid/graphics/Shader$TileMode;)V", _grad_radial_2)
     _add("Landroid/graphics/SweepGradient;", "<init>", "(FF[I[F)V", lambda a: a[0] if a else None)
     _add("Landroid/graphics/Shader;", "setLocalMatrix", f"({MT})V", lambda a: None)
     _add("Landroid/graphics/PorterDuff$Mode;", "valueOf", "(Ljava/lang/String;)Landroid/graphics/PorterDuff$Mode;",
@@ -3146,6 +3887,7 @@ def install_g16_stubs(stubs: Any) -> None:
         _add(_lc, "getEllipsisCount", "(I)I", lambda a: 0)
         _add(_lc, "getLineLeft", "(I)F", lambda a: 0.0)
         _add(_lc, "getLineRight", "(I)F", lambda a: (lambda ls, i: float(ls[i][1]) if 0 <= i < len(ls) else 0.0)(a[0].fields.get("_lines", ()), int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else 0.0)
+        _add(_lc, "getLineWidth", "(I)F", lambda a: (lambda ls, i: float(ls[i][1]) if 0 <= i < len(ls) else 0.0)(a[0].fields.get("_lines", ()), int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else 0.0)
         _add(_lc, "getLineStart", "(I)I", lambda a: (lambda offs, i: offs[i][0] if 0 <= i < len(offs) else 0)(_compute_line_offsets(a[0].fields.get("_lines", ())), int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else 0)
         _add(_lc, "getLineEnd", "(I)I", lambda a: (lambda offs, i: offs[i][1] if 0 <= i < len(offs) else 0)(_compute_line_offsets(a[0].fields.get("_lines", ())), int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else 0)
         _add(_lc, "getLineForVertical", "(I)I", lambda a: (lambda n, lh, y: max(0, min(n - 1, int(y) // max(1, lh))))(len(a[0].fields.get("_lines", (("", 0.0),))), int(a[0].fields.get("_line_h", 14)), int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else 0)
@@ -3373,3 +4115,39 @@ def install_g16_stubs(stubs: Any) -> None:
     _add("Landroid/text/style/TextAppearanceSpan;", "<init>", "(Ljava/lang/String;IILandroid/content/res/ColorStateList;Landroid/content/res/ColorStateList;)V", lambda a: a[0] if a else None)
     _add("Landroid/text/style/CharacterStyle;", "updateDrawState", "(Landroid/text/TextPaint;)V", lambda a: None)
     _add("Landroid/text/style/ClickableSpan;", "onClick", "(Landroid/view/View;)V", lambda a: None)
+
+    LF = "Landroid/text/InputFilter$LengthFilter;"
+    _add(LF, "<init>", "(I)V", lambda a: a[0].fields.__setitem__("_max", max(0, int(a[1] or 0))) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(LF, "getMax", "()I", lambda a: int(a[0].fields.get("_max", 0)) if a and isinstance(a[0], JObject) else 0)
+    def _lf_filter(a):
+        if len(a) < 7 or not isinstance(a[0], JObject):
+            return None
+        max_len = int(a[0].fields.get("_max", 0))
+        dest = _txt(a[4])
+        dstart, dend = int(a[5] or 0), int(a[6] or 0)
+        keep = max_len - (len(dest) - max(0, dend - dstart))
+        if keep <= 0:
+            return JString("")
+        src = _txt(a[1])
+        start, end = int(a[2] or 0), int(a[3] or 0)
+        if keep >= max(0, end - start):
+            return None
+        return JString(src[start:start + keep])
+    _add(LF, "filter", "(Ljava/lang/CharSequence;IILandroid/text/Spanned;II)Ljava/lang/CharSequence;", _lf_filter)
+
+    PTM = "Landroid/text/method/PasswordTransformationMethod;"
+    _add(PTM, "<init>", "()V", lambda a: a[0] if a else None)
+    _add(PTM, "getInstance", f"(){PTM}", lambda a: JObject(PTM, {}))
+    _add(PTM, "getTransformation", "(Ljava/lang/CharSequence;Landroid/view/View;)Ljava/lang/CharSequence;",
+         lambda a: JString("\u2022" * len(_txt(a[1]))) if len(a) > 1 else JString(""))
+
+    INS = "Landroid/graphics/drawable/InsetDrawable;"
+    for _isig in (
+        "(Landroid/graphics/drawable/Drawable;I)V",
+        "(Landroid/graphics/drawable/Drawable;IIII)V",
+        "(Landroid/graphics/drawable/Drawable;F)V",
+        "(Landroid/graphics/drawable/Drawable;FFFF)V",
+    ):
+        _add(INS, "<init>", _isig, lambda a: a[0].fields.__setitem__("_drawable", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(INS, "getDrawable", "()Landroid/graphics/drawable/Drawable;",
+         lambda a: a[0].fields.get("_drawable") if a and isinstance(a[0], JObject) else None)

@@ -26,6 +26,7 @@ from decimal import (
     ROUND_HALF_UP,
     ROUND_UP,
 )
+import json
 import math
 import posixpath
 import re
@@ -1657,7 +1658,7 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
     _add(OBJ, "notifyAll", "()V", _obj_notify)
     _add(OBJ, "finalize", "()V", lambda a: None)
     _add(OBJ, "toString", "()Ljava/lang/String;", _obj_tostr)
-    _add(OBJ, "hashCode", "()I", lambda a: (id(a[0]) & 0x7FFFFFFF) if a and not _is_null(a[0]) else 0)
+    _add(OBJ, "hashCode", "()I", lambda a: stubs._identity_hash(a[0]) if a and not _is_null(a[0]) else 0)
     _add(OBJ, "equals", "(Ljava/lang/Object;)Z", _obj_eq)
 
     # Throwable & Exception types
@@ -2216,10 +2217,47 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
     _add(CLS, "getGenericInterfaces", "()[Ljava/lang/reflect/Type;", stubs._cls_getinterfaces)
     _add(CLS, "toString", "()Ljava/lang/String;", _cls_tostr)
 
-    _add("Ljava/lang/ClassLoader;", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;",
-         lambda a: _intern_class(stubs, _str_or_empty(a[1] if len(a) > 1 else "java.lang.Object")))
-    _add("Ljava/lang/ClassLoader;", "loadClass", "(Ljava/lang/String;Z)Ljava/lang/Class;",
-         lambda a: _intern_class(stubs, _str_or_empty(a[1] if len(a) > 1 else "java.lang.Object")))
+    def _cl_load_fallback(a):
+        fn_fs = getattr(stubs, "_classloader_load", None)
+        if callable(fn_fs):
+            return fn_fs(a)
+        nm = _str_or_empty(a[1] if len(a) > 1 else "")
+        if not nm:
+            from core.java.dalvik import DalvikException
+            raise DalvikException("java.lang.ClassNotFoundException: ''",
+                                  payload=JObject("Ljava/lang/ClassNotFoundException;", {"msg": ""}))
+        desc = nm if nm.startswith("[") else ("L" + nm.replace(".", "/") + ";" if not nm.startswith("L") else nm)
+        dotted = nm[1:-1].replace("/", ".") if (nm.startswith("L") and nm.endswith(";")) else nm.replace("/", ".")
+        vm = getattr(stubs, "vm", None)
+        found = False
+        if vm is not None and getattr(vm, "class_provider", None) is not None:
+            try:
+                found = bool(vm.class_provider.has_class(desc))
+            except Exception:
+                found = False
+        if not found:
+            for dcl in list(getattr(stubs, "_dynamic_dcls", ()) or ()):
+                try:
+                    if dcl.has_class(desc):
+                        if vm is not None:
+                            dcl.register_class(vm, desc, run_clinit=False)
+                        found = True
+                        break
+                except Exception:
+                    pass
+        if not found:
+            from core.java.dex_loader import is_framework
+            found = is_framework(desc)
+        if found:
+            return _intern_class(stubs, dotted)
+        from core.java.dalvik import DalvikException
+        raise DalvikException(
+            f"java.lang.ClassNotFoundException: {dotted}",
+            payload=JObject("Ljava/lang/ClassNotFoundException;", {"detailMessage": JString(dotted), "msg": dotted}),
+        )
+
+    _add("Ljava/lang/ClassLoader;", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", _cl_load_fallback)
+    _add("Ljava/lang/ClassLoader;", "loadClass", "(Ljava/lang/String;Z)Ljava/lang/Class;", _cl_load_fallback)
     _add("Ljava/lang/ClassLoader;", "getResources", "(Ljava/lang/String;)Ljava/util/Enumeration;",
          lambda a: (lambda u: JObject("Ljava/util/Enumeration;", {"__items": [u] if u is not None else [], "__idx": 0}))(stubs._cls_getresource(a)))
 
@@ -2238,7 +2276,6 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
     _add(FLD, "getType", f"(){CLS}", _field_type)
     _add(FLD, "getGenericType", "()Ljava/lang/reflect/Type;", _field_type)
     _add(FLD, "getDeclaringClass", f"(){CLS}", lambda a: a[0].fields.get("owner") or _intern_class(stubs, "Ljava/lang/Object;") if a and isinstance(a[0], JObject) else _intern_class(stubs, "Ljava/lang/Object;"))
-    _add(FLD, "getAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", lambda a: None)
 
     _add(MTH, "getName", "()Ljava/lang/String;", lambda a: JString(a[0].fields.get("name", "")) if a and isinstance(a[0], JObject) else JString(""))
     _add(MTH, "getDeclaringClass", f"(){CLS}", lambda a: a[0].fields.get("owner") or _intern_class(stubs, "Ljava/lang/Object;") if a and isinstance(a[0], JObject) else _intern_class(stubs, "Ljava/lang/Object;"))
@@ -2250,14 +2287,49 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
     _add(CTR, "getDeclaringClass", f"(){CLS}", lambda a: a[0].fields.get("owner") or _intern_class(stubs, "Ljava/lang/Object;") if a and isinstance(a[0], JObject) else _intern_class(stubs, "Ljava/lang/Object;"))
 
     # Reflect Type interfaces & Proxy
-    _add("Ljava/lang/reflect/ParameterizedType;", "getActualTypeArguments", "()[Ljava/lang/reflect/Type;", lambda a: JArray("[Ljava/lang/reflect/Type;", []))
-    _add("Ljava/lang/reflect/ParameterizedType;", "getOwnerType", "()Ljava/lang/reflect/Type;", lambda a: None)
-    _add("Ljava/lang/reflect/ParameterizedType;", "getRawType", "()Ljava/lang/reflect/Type;", lambda a: _intern_class(stubs, "Ljava/lang/Object;"))
-    _add("Ljava/lang/reflect/GenericArrayType;", "getGenericComponentType", "()Ljava/lang/reflect/Type;", lambda a: _intern_class(stubs, "Ljava/lang/Object;"))
-    _add("Ljava/lang/reflect/TypeVariable;", "getGenericDeclaration", "()Ljava/lang/reflect/GenericDeclaration;", lambda a: _intern_class(stubs, "Ljava/lang/Object;"))
-    _add("Ljava/lang/reflect/TypeVariable;", "getName", "()Ljava/lang/String;", lambda a: JString("T"))
-    _add("Ljava/lang/reflect/WildcardType;", "getLowerBounds", "()[Ljava/lang/reflect/Type;", lambda a: JArray("[Ljava/lang/reflect/Type;", []))
-    _add("Ljava/lang/reflect/WildcardType;", "getUpperBounds", "()[Ljava/lang/reflect/Type;", lambda a: JArray("[Ljava/lang/reflect/Type;", [_intern_class(stubs, "Ljava/lang/Object;")]))
+    def _pt_args(a):
+        o = a[0] if a and isinstance(a[0], JObject) else None
+        return JArray("[Ljava/lang/reflect/Type;", list(o.fields.get("$type_args") or [])) if o else JArray("[Ljava/lang/reflect/Type;", [])
+
+    def _pt_eq(a):
+        o = a[0] if a and isinstance(a[0], JObject) else None
+        other = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        if o is None or other is None or other.cls != o.cls:
+            return 0
+        return 1 if (
+            o.fields.get("$raw_type") == other.fields.get("$raw_type")
+            and o.fields.get("$type_args") == other.fields.get("$type_args")
+            and o.fields.get("$owner_type") == other.fields.get("$owner_type")
+        ) else 0
+
+    def _pt_str(a):
+        o = a[0] if a and isinstance(a[0], JObject) else None
+        if o is None:
+            return JString("")
+        raw = o.fields.get("$raw_type")
+        rname = str(raw.fields.get("name", "?")) if isinstance(raw, JObject) else "?"
+        targs = [stubs._obj_to_str(t) for t in (o.fields.get("$type_args") or ())]
+        return JString(f"{rname}<{', '.join(targs)}>" if targs else rname)
+
+    _add("Ljava/lang/reflect/ParameterizedType;", "getActualTypeArguments", "()[Ljava/lang/reflect/Type;", _pt_args)
+    _add("Ljava/lang/reflect/ParameterizedType;", "getOwnerType", "()Ljava/lang/reflect/Type;",
+         lambda a: a[0].fields.get("$owner_type") if a and isinstance(a[0], JObject) else None)
+    _add("Ljava/lang/reflect/ParameterizedType;", "getRawType", "()Ljava/lang/reflect/Type;",
+         lambda a: (a[0].fields.get("$raw_type") or _intern_class(stubs, "Ljava/lang/Object;")) if a and isinstance(a[0], JObject) else _intern_class(stubs, "Ljava/lang/Object;"))
+    _add("Ljava/lang/reflect/ParameterizedType;", "equals", "(Ljava/lang/Object;)Z", _pt_eq)
+    _add("Ljava/lang/reflect/ParameterizedType;", "toString", "()Ljava/lang/String;", _pt_str)
+    _add("Ljava/lang/reflect/GenericArrayType;", "getGenericComponentType", "()Ljava/lang/reflect/Type;",
+         lambda a: (a[0].fields.get("$comp_type") or _intern_class(stubs, "Ljava/lang/Object;")) if a and isinstance(a[0], JObject) else _intern_class(stubs, "Ljava/lang/Object;"))
+    _add("Ljava/lang/reflect/TypeVariable;", "getGenericDeclaration", "()Ljava/lang/reflect/GenericDeclaration;",
+         lambda a: (a[0].fields.get("$decl") or _intern_class(stubs, "Ljava/lang/Object;")) if a and isinstance(a[0], JObject) else _intern_class(stubs, "Ljava/lang/Object;"))
+    _add("Ljava/lang/reflect/TypeVariable;", "getName", "()Ljava/lang/String;",
+         lambda a: JString(a[0].fields.get("$name", "T")) if a and isinstance(a[0], JObject) else JString("T"))
+    _add("Ljava/lang/reflect/TypeVariable;", "getBounds", "()[Ljava/lang/reflect/Type;",
+         lambda a: JArray("[Ljava/lang/reflect/Type;", list(a[0].fields.get("$bounds") or [_intern_class(stubs, "Ljava/lang/Object;")])))
+    _add("Ljava/lang/reflect/WildcardType;", "getLowerBounds", "()[Ljava/lang/reflect/Type;",
+         lambda a: JArray("[Ljava/lang/reflect/Type;", list(a[0].fields.get("$lower") or [])) if a and isinstance(a[0], JObject) else JArray("[Ljava/lang/reflect/Type;", []))
+    _add("Ljava/lang/reflect/WildcardType;", "getUpperBounds", "()[Ljava/lang/reflect/Type;",
+         lambda a: JArray("[Ljava/lang/reflect/Type;", list(a[0].fields.get("$upper") or [_intern_class(stubs, "Ljava/lang/Object;")])) if a and isinstance(a[0], JObject) else JArray("[Ljava/lang/reflect/Type;", [_intern_class(stubs, "Ljava/lang/Object;")]))
 
     PRX = "Ljava/lang/reflect/Proxy;"
 
@@ -2267,6 +2339,7 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
         return JObject(PRX, {"$proxy_handler": ih, "$proxy_ifaces": ifaces})
 
     _add(PRX, "newProxyInstance", "(Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;", _new_proxy)
+    _add(PRX, "isProxyClass", "(Ljava/lang/Class;)Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("name") == "java.lang.reflect.Proxy") else 0)
     _add(PRX, "getInvocationHandler", "(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;",
          lambda a: a[0].fields.get("$proxy_handler") if a and isinstance(a[0], JObject) else None)
 
@@ -2279,6 +2352,39 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
             if static or not logical or not isinstance(logical[0], JObject):
                 return False, None
             recv = logical[0]
+            if "$ann_values" in recv.fields:
+                ann_vals = recv.fields.get("$ann_values") or {}
+                ann_type = recv.fields.get("$ann_type") or recv.cls
+                if name == "annotationType":
+                    return True, _intern_class(stubs, ann_type)
+                if name == "equals":
+                    other = logical[1] if len(logical) > 1 else None
+                    eq = (
+                        isinstance(other, JObject)
+                        and other.fields.get("$ann_type") == ann_type
+                        and other.fields.get("$ann_values") == ann_vals
+                    )
+                    return True, 1 if eq else 0
+                if name == "hashCode":
+                    return True, hash((ann_type, tuple(sorted((k, repr(v)) for k, v in ann_vals.items())))) & 0x7FFFFFFF
+                if name == "toString":
+                    return True, JString(f"@{ann_type}({ann_vals})")
+                if name in ann_vals:
+                    return True, ann_vals[name]
+                if hasattr(vm_obj, "_class_annotations"):
+                    defs = (vm_obj._class_annotations(ann_type) or {}).get("annotation_defaults") or {}
+                    if name in defs and hasattr(stubs, "_convert_ann_value"):
+                        return True, stubs._convert_ann_value(defs[name])
+                _, rt = stubs._split_sig(sig)
+                if rt in ("Z", "I", "J", "B", "S", "C"):
+                    return True, 0
+                if rt in ("F", "D"):
+                    return True, 0.0
+                if rt == "Ljava/lang/String;":
+                    return True, JString("")
+                if rt.startswith("["):
+                    return True, JArray(rt, [])
+                return True, None
             ih = recv.fields.get("$proxy_handler")
             if not isinstance(ih, JObject) or name in ("<init>", "getClass"):
                 return False, None
@@ -2295,7 +2401,25 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
             try:
                 ptypes, rettype = stubs._split_sig(sig)
                 owner = _intern_class(stubs, cls)
-                mobj = JObject(MTH, {"owner": owner, "name": name, "nparams": len(ptypes), "ptypes": ptypes, "rtype": rettype})
+                resolved_md = None
+                if hasattr(stubs, "_find_method_def"):
+                    resolved_md = stubs._find_method_def(cls, name, ptypes, include_abstract=True)
+                if resolved_md is None and hasattr(vm_obj, "registry"):
+                    resolved_md = vm_obj.registry.get((cls, name, sig))
+                mfields = {
+                    "owner": owner,
+                    "name": name,
+                    "sig": sig,
+                    "nparams": len(ptypes),
+                    "ptypes": ptypes,
+                    "rtype": rettype,
+                    "static": False,
+                }
+                if resolved_md is not None:
+                    mfields["_md"] = resolved_md
+                    mfields["owner"] = _intern_class(stubs, resolved_md.cls)
+                    mfields["generic_sig"] = getattr(resolved_md, "generic_signature", None)
+                mobj = JObject(MTH, mfields)
                 boxed_args = JArray("[Ljava/lang/Object;", [
                     stubs._box(arg, ptypes[i]) if i < len(ptypes) and ptypes[i] in ("Z", "B", "S", "C", "I", "J", "F", "D") else arg
                     for i, arg in enumerate(logical[1:])
@@ -2306,7 +2430,7 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
                     if rettype in ("Z", "B", "S", "C", "I", "J", "F", "D"):
                         res = stubs._unbox_for_param(res, rettype)
                     return True, res
-            except (VmBudgetExceeded, DalvikUnknownOpcode, DebugStop):
+            except (DalvikException, VmBudgetExceeded, DalvikUnknownOpcode, DebugStop):
                 raise
             except Exception:
                 pass
@@ -2317,6 +2441,90 @@ def _install_lang_and_reflect(stubs, _add, R, RB) -> None:
         hooks = getattr(vm, "_method_hooks", None)
         if isinstance(hooks, list):
             hooks.append(_proxy_hook)
+
+    # java.lang.invoke.* (MethodHandles / Lookup / MethodHandle / MethodType)
+    MH = "Ljava/lang/invoke/MethodHandle;"
+    MHS = "Ljava/lang/invoke/MethodHandles;"
+    MHL = "Ljava/lang/invoke/MethodHandles$Lookup;"
+    MT = "Ljava/lang/invoke/MethodType;"
+
+    def _mt_desc(mt_obj: Any) -> str:
+        if isinstance(mt_obj, JObject):
+            if mt_obj.fields.get("_desc"):
+                return str(mt_obj.fields["_desc"])
+            rt = mt_obj.fields.get("_rtype")
+            pts = mt_obj.fields.get("_ptypes") or ()
+            def _to_d(t):
+                if isinstance(t, JObject) and t.fields.get("_desc"):
+                    return str(t.fields["_desc"])
+                nm = str(t.fields.get("name", "Ljava/lang/Object;")) if isinstance(t, JObject) else "Ljava/lang/Object;"
+                if nm in ("void", "V"): return "V"
+                if nm in ("int", "I"): return "I"
+                if nm in ("long", "J"): return "J"
+                if nm in ("boolean", "Z"): return "Z"
+                if nm in ("float", "F"): return "F"
+                if nm in ("double", "D"): return "D"
+                if nm.startswith(("L", "[")) and nm.endswith(";"): return nm
+                return "L" + nm.replace(".", "/") + ";"
+            return "(" + "".join(_to_d(p) for p in pts) + ")" + _to_d(rt)
+        return "()Ljava/lang/Object;"
+
+    def _mt_mk(rt, pts):
+        return JObject(MT, {"_rtype": rt, "_ptypes": list(pts or ())})
+
+    _add(MT, "methodType", f"(Ljava/lang/Class;){MT}", lambda a: _mt_mk(a[0] if a else None, []))
+    _add(MT, "methodType", f"(Ljava/lang/Class;[Ljava/lang/Class;){MT}",
+         lambda a: _mt_mk(a[0] if a else None, a[1].data if len(a) > 1 and isinstance(a[1], JArray) else []))
+    _add(MT, "methodType", f"(Ljava/lang/Class;Ljava/lang/Class;){MT}",
+         lambda a: _mt_mk(a[0] if a else None, [a[1]] if len(a) > 1 else []))
+    _add(MT, "returnType", "()Ljava/lang/Class;", lambda a: a[0].fields.get("_rtype") if a and isinstance(a[0], JObject) else _intern_class(stubs, "Ljava/lang/Object;"))
+    _add(MT, "parameterCount", "()I", lambda a: len(a[0].fields.get("_ptypes") or ()) if a and isinstance(a[0], JObject) else 0)
+    _add(MT, "toMethodDescriptorString", "()Ljava/lang/String;", lambda a: JString(_mt_desc(a[0] if a else None)))
+
+    def _cls_desc(cobj: Any) -> str:
+        if isinstance(cobj, JObject):
+            if cobj.fields.get("_desc"):
+                return str(cobj.fields["_desc"])
+            nm = str(cobj.fields.get("name", "") or "")
+            if nm:
+                return nm if nm.startswith(("L", "[")) else ("L" + nm.replace(".", "/") + ";")
+        return "Ljava/lang/Object;"
+
+    def _mhl_find(a, is_static: bool = False, is_ctor: bool = False):
+        refc = _cls_desc(a[1] if len(a) > 1 else None)
+        nm = "<init>" if is_ctor else _str_or_empty(a[2] if len(a) > 2 else "")
+        mt_o = a[2] if is_ctor and len(a) > 2 else (a[3] if len(a) > 3 else None)
+        return JObject(MH, {"_target": (refc, nm, _mt_desc(mt_o)), "_static": is_static, "_bound": []})
+
+    _lookup_singleton = JObject(MHL, {"_cls": "Ljava/lang/Object;"})
+    _add(MHS, "lookup", f"(){MHL}", lambda a: _lookup_singleton)
+    _add(MHS, "publicLookup", f"(){MHL}", lambda a: _lookup_singleton)
+    _add(MHL, "findVirtual", f"(Ljava/lang/Class;Ljava/lang/String;{MT}){MH}", lambda a: _mhl_find(a, False, False))
+    _add(MHL, "findStatic", f"(Ljava/lang/Class;Ljava/lang/String;{MT}){MH}", lambda a: _mhl_find(a, True, False))
+    _add(MHL, "findSpecial", f"(Ljava/lang/Class;Ljava/lang/String;{MT}Ljava/lang/Class;){MH}", lambda a: _mhl_find(a, False, False))
+    _add(MHL, "findConstructor", f"(Ljava/lang/Class;{MT}){MH}", lambda a: _mhl_find(a, False, True))
+    _add(MHL, "in", f"(Ljava/lang/Class;){MHL}", lambda a: _lookup_singleton)
+
+    def _mh_invoke(a, unpacked_list: bool = False):
+        if not (a and isinstance(a[0], JObject)):
+            return None
+        mh = a[0]
+        tgt = mh.fields.get("_target")
+        if not (isinstance(tgt, tuple) and len(tgt) == 3):
+            return None
+        t_cls, t_nm, t_sig = tgt
+        rest = list(a[1].data) if (unpacked_list and len(a) > 1 and isinstance(a[1], JArray)) else list(a[1:])
+        call_args = list(mh.fields.get("_bound") or ()) + rest
+        t_static = bool(mh.fields.get("_static", False))
+        return _invoke_vm_or_stub(stubs, None if t_static else (call_args[0] if call_args else None), t_cls, t_nm, t_sig, call_args[1:] if not t_static else call_args, static=t_static)
+
+    _add(MH, "bindTo", f"(Ljava/lang/Object;){MH}",
+         lambda a: JObject(MH, {"_target": a[0].fields.get("_target"), "_static": a[0].fields.get("_static", False), "_bound": list(a[0].fields.get("_bound") or ()) + [a[1]]}) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(MH, "invoke", "([Ljava/lang/Object;)Ljava/lang/Object;", lambda a: _mh_invoke(a, True))
+    _add(MH, "invokeExact", "([Ljava/lang/Object;)Ljava/lang/Object;", lambda a: _mh_invoke(a, True))
+    _add(MH, "invokeWithArguments", "([Ljava/lang/Object;)Ljava/lang/Object;", lambda a: _mh_invoke(a, True))
+    _add(MH, "invokeWithArguments", "(Ljava/util/List;)Ljava/lang/Object;",
+         lambda a: _mh_invoke([a[0], JArray("[Ljava/lang/Object;", list(a[1].fields.get("__items") or ())) if len(a) > 1 and isinstance(a[1], JObject) else None], True))
 
 
 # ---------------------------------------------------------------------------
@@ -2450,6 +2658,8 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
     def _es_submit_run_res(a):
         r = a[1] if len(a) > 1 else None
         res = a[2] if len(a) > 2 else None
+        if isinstance(r, JObject):
+            r.fields["_bg_thread"] = True
         stubs._queue_runnable(r, 0)
         return _mk_future(res=res, done=True, runnable=r)
 
@@ -2464,6 +2674,7 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
         delay_ms = _tu_to_ms(tu, delay)
         should_q = (delay_ms == 0) if periodic else (delay_ms < 1000)
         if isinstance(task, JObject) and should_q:
+            task.fields["_bg_thread"] = True
             stubs._queue_runnable(task, delay_ms)
         return _mk_future(done=False, runnable=task, cls=SFUT, delay_ms=delay_ms)
 
@@ -2472,6 +2683,8 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
         delay = int(a[2] or 0) if len(a) > 2 else 0
         tu = a[3] if len(a) > 3 else None
         delay_ms = _tu_to_ms(tu, delay)
+        if delay_ms > 0:
+            return _mk_future(done=False, callable_obj=c, cls=SFUT, delay_ms=delay_ms)
         res, exc = _run_callable(c)
         return _mk_future(res=res, exc=exc, done=True, callable_obj=c, cls=SFUT, delay_ms=delay_ms)
 
@@ -2512,6 +2725,55 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
     _add(FJP, "commonPool", f"(){FJP}", lambda a: stubs.__dict__.setdefault("_fjp_common", JObject(FJP, {})))
     _add(EXS, "newSingleThreadScheduledExecutor", f"(){SES}", lambda a: JObject(STPE, {}))
     _add(EXS, "newSingleThreadScheduledExecutor", f"(Ljava/util/concurrent/ThreadFactory;){SES}", lambda a: JObject(STPE, {}))
+
+    # ServiceLoader (liest META-INF/services/<fqcn> ohne Phantom-Erfindung; leere Liste falls fehlend)
+    SL = "Ljava/util/ServiceLoader;"
+
+    def _svc_load(a):
+        cls_obj = a[0] if a and isinstance(a[0], JObject) else None
+        svc_name = str(cls_obj.fields.get("name", "") or "") if cls_obj else ""
+        if not svc_name and cls_obj is not None:
+            desc = str(cls_obj.fields.get("desc", "") or "")
+            if desc.startswith("L") and desc.endswith(";"):
+                svc_name = desc[1:-1].replace("/", ".")
+        providers = []
+        vm = getattr(stubs, "vm", None)
+        if svc_name:
+            res = stubs._resolve_resource(f"META-INF/services/{svc_name}")
+            if res and res[2]:
+                try:
+                    lines = res[2].decode("utf-8", errors="replace").splitlines()
+                except Exception:
+                    lines = []
+                for ln in lines:
+                    impl = ln.split("#", 1)[0].strip()
+                    if not impl:
+                        continue
+                    impl_desc = impl if (impl.startswith("L") and impl.endswith(";")) else f"L{impl.replace('.', '/')};"
+                    if vm is not None and getattr(vm, "class_provider", None) is not None and vm.class_provider.has_class(impl_desc):
+                        try:
+                            if hasattr(vm, "_ensure_class_init"):
+                                vm._ensure_class_init(impl_desc)
+                            inst = JObject(impl_desc, {})
+                            md = vm._resolve_method(impl_desc, impl_desc, "<init>", "()V")
+                            if md is not None:
+                                vm._run_mdef(md, [inst])
+                            providers.append(inst)
+                        except (VmBudgetExceeded, DalvikUnknownOpcode, DebugStop):
+                            raise
+                        except Exception:
+                            pass
+        return JObject(SL, {"_svc": svc_name, "_providers": providers})
+
+    _add(SL, "load", f"(Ljava/lang/Class;){SL}", _svc_load)
+    _add(SL, "load", f"(Ljava/lang/Class;Ljava/lang/ClassLoader;){SL}", _svc_load)
+    _add(SL, "loadInstalled", f"(Ljava/lang/Class;){SL}", _svc_load)
+    _add(SL, "reload", "()V", lambda a: None)
+    _add(SL, "iterator", "()Ljava/util/Iterator;",
+         lambda a: JObject("Ljava/util/Iterator;", {
+             "__items": list(a[0].fields.get("_providers") or []) if a and isinstance(a[0], JObject) else [],
+             "__idx": 0,
+         }))
 
     # Locks, Condition, CountDownLatch, Semaphore, BlockingQueues, AtomicArrays
     LK = "Ljava/util/concurrent/locks/Lock;"
@@ -2680,8 +2942,8 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
             ok, res = _invoke_vm_or_stub(stubs, x, "Ljava/lang/Object;", "hashCode", "()I", [])
             if ok and isinstance(res, int):
                 return _s32(res)
-            return id(x) & 0x7FFFFFFF
-        return hash(x) & 0x7FFFFFFF
+            return stubs._identity_hash(x)
+        return stubs._identity_hash(x)
 
     def _obs_hash_arr(a) -> int:
         arr = a[0] if a else None
@@ -2871,7 +3133,7 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
             return 0
         h = 1
         for el in a[0].data:
-            eh = _obs_hash1(el) if isinstance(el, (JObject, JString)) else int(el if isinstance(el, int) else hash(el))
+            eh = _obs_hash1(el) if isinstance(el, (JObject, JString, JArray)) else (int(el) if isinstance(el, int) else stubs._java_strhash(str(el)))
             h = _s32(31 * h + eh)
         return h
 
@@ -2918,6 +3180,10 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
          lambda a: JObject("Ljava/util/ArrayList;", {"__items": list(stubs._extract_coll_items(a[0]))}) if a else JObject("Ljava/util/ArrayList;", {"__items": []}))
     _add(COLS, "min", "(Ljava/util/Collection;Ljava/util/Comparator;)Ljava/lang/Object;",
          lambda a: min(stubs._extract_coll_items(a[0]), key=cmp_to_key(lambda x, y: _cmp_items(stubs, a[1], x, y))) if len(a) > 1 and stubs._extract_coll_items(a[0]) else None)
+    _add(COLS, "min", "(Ljava/util/Collection;)Ljava/lang/Object;",
+         lambda a: min(stubs._extract_coll_items(a[0]), key=cmp_to_key(lambda x, y: _natural_cmp(stubs, x, y))) if a and stubs._extract_coll_items(a[0]) else None)
+    _add(COLS, "max", "(Ljava/util/Collection;)Ljava/lang/Object;",
+         lambda a: max(stubs._extract_coll_items(a[0]), key=cmp_to_key(lambda x, y: _natural_cmp(stubs, x, y))) if a and stubs._extract_coll_items(a[0]) else None)
     _add(COLS, "swap", "(Ljava/util/List;II)V",
          lambda a: (lambda lst, i, j: lst.__setitem__(i, (lst[j], lst.__setitem__(j, lst[i]))[0]))(stubs._coll_items(a[0]), int(a[1]), int(a[2])) if len(a) > 2 else None)
 
@@ -2929,11 +3195,22 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
 
     for _dqc in ("Ljava/util/ArrayDeque;", "Ljava/util/Deque;", "Ljava/util/LinkedList;"):
         _add(_dqc, "peek", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0])[0] if a and stubs._coll_items(a[0]) else None)
+        _add(_dqc, "peekFirst", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0])[0] if a and stubs._coll_items(a[0]) else None)
+        _add(_dqc, "peekLast", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0])[-1] if a and stubs._coll_items(a[0]) else None)
+        _add(_dqc, "getFirst", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0])[0] if a and stubs._coll_items(a[0]) else None)
+        _add(_dqc, "getLast", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0])[-1] if a and stubs._coll_items(a[0]) else None)
         _add(_dqc, "poll", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0]).pop(0) if a and stubs._coll_items(a[0]) else None)
+        _add(_dqc, "pollFirst", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0]).pop(0) if a and stubs._coll_items(a[0]) else None)
+        _add(_dqc, "pollLast", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0]).pop() if a and stubs._coll_items(a[0]) else None)
         _add(_dqc, "pop", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0]).pop(0) if a and stubs._coll_items(a[0]) else None)
         _add(_dqc, "push", "(Ljava/lang/Object;)V", lambda a: stubs._coll_items(a[0]).insert(0, a[1] if len(a) > 1 else None) if a else None)
+        _add(_dqc, "addFirst", "(Ljava/lang/Object;)V", lambda a: stubs._coll_items(a[0]).insert(0, a[1] if len(a) > 1 else None) if a else None)
+        _add(_dqc, "addLast", "(Ljava/lang/Object;)V", lambda a: stubs._coll_items(a[0]).append(a[1] if len(a) > 1 else None) if a else None)
+        _add(_dqc, "offerFirst", "(Ljava/lang/Object;)Z", lambda a: (stubs._coll_items(a[0]).insert(0, a[1] if len(a) > 1 else None), 1)[1] if a else 0)
+        _add(_dqc, "offerLast", "(Ljava/lang/Object;)Z", lambda a: (stubs._coll_items(a[0]).append(a[1] if len(a) > 1 else None), 1)[1] if a else 0)
         _add(_dqc, "remove", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0]).pop(0) if a and stubs._coll_items(a[0]) else None)
         _add(_dqc, "removeFirst", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0]).pop(0) if a and stubs._coll_items(a[0]) else None)
+        _add(_dqc, "removeLast", "()Ljava/lang/Object;", lambda a: stubs._coll_items(a[0]).pop() if a and stubs._coll_items(a[0]) else None)
 
     PQ = "Ljava/util/PriorityQueue;"
     _add(PQ, "<init>", "()V", lambda a: stubs._coll_init(a, "__items", []))
@@ -2958,6 +3235,8 @@ def _install_concurrent_and_collections(stubs, _add, R, RB) -> None:
     _add(WHM, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: a[0].fields.get("map", {}).pop(stubs._mkey(a[1]), None) if len(a) > 1 and isinstance(a[0], JObject) else None)
 
     _add("Ljava/util/Map;", "containsValue", "(Ljava/lang/Object;)Z", lambda a: 1 if (len(a) > 1 and isinstance(a[0], JObject) and any(stubs._eq_el(v, a[1]) for v in a[0].fields.get("map", {}).values())) else 0)
+    for _mc in ("Ljava/util/HashMap;", "Ljava/util/LinkedHashMap;", "Ljava/util/TreeMap;", "Ljava/util/AbstractMap;", "Ljava/util/concurrent/ConcurrentHashMap;"):
+        _add(_mc, "containsValue", "(Ljava/lang/Object;)Z", lambda a: 1 if (len(a) > 1 and isinstance(a[0], JObject) and any(stubs._eq_el(v, a[1]) for v in a[0].fields.get("map", {}).values())) else 0)
     _add("Ljava/util/Map$Entry;", "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: (a[0].fields.get("value"), a[0].fields.__setitem__("value", a[1] if len(a) > 1 else None))[0] if a and isinstance(a[0], JObject) else None)
     _add("Ljava/util/concurrent/ConcurrentMap;", "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", stubs._map_put_if_absent)
     _add("Ljava/util/TreeMap;", "<init>", "(Ljava/util/Comparator;)V", lambda a: (stubs._coll_init(a, "map", {}), a[0].fields.__setitem__("_cmp", a[1] if len(a) > 1 else None)) if a and isinstance(a[0], JObject) else None)
@@ -3361,7 +3640,7 @@ def _install_zip_and_math_big(stubs, _add, R) -> None:
     _add(BI, "signum", "()I", lambda a: (lambda x: -1 if x < 0 else (1 if x > 0 else 0))(_bi_val(a[0])))
     _add(BI, "compareTo", f"({BI})I", lambda a: (lambda x, y: -1 if x < y else (1 if x > y else 0))(_bi_val(a[0]), _bi_val(a[1])) if len(a) > 1 else 0)
     _add(BI, "equals", "(Ljava/lang/Object;)Z", lambda a: 1 if (len(a) > 1 and isinstance(a[1], JObject) and a[1].cls == BI and _bi_val(a[0]) == _bi_val(a[1])) else 0)
-    _add(BI, "hashCode", "()I", lambda a: _s32(hash(_bi_val(a[0]))))
+    _add(BI, "hashCode", "()I", lambda a: _s32(_bi_val(a[0]) ^ (_bi_val(a[0]) >> 32)))
     _add(BI, "toString", "(I)Ljava/lang/String;", lambda a: JString(_bi_tostr_radix(_bi_val(a[0]), int(a[1] if len(a) > 1 else 10))))
 
     _RM_MAP = {
@@ -3925,6 +4204,23 @@ def _install_os_and_ipc(stubs, _add, R, RB) -> None:
             o.fields["$uri"] = u
         return o
 
+    def _it_sync_component(o, cn):
+        if isinstance(o, JObject):
+            o.fields["component"] = cn
+            if isinstance(cn, JObject):
+                cls_nm = _str_or_empty(
+                    cn.fields.get("cls")
+                    or cn.fields.get("mClass")
+                    or cn.fields.get("className")
+                    or cn.fields.get("name")
+                )
+                pkg_nm = _str_or_empty(cn.fields.get("pkg") or cn.fields.get("mPackage"))
+                if cls_nm.startswith(".") and pkg_nm:
+                    cls_nm = pkg_nm + cls_nm
+                if cls_nm:
+                    o.fields["$target"] = cls_nm
+        return o
+
     def _it_copy_init(a):
         if a and isinstance(a[0], JObject):
             if len(a) == 2 and isinstance(a[1], JObject):
@@ -3939,7 +4235,8 @@ def _install_os_and_ipc(stubs, _add, R, RB) -> None:
                 _it_sync_data(a[0], a[2])
             elif len(a) >= 3 and isinstance(a[2], JObject) and a[2].cls == "Ljava/lang/Class;":
                 pkg = getattr(stubs.profile, "package", None) or "com.example.app"
-                a[0].fields["component"] = JObject("Landroid/content/ComponentName;", {"pkg": pkg, "cls": stubs._to_dotted_name(a[2].fields.get("name", ""))})
+                cn = JObject("Landroid/content/ComponentName;", {"pkg": pkg, "cls": stubs._to_dotted_name(a[2].fields.get("name", ""))})
+                _it_sync_component(a[0], cn)
         return a[0] if a else None
 
     _add(IT, "<init>", "()V", lambda a: a[0] if a else None)
@@ -3956,14 +4253,14 @@ def _install_os_and_ipc(stubs, _add, R, RB) -> None:
     _add(IT, "getScheme", "()Ljava/lang/String;", lambda a: (lambda u: JString(urlparse(u).scheme) if u and urlparse(u).scheme else None)(a[0].fields.get("_data_uri") or a[0].fields.get("$uri")) if a and isinstance(a[0], JObject) else None)
     _add(IT, "addCategory", f"(Ljava/lang/String;){IT}", lambda a: (a[0].fields.setdefault("categories", []).append(_str_or_empty(a[1] if len(a) > 1 else "")), a[0])[1] if a and isinstance(a[0], JObject) else None)
     _add(IT, "getCategories", "()Ljava/util/Set;", lambda a: JObject("Ljava/util/HashSet;", {"__items": [JString(c) for c in (a[0].fields.get("categories") or ())]}) if a and isinstance(a[0], JObject) else JObject("Ljava/util/HashSet;", {"__items": []}))
-    _add(IT, "setComponent", f"(Landroid/content/ComponentName;){IT}", lambda a: (a[0].fields.__setitem__("component", a[1] if len(a) > 1 else None), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(IT, "setComponent", f"(Landroid/content/ComponentName;){IT}", lambda a: _it_sync_component(a[0], a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
     _add(IT, "getComponent", "()Landroid/content/ComponentName;", lambda a: a[0].fields.get("component") if a and isinstance(a[0], JObject) else None)
     _add(IT, "setClipData", "(Landroid/content/ClipData;)V", lambda a: a[0].fields.__setitem__("_clip", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
     _add(IT, "getClipData", "()Landroid/content/ClipData;", lambda a: a[0].fields.get("_clip") if a and isinstance(a[0], JObject) else None)
     _add(IT, "setSelector", f"({IT})V", lambda a: a[0].fields.__setitem__("_selector", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
     _add(IT, "setExtrasClassLoader", "(Ljava/lang/ClassLoader;)V", lambda a: None)
     _add(IT, "resolveActivity", "(Landroid/content/pm/PackageManager;)Landroid/content/ComponentName;", lambda a: a[0].fields.get("component") or JObject("Landroid/content/ComponentName;", {"pkg": getattr(stubs.profile, "package", "com.example.app"), "cls": "MainActivity"}) if a and isinstance(a[0], JObject) else None)
-    _add(IT, "makeMainActivity", f"(Landroid/content/ComponentName;){IT}", lambda a: JObject(IT, {"action": "android.intent.action.MAIN", "$action": "android.intent.action.MAIN", "categories": ["android.intent.category.LAUNCHER"], "component": a[0] if a else None}))
+    _add(IT, "makeMainActivity", f"(Landroid/content/ComponentName;){IT}", lambda a: _it_sync_component(JObject(IT, {"action": "android.intent.action.MAIN", "$action": "android.intent.action.MAIN", "categories": ["android.intent.category.LAUNCHER"]}), a[0] if a else None))
     _add(IT, "createChooser", f"({IT}Ljava/lang/CharSequence;){IT}", lambda a: JObject(IT, {"action": "android.intent.action.CHOOSER", "$action": "android.intent.action.CHOOSER", "_extras": {"android.intent.extra.INTENT": a[0] if a else None}}))
     _add(IT, "getIntArrayExtra", "(Ljava/lang/String;)[I", lambda a: stubs._intent_extras_map(a[0]).get(stubs._bundle_key(a)) if a and isinstance(a[0], JObject) else None)
     _add(IT, "getStringArrayExtra", "(Ljava/lang/String;)[Ljava/lang/String;", lambda a: stubs._intent_extras_map(a[0]).get(stubs._bundle_key(a)) if a and isinstance(a[0], JObject) else None)
@@ -4270,6 +4567,10 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
         _add(_cc, "isRestricted", "()Z", lambda a: 0)
         _add(_cc, "isDeviceProtectedStorage", "()Z", lambda a: 0)
         _add(_cc, "getOpPackageName", "()Ljava/lang/String;", lambda a: JString(_pkg()))
+        _add(_cc, "getPackageCodePath", "()Ljava/lang/String;",
+             lambda a: JString((getattr(stubs, "_app_info", None) or {}).get("sourceDir") or f"/data/app/{_pkg()}/base.apk"))
+        _add(_cc, "getFileStreamPath", "(Ljava/lang/String;)Ljava/io/File;",
+             lambda a: _mkfile(_data_dir() + "/files/" + _str_or_empty(a[1] if len(a) > 1 else "").lstrip("/")))
         _add(_cc, "setTheme", "(I)V", lambda a: None)
         _add(_cc, "registerComponentCallbacks", "(Landroid/content/ComponentCallbacks;)V", lambda a: None)
         _add(_cc, "unregisterComponentCallbacks", "(Landroid/content/ComponentCallbacks;)V", lambda a: None)
@@ -4277,8 +4578,16 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
         _add(_cc, "startActivities", "([Landroid/content/Intent;Landroid/os/Bundle;)V", lambda a: None)
         _add(_cc, "getSystemServiceName", "(Ljava/lang/Class;)Ljava/lang/String;", _ctx_svc_name)
         R(_cc, "getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;", _ctx_get_svc)
-        _add(_cc, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;)Landroid/content/Intent;", lambda a: None)
-        _add(_cc, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;I)Landroid/content/Intent;", lambda a: None)
+        def _reg_bcast_rec(a):
+            recv = a[1] if len(a) > 1 else None
+            flt = a[2] if len(a) > 2 else None
+            acts = list(flt.fields.get("_actions") or ()) if isinstance(flt, JObject) else []
+            if isinstance(recv, JObject):
+                stubs.__dict__.setdefault("_broadcast_receivers", []).append({"receiver": recv, "actions": acts})
+            return None
+
+        _add(_cc, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;)Landroid/content/Intent;", _reg_bcast_rec)
+        _add(_cc, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;I)Landroid/content/Intent;", _reg_bcast_rec)
 
     R("Ljava/lang/Object;", "getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;", _ctx_get_svc) if False else None
     RB("getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;", _ctx_get_svc)
@@ -4309,6 +4618,12 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
     _add(RI, "loadLabel", f"({PM})Ljava/lang/CharSequence;", lambda a: JString(_pkg()))
     _add(RI, "loadIcon", f"({PM})Landroid/graphics/drawable/Drawable;", lambda a: JObject("Landroid/graphics/drawable/BitmapDrawable;", {}))
 
+    def _pm_resolve_cp(a):
+        auth = _str_or_empty(a[1] if len(a) > 1 else "")
+        reg = getattr(stubs, "_content_providers", None) or {}
+        hit = reg.get(auth)
+        return hit[1] if isinstance(hit, tuple) and len(hit) > 1 else None
+
     for _pmc in (PM, APM):
         _add(_pmc, "getPackagesForUid", "(I)[Ljava/lang/String;", lambda a: JArray("[Ljava/lang/String;", [JString(_pkg())]))
         _add(_pmc, "hasSystemFeature", "(Ljava/lang/String;)Z", lambda a: 0 if any(x in _str_or_empty(a[1] if len(a) > 1 else "").lower() for x in ("watch", "television", "leanback", "automotive")) else 1)
@@ -4318,7 +4633,7 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
         _add(_pmc, "queryIntentServices", "(Landroid/content/Intent;I)Ljava/util/List;", lambda a: JObject("Ljava/util/ArrayList;", {"__items": []}))
         _add(_pmc, "queryIntentContentProviders", "(Landroid/content/Intent;I)Ljava/util/List;", lambda a: JObject("Ljava/util/ArrayList;", {"__items": []}))
         _add(_pmc, "resolveActivity", f"(Landroid/content/Intent;I){RI}", lambda a: None)
-        _add(_pmc, "resolveContentProvider", "(Ljava/lang/String;I)Landroid/content/pm/ProviderInfo;", lambda a: None)
+        stubs.register(_pmc, "resolveContentProvider", "(Ljava/lang/String;I)Landroid/content/pm/ProviderInfo;", _pm_resolve_cp)
         _add(_pmc, "getApplicationLabel", "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;", lambda a: JString(getattr(stubs.profile, "app_name", None) or _pkg()))
         _add(_pmc, "getPackageInfo", f"(Ljava/lang/String;{PIF}){PI}", lambda a: stubs.resolve(PM, "getPackageInfo", f"(Ljava/lang/String;I){PI}", [a[0], a[1] if len(a) > 1 else JString(_pkg()), 0], False)[1])
         _add(_pmc, "getProviderInfo", "(Landroid/content/ComponentName;I)Landroid/content/pm/ProviderInfo;", lambda a: JObject("Landroid/content/pm/ProviderInfo;", {"packageName": JString(_pkg())}))
@@ -4338,14 +4653,56 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
                 return JObject("Ljava/io/ByteArrayInputStream;", {"buf": raw, "pos": 0})
         return JObject("Ljava/io/ByteArrayInputStream;", {"buf": b"", "pos": 0})
 
-    _add(CR, "query", f"(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;){CUR}", lambda a: JObject(CUR, {"_pos": -1, "_rows": []}))
+    def _cr_find_provider(uri_obj: Any):
+        u = _uri_text(uri_obj)
+        auth = urlparse(u).netloc if "://" in u else ""
+        if not auth:
+            return None
+        reg = getattr(stubs, "_content_providers", None) or {}
+        hit = reg.get(auth)
+        return hit[0] if isinstance(hit, tuple) and hit else None
+
+    def _cr_query(a):
+        prv = _cr_find_provider(a[1] if len(a) > 1 else None)
+        if isinstance(prv, JObject):
+            res = _invoke_vm_or_stub(
+                stubs, prv, prv.cls, "query",
+                f"(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;){CUR}",
+                list(a[1:6]),
+            )
+            if res is not None:
+                return res
+        return JObject(CUR, {"_pos": -1, "_rows": []})
+
+    def _cr_insert(a):
+        prv = _cr_find_provider(a[1] if len(a) > 1 else None)
+        if isinstance(prv, JObject):
+            return _invoke_vm_or_stub(stubs, prv, prv.cls, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", list(a[1:3]))
+        return None
+
+    def _cr_update(a):
+        prv = _cr_find_provider(a[1] if len(a) > 1 else None)
+        if isinstance(prv, JObject):
+            return int(_invoke_vm_or_stub(stubs, prv, prv.cls, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I", list(a[1:5])) or 0)
+        return 0
+
+    def _cr_delete(a):
+        prv = _cr_find_provider(a[1] if len(a) > 1 else None)
+        if isinstance(prv, JObject):
+            return int(_invoke_vm_or_stub(stubs, prv, prv.cls, "delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I", list(a[1:4])) or 0)
+        return 0
+
+    stubs.register(CR, "query", f"(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;){CUR}", _cr_query)
+    stubs.register(CR, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", _cr_insert)
+    stubs.register(CR, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I", _cr_update)
+    stubs.register(CR, "delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I", _cr_delete)
     _add(CR, "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;", _cr_open_in)
     _add(CR, "openFileDescriptor", "(Landroid/net/Uri;Ljava/lang/String;Landroid/os/CancellationSignal;)Landroid/os/ParcelFileDescriptor;", lambda a: None)
     _add(CR, "openAssetFileDescriptor", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/res/AssetFileDescriptor;", lambda a: None)
     _add(CR, "registerContentObserver", "(Landroid/net/Uri;ZLandroid/database/ContentObserver;)V", lambda a: None)
     _add(CR, "unregisterContentObserver", "(Landroid/database/ContentObserver;)V", lambda a: None)
-    _add(CR, "acquireUnstableContentProviderClient", f"(Landroid/net/Uri;){CPC}", lambda a: JObject(CPC, {}))
-    _add(CPC, "query", f"(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Landroid/os/CancellationSignal;){CUR}", lambda a: JObject(CUR, {"_pos": -1, "_rows": []}))
+    _add(CR, "acquireUnstableContentProviderClient", f"(Landroid/net/Uri;){CPC}", lambda a: JObject(CPC, {"_uri": a[1] if len(a) > 1 else None}))
+    stubs.register(CPC, "query", f"(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Landroid/os/CancellationSignal;){CUR}", _cr_query)
     def _cp_attach_info(a):
         if not (a and isinstance(a[0], JObject)):
             return None
@@ -4355,6 +4712,14 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
             prv.fields["mContext"] = a[1]
         if len(a) > 2:
             prv.fields["_provider_info"] = a[2]
+            pinfo = a[2]
+            if isinstance(pinfo, JObject):
+                auth_raw = _str_or_empty(pinfo.fields.get("authority") or "")
+                reg = stubs.__dict__.setdefault("_content_providers", {})
+                for one_a in auth_raw.split(";"):
+                    one_a = one_a.strip()
+                    if one_a:
+                        reg[one_a] = (prv, pinfo)
         if prv.fields.get("_attach_info_done"):
             return None
         prv.fields["_attach_info_done"] = True
@@ -4417,14 +4782,24 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
         ("postponeEnterTransition", "()V"), ("startPostponedEnterTransition", "()V"),
         ("setEnterSharedElementCallback", "(Landroid/app/SharedElementCallback;)V"),
         ("setExitSharedElementCallback", "(Landroid/app/SharedElementCallback;)V"),
-        ("setRequestedOrientation", "(I)V"),
         ("startIntentSenderForResult", "(Landroid/content/IntentSender;ILandroid/content/Intent;IIILandroid/os/Bundle;)V"),
     )
     for _nm, _sg in _act_noop_void:
         _add(ACT, _nm, _sg, lambda a: None)
+    _add(ACT, "setRequestedOrientation", "(I)V",
+         lambda a: a[0].fields.__setitem__("_req_orient", int(a[1] if len(a) > 1 else -1)) if a and isinstance(a[0], JObject) else None)
+    _add(ACT, "getRequestedOrientation", "()I",
+         lambda a: int(a[0].fields.get("_req_orient", -1)) if a and isinstance(a[0], JObject) else -1)
+    _add(ACT, "isInMultiWindowMode", "()Z", lambda a: 0)
+    _add(ACT, "isInPictureInPictureMode", "()Z", lambda a: 0)
     _add(ACT, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z", lambda a: 0)
     _add(ACT, "dispatchKeyShortcutEvent", "(Landroid/view/KeyEvent;)Z", lambda a: 0)
-    _add(ACT, "findViewById", "(I)Landroid/view/View;", lambda a: None)
+
+    def _act_find_view_by_id(a):
+        bn = getattr(stubs, "_by_name", {}).get(("findViewById", "(I)Landroid/view/View;"))
+        return bn(a) if callable(bn) else None
+
+    _add(ACT, "findViewById", "(I)Landroid/view/View;", _act_find_view_by_id)
     _add(ACT, "getActionBar", "()Landroid/app/ActionBar;", lambda a: None)
     _add(ACT, "getFragmentManager", "()Landroid/app/FragmentManager;", lambda a: JObject("Landroid/app/FragmentManager;", {}))
     _add(ACT, "getParentActivityIntent", "()Landroid/content/Intent;", lambda a: None)
@@ -4483,6 +4858,8 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
             "pid": 12345, "uid": 10123, "importance": 100, "processName": JString(_pkg()),
         })]
     }))
+    _add(AM, "getHistoricalProcessExitReasons", "(Ljava/lang/String;II)Ljava/util/List;",
+         lambda a: JObject("Ljava/util/ArrayList;", {"__items": []}))
     RB("getMemoryClass", "()I", lambda a: 256)
     RB("getLargeMemoryClass", "()I", lambda a: 512)
     RB("getMemoryInfo", "(Landroid/app/ActivityManager$MemoryInfo;)V", _am_mem_info)
@@ -4596,11 +4973,106 @@ def _install_android_framework(stubs, _add, R, RB) -> None:
     _add("Landroid/security/NetworkSecurityPolicy;", "isCleartextTrafficPermitted", "(Ljava/lang/String;)Z", lambda a: 1)
     _add("Landroid/net/TrafficStats;", "setThreadStatsTag", "(I)V", lambda a: None)
     _add("Landroid/net/TrafficStats;", "clearThreadStatsTag", "()V", lambda a: None)
-    _add("Landroid/net/ConnectivityManager;", "getRestrictBackgroundStatus", "()I", lambda a: 1)
-    _add("Landroid/net/ConnectivityManager;", "isActiveNetworkMetered", "()Z", lambda a: 0)
+    CM = "Landroid/net/ConnectivityManager;"
+    NR = "Landroid/net/NetworkRequest;"
+    NRB = "Landroid/net/NetworkRequest$Builder;"
+    _add(CM, "getRestrictBackgroundStatus", "()I", lambda a: 1)
+    _add(CM, "isActiveNetworkMetered", "()Z", lambda a: 0)
+    def _reg_net_cb(cm_obj, cb):
+        if isinstance(cm_obj, JObject) and cb is not None:
+            cm_obj.fields.setdefault("_net_callbacks", []).append(cb)
+        if isinstance(cb, JObject) and getattr(stubs, "vm", None) is not None and hasattr(stubs.vm, "invoke_virtual"):
+            net_obj = JObject("Landroid/net/Network;", {"_id": 100})
+            caps_obj = JObject("Landroid/net/NetworkCapabilities;", {"_caps": [12, 16], "_transports": [1]})
+            try:
+                if stubs.vm._resolve_method(cb.cls, cb.cls, "onAvailable", "(Landroid/net/Network;)V") is not None:
+                    stubs.vm.invoke_virtual(cb, "onAvailable", "(Landroid/net/Network;)V", (cb, net_obj))
+            except Exception:
+                pass
+            try:
+                if stubs.vm._resolve_method(cb.cls, cb.cls, "onCapabilitiesChanged", "(Landroid/net/Network;Landroid/net/NetworkCapabilities;)V") is not None:
+                    stubs.vm.invoke_virtual(cb, "onCapabilitiesChanged", "(Landroid/net/Network;Landroid/net/NetworkCapabilities;)V", (cb, net_obj, caps_obj))
+            except Exception:
+                pass
+        return None
+    _add(CM, "registerNetworkCallback", f"({NR}Landroid/net/ConnectivityManager$NetworkCallback;)V",
+         lambda a: _reg_net_cb(a[0], a[2]) if len(a) > 2 else None)
+    _add(CM, "registerNetworkCallback", f"({NR}Landroid/net/ConnectivityManager$NetworkCallback;Landroid/os/Handler;)V",
+         lambda a: _reg_net_cb(a[0], a[2]) if len(a) > 2 else None)
+    _add(CM, "registerDefaultNetworkCallback", "(Landroid/net/ConnectivityManager$NetworkCallback;)V",
+         lambda a: _reg_net_cb(a[0], a[1]) if len(a) > 1 else None)
+    _add(CM, "registerDefaultNetworkCallback", "(Landroid/net/ConnectivityManager$NetworkCallback;Landroid/os/Handler;)V",
+         lambda a: _reg_net_cb(a[0], a[1]) if len(a) > 1 else None)
+    _add(CM, "unregisterNetworkCallback", "(Landroid/net/ConnectivityManager$NetworkCallback;)V",
+         lambda a: a[0].fields.get("_net_callbacks", []).remove(a[1]) if (len(a) > 1 and isinstance(a[0], JObject) and a[1] in a[0].fields.get("_net_callbacks", [])) else None)
+    _add(CM, "requestNetwork", f"({NR}Landroid/net/ConnectivityManager$NetworkCallback;)V", lambda a: None)
+
+    _add(NRB, "<init>", "()V", lambda a: (a[0].fields.update({"_caps": [], "_transports": []}), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(NRB, "addCapability", f"(I){NRB}", lambda a: (a[0].fields.setdefault("_caps", []).append(int(a[1])), a[0])[1] if len(a) > 1 and isinstance(a[0], JObject) else (a[0] if a else None))
+    _add(NRB, "removeCapability", f"(I){NRB}", lambda a: a[0] if a else None)
+    _add(NRB, "addTransportType", f"(I){NRB}", lambda a: (a[0].fields.setdefault("_transports", []).append(int(a[1])), a[0])[1] if len(a) > 1 and isinstance(a[0], JObject) else (a[0] if a else None))
+    _add(NRB, "removeTransportType", f"(I){NRB}", lambda a: a[0] if a else None)
+    _add(NRB, "setNetworkSpecifier", f"(Ljava/lang/String;){NRB}", lambda a: a[0] if a else None)
+    _add(NRB, "setNetworkSpecifier", f"(Landroid/net/NetworkSpecifier;){NRB}", lambda a: a[0] if a else None)
+    _add(NRB, "build", f"(){NR}", lambda a: JObject(NR, {"_caps": list(a[0].fields.get("_caps", ())) if a and isinstance(a[0], JObject) else [], "_transports": list(a[0].fields.get("_transports", ())) if a and isinstance(a[0], JObject) else []}))
+
+    FO = "Landroid/os/FileObserver;"
+    _add(FO, "<init>", "(Ljava/lang/String;)V", lambda a: (a[0].fields.update({"_path": _str_or_empty(a[1] if len(a) > 1 else ""), "_watching": 0}), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(FO, "<init>", "(Ljava/lang/String;I)V", lambda a: (a[0].fields.update({"_path": _str_or_empty(a[1] if len(a) > 1 else ""), "_mask": int(a[2] if len(a) > 2 else 0xFFF), "_watching": 0}), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(FO, "<init>", "(Ljava/io/File;)V", lambda a: (a[0].fields.update({"_path": a[1].fields.get("path", "") if len(a) > 1 and isinstance(a[1], JObject) else "", "_watching": 0}), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(FO, "<init>", "(Ljava/io/File;I)V", lambda a: (a[0].fields.update({"_path": a[1].fields.get("path", "") if len(a) > 1 and isinstance(a[1], JObject) else "", "_mask": int(a[2] if len(a) > 2 else 0xFFF), "_watching": 0}), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(FO, "startWatching", "()V", lambda a: a[0].fields.__setitem__("_watching", 1) if a and isinstance(a[0], JObject) else None)
+    _add(FO, "stopWatching", "()V", lambda a: a[0].fields.__setitem__("_watching", 0) if a and isinstance(a[0], JObject) else None)
     _add("Landroid/location/LocationManager;", "isLocationEnabled", "()Z", lambda a: 1)
-    _add("Landroid/hardware/display/DisplayManager;", "getDisplay", "(I)Landroid/view/Display;", lambda a: JObject("Landroid/view/Display;", {"_id": int(a[1] if len(a) > 1 else 0)}))
-    _add("Landroid/hardware/display/DisplayManager;", "getDisplays", "()[Landroid/view/Display;", lambda a: JArray("[Landroid/view/Display;", [JObject("Landroid/view/Display;", {"_id": 0})]))
+    DM = "Landroid/hardware/display/DisplayManager;"
+    DML = "Landroid/hardware/display/DisplayManager$DisplayListener;"
+    _add(DM, "getDisplay", "(I)Landroid/view/Display;", lambda a: JObject("Landroid/view/Display;", {"_id": int(a[1] if len(a) > 1 else 0)}))
+    _add(DM, "getDisplays", "()[Landroid/view/Display;", lambda a: JArray("[Landroid/view/Display;", [JObject("Landroid/view/Display;", {"_id": 0})]))
+    _add(DM, "registerDisplayListener", f"({DML}Landroid/os/Handler;)V",
+         lambda a: a[0].fields.setdefault("_disp_listeners", []).append(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] is not None else None)
+    _add(DM, "unregisterDisplayListener", f"({DML})V",
+         lambda a: a[0].fields.get("_disp_listeners", []).remove(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] in a[0].fields.get("_disp_listeners", []) else None)
+
+    SM = "Landroid/hardware/SensorManager;"
+    SNS = "Landroid/hardware/Sensor;"
+    SEL = "Landroid/hardware/SensorEventListener;"
+    _STD_SENSORS = {
+        1: ("Goldfish 3-axis Accelerometer", 19.6133, 0.01, 0.25, 10000),
+        2: ("Goldfish 3-axis Magnetic field sensor", 4912.0, 0.1, 0.5, 10000),
+        4: ("Goldfish 3-axis Gyroscope", 34.9066, 0.01, 0.5, 10000),
+        5: ("Goldfish Light sensor", 40000.0, 1.0, 0.2, 200000),
+        8: ("Goldfish Proximity sensor", 5.0, 1.0, 0.2, 200000),
+    }
+
+    def _mk_sensor(stype: int):
+        info = _STD_SENSORS.get(int(stype))
+        if info is None:
+            return None
+        nm, mrange, res, pwr, mdel = info
+        return JObject(SNS, {
+            "_type": int(stype), "_name": nm, "_vendor": "AOSP",
+            "_version": 1, "_range": mrange, "_res": res, "_power": pwr, "_min_delay": mdel,
+        })
+
+    _add(SM, "getDefaultSensor", f"(I){SNS}", lambda a: _mk_sensor(int(a[1])) if len(a) > 1 else None)
+    _add(SM, "getDefaultSensor", f"(IZ){SNS}", lambda a: _mk_sensor(int(a[1])) if len(a) > 1 else None)
+    _add(SM, "getSensorList", "(I)Ljava/util/List;", lambda a: (lambda tp: JObject("Ljava/util/ArrayList;", {
+        "__items": ([s for t, s in ((k, _mk_sensor(k)) for k in sorted(_STD_SENSORS)) if tp == -1 or tp == t])
+    }))(int(a[1]) if len(a) > 1 else -1))
+    _add(SM, "registerListener", f"({SEL}{SNS}I)Z", lambda a: 1)
+    _add(SM, "registerListener", f"({SEL}{SNS}ILandroid/os/Handler;)Z", lambda a: 1)
+    _add(SM, "registerListener", f"({SEL}{SNS}II)Z", lambda a: 1)
+    _add(SM, "registerListener", f"({SEL}{SNS}IILandroid/os/Handler;)Z", lambda a: 1)
+    _add(SM, "unregisterListener", f"({SEL})V", lambda a: None)
+    _add(SM, "unregisterListener", f"({SEL}{SNS})V", lambda a: None)
+    _add(SNS, "getType", "()I", lambda a: int(a[0].fields.get("_type", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(SNS, "getName", "()Ljava/lang/String;", lambda a: JString(str(a[0].fields.get("_name", ""))) if a and isinstance(a[0], JObject) else JString(""))
+    _add(SNS, "getVendor", "()Ljava/lang/String;", lambda a: JString(str(a[0].fields.get("_vendor", "AOSP"))) if a and isinstance(a[0], JObject) else JString("AOSP"))
+    _add(SNS, "getVersion", "()I", lambda a: int(a[0].fields.get("_version", 1)) if a and isinstance(a[0], JObject) else 1)
+    _add(SNS, "getMaximumRange", "()F", lambda a: float(a[0].fields.get("_range", 1.0)) if a and isinstance(a[0], JObject) else 1.0)
+    _add(SNS, "getResolution", "()F", lambda a: float(a[0].fields.get("_res", 0.01)) if a and isinstance(a[0], JObject) else 0.01)
+    _add(SNS, "getPower", "()F", lambda a: float(a[0].fields.get("_power", 0.25)) if a and isinstance(a[0], JObject) else 0.25)
+    _add(SNS, "getMinDelay", "()I", lambda a: int(a[0].fields.get("_min_delay", 10000)) if a and isinstance(a[0], JObject) else 10000)
     _add("Landroid/media/AudioManager;", "playSoundEffect", "(I)V", lambda a: None)
     AAB = "Landroid/media/AudioAttributes$Builder;"
     _add(AAB, "<init>", "()V", lambda a: a[0] if a else None)
@@ -4628,44 +5100,157 @@ def _install_resources_and_notifications(stubs, _add, R, RB) -> None:
         return stubs.__dict__.setdefault("_sys_resources", JObject(RES, {"_system": True}))
 
     def _res_str(rid: int) -> str:
+        smap_id = getattr(stubs, "_strmap_id", None) or {}
+        if rid in smap_id:
+            return str(smap_id[rid])
         return str((getattr(stubs, "_strmap", None) or {}).get(rid, ""))
+
+    def _fill_tv_from_rid(rid: int, tv: JObject) -> None:
+        tv.fields["resourceId"] = rid
+        fmap = getattr(stubs, "_font_idmap", None) or {}
+        if rid in fmap:
+            tv.fields["type"] = 3
+            tv.fields["data"] = rid
+            tv.fields["string"] = JString(str(fmap[rid]))
+            return
+        dmap = getattr(stubs, "_drawmap", None) or {}
+        if rid in dmap:
+            tv.fields["type"] = 3
+            tv.fields["data"] = rid
+            tv.fields["string"] = JString(f"res/drawable/{dmap[rid]}.xml")
+            return
+        cmap = getattr(stubs, "_color_idmap", None) or {}
+        if rid in cmap:
+            tv.fields["type"] = 28
+            tv.fields["data"] = int(cmap[rid])
+            tv.fields["string"] = None
+            return
+        dimmap = getattr(stubs, "_dimen_idmap", None) or {}
+        if rid in dimmap:
+            tv.fields["type"] = 5
+            tv.fields["data"] = int(round(dimmap[rid]))
+            tv.fields["float"] = float(dimmap[rid])
+            tv.fields["string"] = None
+            return
+        bmap = getattr(stubs, "_bool_idmap", None) or {}
+        if rid in bmap:
+            tv.fields["type"] = 18
+            tv.fields["data"] = 1 if bmap[rid] else 0
+            tv.fields["string"] = None
+            return
+        imap = getattr(stubs, "_int_idmap", None) or {}
+        if rid in imap:
+            tv.fields["type"] = 16
+            tv.fields["data"] = int(imap[rid])
+            tv.fields["string"] = None
+            return
+        s = _res_str(rid)
+        if s:
+            tv.fields["type"] = 3
+            tv.fields["data"] = rid
+            tv.fields["string"] = JString(s)
+            return
+        # Auch unbekannte Font/Raw-Resource-IDs sauber als Typeface-Pfad-Kandidat verhindern statt NotFoundException
+        rname = (getattr(stubs, "_res_idmap", None) or {}).get(rid)
+        tv.fields["type"] = 3 if rname else 16
+        tv.fields["data"] = rid
+        tv.fields["string"] = JString(f"res/{rname}.xml") if rname else None
 
     def _res_get_val(a):
         rid = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0
         tv = a[2] if len(a) > 2 and isinstance(a[2], JObject) else None
         if tv is not None:
-            s = _res_str(rid)
-            tv.fields["resourceId"] = rid
-            tv.fields["type"] = 3 if s else 16
-            tv.fields["data"] = rid
-            tv.fields["string"] = JString(s)
+            _fill_tv_from_rid(rid, tv)
         return None
+
+    def _res_get_val_str(a):
+        nm = _str_or_empty(a[1] if len(a) > 1 else "")
+        tv = a[2] if len(a) > 2 and isinstance(a[2], JObject) else None
+        if tv is not None:
+            tv.fields["type"] = 3
+            tv.fields["string"] = JString(nm)
+            tv.fields["data"] = 0
+            tv.fields["resourceId"] = 0
+        return None
+
+    def _res_color(a):
+        rid = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0
+        cmap = getattr(stubs, "_color_idmap", None) or {}
+        if rid in cmap:
+            return int(cmap[rid])
+        return -13668880  # 0xFF2F6DF0 signed 32-bit ARGB
 
     _add(RES, "getSystem", f"(){RES}", lambda a: _sys_res())
     _add(RES, "newTheme", f"(){THM}", lambda a: JObject(THM, {"_res": a[0] if a else _sys_res(), "_styles": []}))
-    _add(RES, "getColor", f"(I{THM})I", lambda a: 0xFF2F6DF0)
-    _add(RES, "getColorStateList", "(I)Landroid/content/res/ColorStateList;", lambda a: JObject("Landroid/content/res/ColorStateList;", {"color": 0xFF2F6DF0}))
-    _add(RES, "getColorStateList", f"(I{THM})Landroid/content/res/ColorStateList;", lambda a: JObject("Landroid/content/res/ColorStateList;", {"color": 0xFF2F6DF0}))
+    R(RES, "getColor", "(I)I", _res_color)
+    R(RES, "getColor", f"(I{THM})I", _res_color)
+    _add(RES, "getColorStateList", "(I)Landroid/content/res/ColorStateList;", lambda a: JObject("Landroid/content/res/ColorStateList;", {"color": _res_color(a)}))
+    _add(RES, "getColorStateList", f"(I{THM})Landroid/content/res/ColorStateList;", lambda a: JObject("Landroid/content/res/ColorStateList;", {"color": _res_color(a)}))
     _add(RES, "getText", "(I)Ljava/lang/CharSequence;", lambda a: JString(_res_str(int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0)))
     _add(RES, "getString", "(I[Ljava/lang/Object;)Ljava/lang/String;", lambda a: (lambda s: JString(s % tuple(stubs._obj_to_str(x) for x in a[2].data)) if (s and len(a) > 2 and isinstance(a[2], JArray)) else JString(s))(_res_str(int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0)))
     _add(RES, "getQuantityString", "(II[Ljava/lang/Object;)Ljava/lang/String;", lambda a: JString(_res_str(int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0)))
     _add(RES, "getQuantityText", "(II)Ljava/lang/CharSequence;", lambda a: JString(_res_str(int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0)))
     _add(RES, "getIntArray", "(I)[I", lambda a: JArray("[I", []))
     _add(RES, "getStringArray", "(I)[Ljava/lang/String;", lambda a: JArray("[Ljava/lang/String;", []))
-    _add(RES, "getValue", f"(I{TV}Z)V", _res_get_val)
-    _add(RES, "obtainAttributes", f"({AS}[I){TA}", lambda a: JObject(TA, {"_attrs": {}}))
+    R(RES, "getValue", f"(I{TV}Z)V", _res_get_val)
+    R(RES, "getValue", f"(Ljava/lang/String;{TV}Z)V", _res_get_val_str)
+    _add(RES, "obtainAttributes", f"({AS}[I){TA}",
+         lambda a: JObject(TA, {"_attrs": (getattr(stubs, "_styled_attrs_resolver", lambda *_: {})(a, getattr(stubs, "vm", None)) or {}) if a else {}}))
     _add(RES, "obtainTypedArray", f"(I){TA}", lambda a: JObject(TA, {"_attrs": {}}))
     _add(RES, "getXml", "(I)Landroid/content/res/XmlResourceParser;", lambda a: JObject("Landroid/content/res/XmlResourceParser;", {}))
     _add(RES, "getLayout", "(I)Landroid/content/res/XmlResourceParser;", lambda a: JObject("Landroid/content/res/XmlResourceParser;", {}))
-    _add(RES, "getFont", "(I)Landroid/graphics/Typeface;", lambda a: JObject("Landroid/graphics/Typeface;", {}))
+    _add(RES, "getFont", "(I)Landroid/graphics/Typeface;", lambda a: JObject("Landroid/graphics/Typeface;", {"_font_id": int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0}))
     _add(RES, "openRawResourceFd", f"(I){AFD}", lambda a: JObject(AFD, {"_bytes": b""}))
     _add(RES, "updateConfiguration", "(Landroid/content/res/Configuration;Landroid/util/DisplayMetrics;)V", lambda a: None)
 
+    _STD_THEME_ATTRS = {
+        0x01010031: "colorBackground",
+        0x01010036: "textColorPrimary",
+        0x01010056: "windowNoTitle",
+        0x01010057: "windowIsFloating",
+        0x01010433: "colorPrimary",
+        0x01010434: "colorPrimaryDark",
+        0x01010435: "colorAccent",
+    }
+
     def _thm_resolve_attr(a):
-        if len(a) > 2 and isinstance(a[2], JObject):
-            a[2].fields.setdefault("type", 16)
-            a[2].fields.setdefault("data", 0)
-            a[2].fields.setdefault("resourceId", int(a[1]) if isinstance(a[1], int) else 0)
+        aid = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0
+        tv = a[2] if len(a) > 2 and isinstance(a[2], JObject) else None
+        if tv is None:
+            return 1
+        amap = getattr(stubs, "_attr_idmap", None) or {}
+        aname = amap.get(aid) or _STD_THEME_ATTRS.get(aid) or ""
+        tmap = getattr(stubs, "_theme_attr_map", None) or {}
+        dflt = getattr(stubs, "_material_default_attrs", None) or {}
+        raw = tmap.get(aname) or tmap.get(f"android:{aname}") or dflt.get(aname)
+        tv.fields["resourceId"] = aid
+        if isinstance(raw, str) and raw:
+            low = raw.strip().lower()
+            if low in ("true", "false") or aname in ("isMaterialTheme", "isMaterial3Theme", "windowNoTitle", "windowActionBar", "windowIsFloating"):
+                bval = 1 if low == "true" or (aname in ("isMaterialTheme", "isMaterial3Theme", "windowNoTitle") and low != "false") else 0
+                tv.fields["type"] = 18  # TYPE_INT_BOOLEAN
+                tv.fields["data"] = bval
+                return 1
+            cmap_n = getattr(stubs, "_color_name2int", None) or {}
+            if raw.startswith("@color/") and raw[len("@color/"):] in cmap_n:
+                tv.fields["type"] = 28
+                tv.fields["data"] = int(cmap_n[raw[len("@color/"):]])
+                return 1
+            if raw.startswith("#"):
+                try:
+                    hx = raw[1:]
+                    cval = int(hx, 16) if len(hx) == 8 else (0xFF000000 | int(hx, 16))
+                    tv.fields["type"] = 28
+                    tv.fields["data"] = cval - 0x100000000 if cval >= 0x80000000 else cval
+                    return 1
+                except Exception:
+                    pass
+            tv.fields["type"] = 3
+            tv.fields["string"] = JString(raw)
+            tv.fields["data"] = aid
+            return 1
+        tv.fields.setdefault("type", 16)
+        tv.fields.setdefault("data", 0)
         return 1
 
     _add(THM, "applyStyle", "(IZ)V", lambda a: a[0].fields.setdefault("_styles", []).append((int(a[1]), bool(a[2]))) if len(a) > 2 and isinstance(a[0], JObject) else None)
@@ -4675,19 +5260,100 @@ def _install_resources_and_notifications(stubs, _add, R, RB) -> None:
     _add(THM, "getDrawable", "(I)Landroid/graphics/drawable/Drawable;", lambda a: JObject("Landroid/graphics/drawable/BitmapDrawable;", {"res_id": int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0}))
     R(THM, "resolveAttribute", f"(I{TV}Z)Z", _thm_resolve_attr)
 
+    def _ta_type(a):
+        ta = a[0] if a and isinstance(a[0], JObject) else None
+        idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+        if ta is None:
+            return 0
+        ent = (ta.fields.get("_typed") or {}).get(idx)
+        if isinstance(ent, dict):
+            if "bool" in ent:
+                return 18
+            if "color" in ent:
+                return 28
+            if "float" in ent:
+                return 4
+            if "int" in ent:
+                return 16
+            if "str" in ent:
+                return 3
+        if idx in (ta.fields.get("_attrs") or {}):
+            return 16
+        return 0
+
+    def _ta_get_val(a):
+        ta = a[0] if a and isinstance(a[0], JObject) else None
+        idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+        tv = a[2] if len(a) > 2 and isinstance(a[2], JObject) else None
+        if ta is None or tv is None:
+            return 0
+        ent = (ta.fields.get("_typed") or {}).get(idx)
+        if isinstance(ent, dict):
+            tv.fields["type"] = _ta_type([ta, idx])
+            tv.fields["resourceId"] = int(ent.get("res_id", 0))
+            if "int" in ent:
+                tv.fields["data"] = int(ent["int"])
+            if "float" in ent:
+                tv.fields["float"] = float(ent["float"])
+            if "str" in ent:
+                tv.fields["string"] = JString(str(ent["str"]))
+            return 1
+        amap = ta.fields.get("_attrs") or {}
+        if idx in amap:
+            tv.fields["type"] = 16
+            tv.fields["data"] = int(amap[idx])
+            tv.fields["resourceId"] = int(amap[idx])
+            return 1
+        return 0
+
+    def _ta_peek_val(a):
+        tv = JObject(TV, {})
+        if _ta_get_val([a[0] if a else None, a[1] if len(a) > 1 else -1, tv]):
+            return tv
+        return None
+
     _add(TA, "getPositionDescription", "()Ljava/lang/String;", lambda a: JString("typedarray:1"))
     _add(TA, "getTextArray", "(I)[Ljava/lang/CharSequence;", lambda a: JArray("[Ljava/lang/CharSequence;", []))
-    _add(TA, "getType", "(I)I", lambda a: 0)
-    _add(TA, "getValue", f"(I{TV})Z", lambda a: 0)
-    _add(TA, "peekValue", f"(I){TV}", lambda a: None)
+    R(TA, "getType", "(I)I", _ta_type)
+    R(TA, "getValue", f"(I{TV})Z", _ta_get_val)
+    R(TA, "peekValue", f"(I){TV}", _ta_peek_val)
     _add(TA, "getChangingConfigurations", "()I", lambda a: 0)
-    _add(TA, "getIndex", "(I)I", lambda a: 0)
 
-    _add(AS, "getAttributeCount", "()I", lambda a: 0)
-    _add(AS, "getAttributeBooleanValue", "(IZ)Z", lambda a: 1 if (len(a) > 2 and a[2]) else 0)
-    _add(AS, "getAttributeNameResource", "(I)I", lambda a: 0)
-    _add(AS, "getAttributeValue", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", lambda a: None)
-    _add(AS, "getAttributeIntValue", "(Ljava/lang/String;Ljava/lang/String;I)I", lambda a: int(a[3]) if len(a) > 3 else 0)
+    def _as_list(obj):
+        return (obj.fields.get("$xml_attr_list") or ()) if isinstance(obj, JObject) else ()
+
+    def _as_map(obj):
+        return (obj.fields.get("$xml_attrs") or {}) if isinstance(obj, JObject) else {}
+
+    def _as_lookup(a):
+        if not a or not isinstance(a[0], JObject):
+            return None
+        m = _as_map(a[0])
+        ns = _str_or_empty(a[1] if len(a) > 1 else "")
+        nm = _str_or_empty(a[2] if len(a) > 2 else "")
+        if "android" in ns and f"android:{nm}" in m:
+            return m[f"android:{nm}"]
+        if "res-auto" in ns and f"app:{nm}" in m:
+            return m[f"app:{nm}"]
+        return m.get(nm) or m.get(f"android:{nm}") or m.get(f"app:{nm}")
+
+    R(AS, "getAttributeCount", "()I", lambda a: len(_as_list(a[0])) if a else 0)
+    R(AS, "getAttributeName", "(I)Ljava/lang/String;",
+      lambda a: (lambda lst, i: JString(lst[i][1]) if 0 <= i < len(lst) else JString(""))(_as_list(a[0] if a else None), int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1))
+    R(AS, "getAttributeValue", "(I)Ljava/lang/String;",
+      lambda a: (lambda lst, i: JString(lst[i][2]) if 0 <= i < len(lst) else None)(_as_list(a[0] if a else None), int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1))
+    R(AS, "getAttributeValue", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+      lambda a: (lambda v: JString(v) if v is not None else None)(_as_lookup(a)))
+    R(AS, "getAttributeBooleanValue", "(Ljava/lang/String;Ljava/lang/String;Z)Z",
+      lambda a: (lambda v, d: (1 if str(v).strip().lower() == "true" else 0) if v is not None else d)(_as_lookup(a[:3]), 1 if (len(a) > 3 and a[3]) else 0))
+    R(AS, "getAttributeBooleanValue", "(IZ)Z",
+      lambda a: (lambda lst, i, d: (1 if str(lst[i][2]).strip().lower() == "true" else 0) if 0 <= i < len(lst) else d)(_as_list(a[0] if a else None), int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1, 1 if (len(a) > 2 and a[2]) else 0))
+    R(AS, "getAttributeIntValue", "(Ljava/lang/String;Ljava/lang/String;I)I",
+      lambda a: (lambda v, d: int(str(v).strip(), 0) if (v is not None and str(v).strip().lstrip("-").isdigit()) else d)(_as_lookup(a[:3]), int(a[3]) if len(a) > 3 else 0))
+    R(AS, "getAttributeNameResource", "(I)I", lambda a: 0)
+    R(AS, "getIdAttribute", "()Ljava/lang/String;", lambda a: (lambda v: JString(v) if v else None)(_as_map(a[0] if a else None).get("android:id")))
+    R(AS, "getClassAttribute", "()Ljava/lang/String;", lambda a: (lambda v: JString(v) if v else None)(_as_map(a[0] if a else None).get("class")))
+    R(AS, "getStyleAttribute", "()I", lambda a: 0)
     _add(AS, "getPositionDescription", "()Ljava/lang/String;", lambda a: JString("xml:1"))
 
     def _tv_apply_dim(a):
@@ -4808,10 +5474,32 @@ def _install_resources_and_notifications(stubs, _add, R, RB) -> None:
     _add(NM, "cancel", "(Ljava/lang/String;I)V", lambda a: None)
     _add(NM, "deleteNotificationChannel", "(Ljava/lang/String;)V", lambda a: (stubs.__dict__.get("_notification_channels", {}).pop(_str_or_empty(a[1] if len(a) > 1 else ""), None), None)[1])
     _add(NM, "getNotificationChannels", "()Ljava/util/List;", lambda a: JObject("Ljava/util/ArrayList;", {"__items": list(stubs.__dict__.get("_notification_channels", {}).values())}))
+    _add(NM, "cancelAll", "()V", lambda a: (stubs.__dict__.get("_notifications", {}).clear(), None)[1])
     _add(NMC, "notify", f"(I{NOTIF})V", _nm_notify)
     _add(NMC, "notify", f"(Ljava/lang/String;I{NOTIF})V", _nm_notify)
     _add(NMC, "cancel", "(Ljava/lang/String;I)V", lambda a: None)
+    _add(NMC, "cancelAll", "()V", lambda a: (stubs.__dict__.get("_notifications", {}).clear(), None)[1])
     _add(NMC, "getNotificationChannels", "()Ljava/util/List;", lambda a: JObject("Ljava/util/ArrayList;", {"__items": list(stubs.__dict__.get("_notification_channels", {}).values())}))
+
+    VV = "Landroid/widget/VideoView;"
+    _add(VV, "setVideoURI", "(Landroid/net/Uri;)V", lambda a: a[0].fields.__setitem__("_video_uri", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "setVideoURI", "(Landroid/net/Uri;Ljava/util/Map;)V", lambda a: a[0].fields.__setitem__("_video_uri", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "setVideoPath", "(Ljava/lang/String;)V", lambda a: a[0].fields.__setitem__("_video_path", _str_or_empty(a[1] if len(a) > 1 else "")) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "setMediaController", "(Landroid/widget/MediaController;)V", lambda a: a[0].fields.__setitem__("_media_controller", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "setOnPreparedListener", "(Landroid/media/MediaPlayer$OnPreparedListener;)V", lambda a: a[0].fields.__setitem__("_on_prepared", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "setOnCompletionListener", "(Landroid/media/MediaPlayer$OnCompletionListener;)V", lambda a: a[0].fields.__setitem__("_on_completion", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "setOnErrorListener", "(Landroid/media/MediaPlayer$OnErrorListener;)V", lambda a: a[0].fields.__setitem__("_on_error", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "setOnInfoListener", "(Landroid/media/MediaPlayer$OnInfoListener;)V", lambda a: a[0].fields.__setitem__("_on_info", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "setAudioFocusRequest", "(I)V", lambda a: None)
+    _add(VV, "start", "()V", lambda a: a[0].fields.__setitem__("_playing", True) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "pause", "()V", lambda a: a[0].fields.__setitem__("_playing", False) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "stopPlayback", "()V", lambda a: a[0].fields.__setitem__("_playing", False) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "resume", "()V", lambda a: a[0].fields.__setitem__("_playing", True) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "suspend", "()V", lambda a: a[0].fields.__setitem__("_playing", False) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "seekTo", "(I)V", lambda a: a[0].fields.__setitem__("_pos", int(a[1] if len(a) > 1 and a[1] is not None else 0)) if a and isinstance(a[0], JObject) else None)
+    _add(VV, "isPlaying", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_playing")) else 0)
+    _add(VV, "getDuration", "()I", lambda a: 0)
+    _add(VV, "getCurrentPosition", "()I", lambda a: int(a[0].fields.get("_pos", 0) or 0) if a and isinstance(a[0], JObject) else 0)
 
 
 # ---------------------------------------------------------------------------
@@ -5153,13 +5841,18 @@ def _install_nio_net_ssl_time(stubs, _add, R, RB) -> None:
         if len(a) > 1 and isinstance(a[1], JArray):
             import hashlib as _hl
             o = a[0] if isinstance(a[0], JObject) else None
-            seed = int(o.fields.get("_ctr", 0)) if o else 0
+            vm_ref = getattr(stubs, "vm", None)
+            dseed = getattr(vm_ref, "_deterministic_seed", None) if vm_ref is not None else None
+            base_ctr = int(o.fields.get("_ctr", 0)) if o else int(getattr(stubs, "_sr_global_ctr", 0))
             out = bytearray()
             while len(out) < len(a[1].data):
-                seed += 1
-                out.extend(_hl.sha256(f"sr:{seed}".encode()).digest())
+                base_ctr += 1
+                tag = f"sr:{dseed}:{base_ctr}" if dseed is not None else f"sr:{base_ctr}"
+                out.extend(_hl.sha256(tag.encode()).digest())
             if o is not None:
-                o.fields["_ctr"] = seed
+                o.fields["_ctr"] = base_ctr
+            else:
+                stubs._sr_global_ctr = base_ctr
             for i in range(len(a[1].data)):
                 a[1].data[i] = out[i] & 0xFF
         return None
@@ -5229,7 +5922,11 @@ def _install_nio_net_ssl_time(stubs, _add, R, RB) -> None:
     _add(AURI, "fromParts", f"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;){AURI}", lambda a: JObject(AURI, {"$uri": f"{_str_or_empty(a[0])}:{quote(_str_or_empty(a[1] if len(a) > 1 else ''), safe='')}" + (f"#{quote(_str_or_empty(a[2]), safe='')}" if len(a) > 2 and _txt(a[2]) else "")}))
     _add(AURI, "fromFile", f"(Ljava/io/File;){AURI}", lambda a: JObject(AURI, {"$uri": "file://" + _norm_path(a[0].fields.get("path", "") if a and isinstance(a[0], JObject) else "")}))
     _add(AURI, "withAppendedPath", f"({AURI}Ljava/lang/String;){AURI}", lambda a: (lambda p, seg: JObject(AURI, {"$uri": urlunparse((p.scheme, p.netloc, p.path.rstrip("/") + "/" + seg.lstrip("/"), p.params, p.query, p.fragment))}))(urlparse(_uri_text(a[0] if a else "")), _str_or_empty(a[1] if len(a) > 1 else "")))
-    _add(AURI, "getEncodedPath", "()Ljava/lang/String;", lambda a: JString(urlparse(_uri_text(a[0] if a else "")).path))
+    _add(AURI, "getEncodedPath", "()Ljava/lang/String;", lambda a: (lambda pt: JString(pt) if pt else None)(urlparse(_uri_text(a[0] if a else "")).path))
+    _add(AURI, "getEncodedQuery", "()Ljava/lang/String;", lambda a: (lambda q: JString(q) if q else None)(urlparse(_uri_text(a[0] if a else "")).query))
+    _add(AURI, "getEncodedFragment", "()Ljava/lang/String;", lambda a: (lambda f: JString(f) if f else None)(urlparse(_uri_text(a[0] if a else "")).fragment))
+    _add(AURI, "getEncodedAuthority", "()Ljava/lang/String;", lambda a: (lambda n: JString(n) if n else None)(urlparse(_uri_text(a[0] if a else "")).netloc))
+    _add(AURI, "getEncodedUserInfo", "()Ljava/lang/String;", lambda a: (lambda u: JString(u) if u else None)(urlparse(_uri_text(a[0] if a else "")).netloc.rsplit("@", 1)[0] if "@" in urlparse(_uri_text(a[0] if a else "")).netloc else ""))
     _add(AURI, "getPort", "()I", _auri_port)
     _add(AURI, "getSchemeSpecificPart", "()Ljava/lang/String;", lambda a: JString(unquote(_auri_ssp(a))))
     _add(AURI, "equals", "(Ljava/lang/Object;)Z", lambda a: 1 if (len(a) > 1 and isinstance(a[1], JObject) and a[1].cls == AURI and _uri_text(a[0]) == _uri_text(a[1])) else 0)
@@ -5275,6 +5972,8 @@ def _install_nio_net_ssl_time(stubs, _add, R, RB) -> None:
     _add("Ljava/text/DateFormat;", "parse", f"(Ljava/lang/String;{PP})Ljava/util/Date;", _df_parse_pos)
     _add("Ljava/text/SimpleDateFormat;", "parse", f"(Ljava/lang/String;{PP})Ljava/util/Date;", _df_parse_pos)
     _add("Ljava/text/SimpleDateFormat;", "toPattern", "()Ljava/lang/String;", lambda a: JString(a[0].fields.get("__pattern", "yyyy-MM-dd")) if a and isinstance(a[0], JObject) else JString("yyyy-MM-dd"))
+    _add("Ljava/text/SimpleDateFormat;", "applyPattern", "(Ljava/lang/String;)V",
+         lambda a: a[0].fields.update({"__pattern": _str_or_empty(a[1]), "_pattern": _str_or_empty(a[1]), "pattern": _str_or_empty(a[1])}) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add("Ljava/text/NumberFormat;", "format", "(J)Ljava/lang/String;", lambda a: JString(str(int(a[1] if len(a) > 1 else 0))))
 
     for _sqlc in ("Ljava/sql/Date;", "Ljava/sql/Time;", "Ljava/sql/Timestamp;"):
@@ -5297,16 +5996,1641 @@ def _install_nio_net_ssl_time(stubs, _add, R, RB) -> None:
 
     _add("Ljava/util/UUID;", "<init>", "(JJ)V", lambda a: a[0].fields.__setitem__("text", str(_py_uuid.UUID(int=((int(a[1] if len(a) > 1 else 0) & ((1 << 64) - 1)) << 64) | (int(a[2] if len(a) > 2 else 0) & ((1 << 64) - 1))))) if a and isinstance(a[0], JObject) else None)
 
+    # Step 6.4 Generische AOSP-/JDK-Erweiterungen
+    RWL = "Ljava/util/concurrent/locks/ReentrantReadWriteLock;"
+    RWLR = "Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;"
+    RWLW = "Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;"
+    _add(RWL, "<init>", "()V", lambda a: a[0].fields.update({"_r": JObject(RWLR, {}), "_w": JObject(RWLW, {})}) if a and isinstance(a[0], JObject) else None)
+    _add(RWL, "<init>", "(Z)V", lambda a: a[0].fields.update({"_r": JObject(RWLR, {}), "_w": JObject(RWLW, {})}) if a and isinstance(a[0], JObject) else None)
+    _add(RWL, "readLock", "()Ljava/util/concurrent/locks/Lock;", lambda a: (a[0].fields.setdefault("_r", JObject(RWLR, {}))) if a and isinstance(a[0], JObject) else JObject(RWLR, {}))
+    _add(RWL, "readLock", f"(){RWLR}", lambda a: (a[0].fields.setdefault("_r", JObject(RWLR, {}))) if a and isinstance(a[0], JObject) else JObject(RWLR, {}))
+    _add(RWL, "writeLock", "()Ljava/util/concurrent/locks/Lock;", lambda a: (a[0].fields.setdefault("_w", JObject(RWLW, {}))) if a and isinstance(a[0], JObject) else JObject(RWLW, {}))
+    _add(RWL, "writeLock", f"(){RWLW}", lambda a: (a[0].fields.setdefault("_w", JObject(RWLW, {}))) if a and isinstance(a[0], JObject) else JObject(RWLW, {}))
+    _add(RWL, "getWriteHoldCount", "()I", lambda a: 0)
+    _add(RWL, "getReadHoldCount", "()I", lambda a: 0)
+    _add(RWL, "isWriteLockedByCurrentThread", "()Z", lambda a: 0)
+    for _lck in (RWLR, RWLW, "Ljava/util/concurrent/locks/Lock;"):
+        _add(_lck, "lock", "()V", lambda a: None)
+        _add(_lck, "unlock", "()V", lambda a: None)
+        _add(_lck, "tryLock", "()Z", lambda a: 1)
+        _add(_lck, "tryLock", "(JLjava/util/concurrent/TimeUnit;)Z", lambda a: 1)
+
+    ES = "Ljava/util/EnumSet;"
+    _add(ES, "allOf", f"(Ljava/lang/Class;){ES}", lambda a: JObject(ES, {"__items": [], "_elem_cls": a[0] if a else None}))
+    _add(ES, "of", f"(Ljava/lang/Enum;){ES}", lambda a: JObject(ES, {"__items": [a[0]] if a and a[0] is not None else []}))
+    _add(ES, "of", f"(Ljava/lang/Enum;Ljava/lang/Enum;){ES}", lambda a: JObject(ES, {"__items": [x for x in a[:2] if x is not None]}))
+    _add(ES, "of", f"(Ljava/lang/Enum;Ljava/lang/Enum;Ljava/lang/Enum;){ES}", lambda a: JObject(ES, {"__items": [x for x in a[:3] if x is not None]}))
+    _add(ES, "of", f"(Ljava/lang/Enum;[Ljava/lang/Enum;){ES}",
+         lambda a: JObject(ES, {"__items": ([a[0]] if a and a[0] is not None else []) + (list(a[1].data) if len(a) > 1 and isinstance(a[1], JArray) else [])}))
+
+    EM = "Ljava/util/EnumMap;"
+    _add(EM, "<init>", "(Ljava/lang/Class;)V", lambda a: a[0].fields.update({"map": {}, "_kcls": a[1] if len(a) > 1 else None}) if a and isinstance(a[0], JObject) else None)
+    _add(EM, "put", "(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;", lambda a: (a[0].fields.setdefault("map", {}).get(a[1]), a[0].fields.setdefault("map", {}).__setitem__(a[1], a[2]))[0] if a and len(a) > 2 and isinstance(a[0], JObject) else None)
+    _add(EM, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: a[0].fields.get("map", {}).get(a[1]) if a and len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(EM, "containsKey", "(Ljava/lang/Object;)Z", lambda a: 1 if (a and len(a) > 1 and isinstance(a[0], JObject) and a[1] in a[0].fields.get("map", {})) else 0)
+    _add(EM, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: a[0].fields.get("map", {}).pop(a[1], None) if a and len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(EM, "size", "()I", lambda a: len(a[0].fields.get("map", {})) if a and isinstance(a[0], JObject) else 0)
+    _add(EM, "clear", "()V", lambda a: a[0].fields.get("map", {}).clear() if a and isinstance(a[0], JObject) else None)
+    _add(EM, "values", "()Ljava/util/Collection;", lambda a: JObject("Ljava/util/ArrayList;", {"__items": list(a[0].fields.get("map", {}).values())}) if a and isinstance(a[0], JObject) else JObject("Ljava/util/ArrayList;", {"__items": []}))
+
+    _add("Ljava/util/TreeMap;", "ceilingEntry", "(Ljava/lang/Object;)Ljava/util/Map$Entry;", lambda a: None)
+    _add("Ljava/util/ArrayList;", "trimToSize", "()V", lambda a: None)
+    _add("Ljava/lang/reflect/Member;", "isSynthetic", "()Z", lambda a: 0)
+    _add("Ljava/lang/reflect/Method;", "isSynthetic", "()Z", lambda a: 0)
+    _add("Ljava/lang/reflect/Field;", "isSynthetic", "()Z", lambda a: 0)
+    _add("Ljava/lang/reflect/Constructor;", "isSynthetic", "()Z", lambda a: 0)
+
+    _add("Ljava/nio/CharBuffer;", "wrap", "([C)Ljava/nio/CharBuffer;",
+         lambda a: JObject("Ljava/nio/CharBuffer;", {"_chars": list(a[0].data) if a and isinstance(a[0], JArray) else [], "pos": 0}))
+    def _cs_encode_cb(a):
+        cs = str(a[0].fields.get("_name", "utf-8")) if a and isinstance(a[0], JObject) else "utf-8"
+        cb = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        raw = "".join(chr(int(c) & 0xFFFF) for c in (cb.fields.get("_chars") or ())) if cb else (_str_or_empty(cb) or "")
+        bs = raw.encode(cs, errors="replace")
+        return JObject("Ljava/nio/ByteBuffer;", {"buf": bytearray(bs), "pos": 0, "limit": len(bs), "cap": len(bs)})
+    _add("Ljava/nio/charset/Charset;", "encode", "(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;", _cs_encode_cb)
+    _add("Ljava/nio/charset/Charset;", "encode", "(Ljava/lang/String;)Ljava/nio/ByteBuffer;", _cs_encode_cb)
+
+    _add("Ljava/security/Security;", "getProvider", "(Ljava/lang/String;)Ljava/security/Provider;",
+         lambda a: JObject("Ljava/security/Provider;", {"name": _str_or_empty(a[0] if a else "AndroidOpenSSL")}))
+    _add("Ljava/security/KeyStore;", "getDefaultType", "()Ljava/lang/String;", lambda a: JString("BKS"))
+    _add("Ljavax/net/ssl/HttpsURLConnection;", "setDefaultSSLSocketFactory", "(Ljavax/net/ssl/SSLSocketFactory;)V", lambda a: None)
+    _add("Ljavax/net/ssl/HttpsURLConnection;", "setDefaultHostnameVerifier", "(Ljavax/net/ssl/HostnameVerifier;)V", lambda a: None)
+    _add("Ljava/net/URLConnection;", "getURL", "()Ljava/net/URL;",
+         lambda a: JObject("Ljava/net/URL;", {"$url": a[0].fields.get("$url", "")}) if a and isinstance(a[0], JObject) else None)
+    _add("Ljava/net/URLConnection;", "setAllowUserInteraction", "(Z)V", lambda a: None)
+
+    PM = "Landroid/content/pm/PackageManager;"
+    PM_FLAGS = "Landroid/content/pm/PackageManager$ComponentInfoFlags;"
+    _add(PM, "setComponentEnabledSetting", "(Landroid/content/ComponentName;II)V", lambda a: None)
+    _add(PM, "getComponentEnabledSetting", "(Landroid/content/ComponentName;)I", lambda a: 1)
+    _add(PM, "isInstantApp", "()Z", lambda a: 0)
+    _add(PM_FLAGS, "of", f"(J){PM_FLAGS}", lambda a: JObject(PM_FLAGS, {"flags": int(a[0] if a else 0)}))
+    def _pm_resolve_cp_nio(a):
+        auth = _str_or_empty(a[1] if len(a) > 1 else "")
+        reg = getattr(stubs, "_content_providers", None) or {}
+        hit = reg.get(auth)
+        return hit[1] if isinstance(hit, tuple) and len(hit) > 1 else None
+    stubs.register(PM, "resolveContentProvider", f"(Ljava/lang/String;{PM_FLAGS})Landroid/content/pm/ProviderInfo;", _pm_resolve_cp_nio)
+    stubs.register(PM, "resolveContentProvider", "(Ljava/lang/String;I)Landroid/content/pm/ProviderInfo;", _pm_resolve_cp_nio)
+
+    _add("Landroid/content/Context;", "getAttributionTag", "()Ljava/lang/String;", lambda a: None)
+    _add("Landroid/content/Context;", "getAttributionSource", "()Landroid/content/AttributionSource;",
+         lambda a: JObject("Landroid/content/AttributionSource;", {}))
+    _add("Landroid/app/job/JobScheduler;", "getAllPendingJobs", "()Ljava/util/List;", lambda a: JObject("Ljava/util/ArrayList;", {"__items": []}))
+    _add("Landroid/app/job/JobScheduler;", "cancel", "(I)V", lambda a: None)
+    _add("Landroid/app/job/JobScheduler;", "cancelAll", "()V", lambda a: None)
+    _add("Landroid/app/job/JobScheduler;", "schedule", "(Landroid/app/job/JobInfo;)I", lambda a: 1)
+    _add("Landroid/app/ActivityManager;", "getMyMemoryState", "(Landroid/app/ActivityManager$RunningAppProcessInfo;)V",
+         lambda a: a[0].fields.update({"importance": 100}) if a and isinstance(a[0], JObject) else None)
+    _add("Landroid/provider/Settings$Secure;", "getInt", "(Landroid/content/ContentResolver;Ljava/lang/String;)I", lambda a: 0)
+    _add("Landroid/content/res/Configuration;", "setLocale", "(Ljava/util/Locale;)V", lambda a: None)
+    _add("Landroid/content/res/Configuration;", "setToDefaults", "()V", lambda a: None)
+    _add(LOC, "setDefault", f"({LOC})V", lambda a: None)
+    _add(LOC, "getDisplayLanguage", f"({LOC})Ljava/lang/String;", lambda a: JString(a[0].fields.get("lang", "en")) if a and isinstance(a[0], JObject) else JString("en"))
+    _add(LOC, "getDisplayCountry", f"({LOC})Ljava/lang/String;", lambda a: JString(a[0].fields.get("country", "US")) if a and isinstance(a[0], JObject) else JString("US"))
+
+    _add("Landroid/widget/Toast;", "<init>", "(Landroid/content/Context;)V", lambda a: None)
+    _add("Landroid/widget/Toast;", "setView", "(Landroid/view/View;)V", lambda a: a[0].fields.__setitem__("_view", a[1]) if a and len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add("Landroid/widget/Toast;", "getView", "()Landroid/view/View;", lambda a: a[0].fields.get("_view") if a and isinstance(a[0], JObject) else None)
+    _add("Landroid/widget/Toast;", "setGravity", "(III)V", lambda a: None)
+    _add("Landroid/widget/TextView;", "getPaintFlags", "()I", lambda a: int(a[0].fields.get("_paint_flags", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add("Landroid/widget/TextView;", "setPaintFlags", "(I)V", lambda a: a[0].fields.__setitem__("_paint_flags", int(a[1] if len(a) > 1 else 0)) if a and isinstance(a[0], JObject) else None)
+    _add("Landroid/view/View;", "setTextAlignment", "(I)V", lambda a: None)
+    _add("Landroid/app/Dialog;", "setCanceledOnTouchOutside", "(Z)V", lambda a: None)
+    _add("Landroid/graphics/Bitmap$Config;", "values", "()[Landroid/graphics/Bitmap$Config;",
+         lambda a: JArray("[Landroid/graphics/Bitmap$Config;", [
+             JObject("Landroid/graphics/Bitmap$Config;", {"__ename": nm, "__ordinal": i})
+             for i, nm in enumerate(("ALPHA_8", "RGB_565", "ARGB_4444", "ARGB_8888", "RGBA_F16", "HARDWARE"))
+         ]))
+    _add("Landroid/webkit/WebView;", "addJavascriptInterface", "(Ljava/lang/Object;Ljava/lang/String;)V",
+         lambda a: a[0].fields.setdefault("_js_ifaces", {}).__setitem__(_str_or_empty(a[2]), a[1]) if a and len(a) > 2 and isinstance(a[0], JObject) else None)
+    _add("Landroidx/fragment/app/FragmentActivity;", "onCreateOptionsMenu", "(Landroid/view/Menu;)Z", lambda a: 1)
+
+    # Step 6.6 / 6.7 AOSP-/SDK-Erweiterungen
+    LRU = "Landroid/util/LruCache;"
+    _add(LRU, "<init>", "(I)V", lambda a: a[0].fields.update({"_lru": {}, "_max": int(a[1] if len(a) > 1 else 64)}) if a and isinstance(a[0], JObject) else None)
+    _add(LRU, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: a[0].fields.get("_lru", {}).get(a[1]) if a and len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(LRU, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", lambda a: (a[0].fields.setdefault("_lru", {}).get(a[1]), a[0].fields.setdefault("_lru", {}).__setitem__(a[1], a[2]))[0] if a and len(a) > 2 and isinstance(a[0], JObject) else None)
+    _add(LRU, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: a[0].fields.get("_lru", {}).pop(a[1], None) if a and len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(LRU, "evictAll", "()V", lambda a: a[0].fields.get("_lru", {}).clear() if a and isinstance(a[0], JObject) else None)
+    _add(LRU, "size", "()I", lambda a: len(a[0].fields.get("_lru", {})) if a and isinstance(a[0], JObject) else 0)
+    _add(LRU, "maxSize", "()I", lambda a: int(a[0].fields.get("_max", 64)) if a and isinstance(a[0], JObject) else 64)
+    _add(LRU, "snapshot", "()Ljava/util/Map;", lambda a: JObject("Ljava/util/LinkedHashMap;", {"map": dict(a[0].fields.get("_lru", {}))}) if a and isinstance(a[0], JObject) else JObject("Ljava/util/LinkedHashMap;", {"map": {}}))
+
+    PUUID = "Landroid/os/ParcelUuid;"
+    def _mk_puuid(uobj):
+        return JObject(PUUID, {"_uuid": uobj, "text": stubs._obj_to_str(uobj)})
+    _add(PUUID, "<init>", "(Ljava/util/UUID;)V", lambda a: a[0].fields.update({"_uuid": a[1] if len(a) > 1 else None, "text": stubs._obj_to_str(a[1] if len(a) > 1 else "")}) if a and isinstance(a[0], JObject) else None)
+    _add(PUUID, "fromString", f"(Ljava/lang/String;){PUUID}", lambda a: _mk_puuid(JObject("Ljava/util/UUID;", {"text": _str_or_empty(a[0] if a else "")})))
+    _add(PUUID, "getUuid", "()Ljava/util/UUID;", lambda a: (a[0].fields.get("_uuid") or JObject("Ljava/util/UUID;", {"text": a[0].fields.get("text", "00000000-0000-0000-0000-000000000000")})) if a and isinstance(a[0], JObject) else None)
+    _add(PUUID, "toString", "()Ljava/lang/String;", lambda a: JString(a[0].fields.get("text", "")) if a and isinstance(a[0], JObject) else JString(""))
+
+    _add("Ljava/util/concurrent/LinkedBlockingDeque;", "<init>", "()V", lambda a: stubs._coll_init(a, "__items", []))
+    _add("Ljava/util/concurrent/LinkedBlockingDeque;", "<init>", "(I)V", lambda a: stubs._coll_init(a, "__items", []))
+    def _cowa_add_if_absent(a):
+        if a and len(a) > 1 and isinstance(a[0], JObject):
+            items = a[0].fields.setdefault("__items", [])
+            if a[1] not in items:
+                items.append(a[1])
+                return 1
+        return 0
+    _add("Ljava/util/concurrent/CopyOnWriteArrayList;", "addIfAbsent", "(Ljava/lang/Object;)Z", _cowa_add_if_absent)
+    _add("Ljava/util/concurrent/ScheduledThreadPoolExecutor;", "setKeepAliveTime", "(JLjava/util/concurrent/TimeUnit;)V", lambda a: None)
+    _add("Ljava/util/concurrent/ScheduledThreadPoolExecutor;", "allowCoreThreadTimeOut", "(Z)V", lambda a: None)
+    _add("Ljava/util/concurrent/ScheduledThreadPoolExecutor;", "getQueue", "()Ljava/util/concurrent/BlockingQueue;", lambda a: JObject("Ljava/util/concurrent/LinkedBlockingQueue;", {"__items": []}))
+
+    MSG_CLS = "Landroid/os/Messenger;"
+    _add(MSG_CLS, "<init>", "(Landroid/os/Handler;)V", lambda a: a[0].fields.__setitem__("_handler", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(MSG_CLS, "<init>", "(Landroid/os/IBinder;)V", lambda a: a[0].fields.__setitem__("_binder", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(MSG_CLS, "getBinder", "()Landroid/os/IBinder;", lambda a: (a[0].fields.get("_binder") or JObject("Landroid/os/Binder;", {})) if a and isinstance(a[0], JObject) else JObject("Landroid/os/Binder;", {}))
+    _add(MSG_CLS, "send", "(Landroid/os/Message;)V", lambda a: None)
+    _add("Landroid/os/HandlerThread;", "setUncaughtExceptionHandler", "(Ljava/lang/Thread$UncaughtExceptionHandler;)V", lambda a: None)
+    _add("Landroid/os/Process;", "killProcess", "(I)V", lambda a: None)
+    _add("Landroid/view/View;", "setForeground", "(Landroid/graphics/drawable/Drawable;)V", lambda a: a[0].fields.__setitem__("_fg", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add("Landroid/view/View;", "getForeground", "()Landroid/graphics/drawable/Drawable;", lambda a: a[0].fields.get("_fg") if a and isinstance(a[0], JObject) else None)
+
+    def _raf_read_fully(a):
+        if a and len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JArray):
+            off = int(a[2]) if len(a) > 3 else 0
+            cnt = int(a[3]) if len(a) > 3 else len(a[1].data)
+            p = a[0].fields.get("path")
+            raw = b""
+            sh_fs = getattr(stubs, "_shared_fs", None)
+            if p and sh_fs is not None:
+                ino = sh_fs.lookup(str(p))
+                if ino is not None:
+                    raw = bytes(sh_fs.read(ino))
+            pos = int(a[0].fields.get("pos", 0))
+            chunk = raw[pos:pos + cnt]
+            if len(chunk) < cnt:
+                raise DalvikException("java.io.EOFException: EOF in readFully", payload=JObject("Ljava/io/EOFException;", {"detailMessage": JString("EOF")}))
+            for idx_b, bval in enumerate(chunk):
+                a[1].data[off + idx_b] = bval
+            a[0].fields["pos"] = pos + cnt
+        return None
+    _add("Ljava/io/RandomAccessFile;", "readFully", "([B)V", _raf_read_fully)
+
+    AM = "Landroid/util/ArrayMap;"
+    _add(AM, "<init>", "()V", lambda a: stubs._coll_init(a, "map", {}))
+    _add(AM, "<init>", "(I)V", lambda a: stubs._coll_init(a, "map", {}))
+    _add(AM, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", stubs._map_put)
+    _add(AM, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", stubs._map_get)
+    def _am_remove(a):
+        if a and len(a) > 1 and isinstance(a[0], JObject):
+            k = stubs._mkey(a[1])
+            rk = a[0].fields.get("__raw_keys")
+            if isinstance(rk, dict):
+                rk.pop(k, None)
+            return a[0].fields.get("map", {}).pop(k, None)
+        return None
+    _add(AM, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", _am_remove)
+    _add(AM, "size", "()I", lambda a: len(a[0].fields.get("map", {})) if a and isinstance(a[0], JObject) else 0)
+    _add(AM, "isEmpty", "()Z", lambda a: 0 if (a and isinstance(a[0], JObject) and a[0].fields.get("map")) else 1)
+    _add(AM, "clear", "()V", lambda a: a[0].fields.get("map", {}).clear() if a and isinstance(a[0], JObject) else None)
+    _add(AM, "containsKey", "(Ljava/lang/Object;)Z", lambda a: 1 if (a and len(a) > 1 and isinstance(a[0], JObject) and stubs._mkey(a[1]) in a[0].fields.get("map", {})) else 0)
+    _add("Ljava/util/concurrent/ConcurrentHashMap;", "newKeySet", "()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;",
+         lambda a: JObject("Ljava/util/HashSet;", {"__items": []}))
+    def _chm_keys_enum(a):
+        if not (a and isinstance(a[0], JObject)):
+            return JObject("Ljava/util/Enumeration;", {"__items": [], "__idx": 0})
+        rk = a[0].fields.get("__raw_keys")
+        if isinstance(rk, dict) and rk:
+            items = list(rk.values())
+        else:
+            m = a[0].fields.get("map", {}) or {}
+            items = [JString(k) if isinstance(k, str) else k for k in m.keys()]
+        return JObject("Ljava/util/Enumeration;", {"__items": items, "__idx": 0})
+    _add("Ljava/util/concurrent/ConcurrentHashMap;", "keys", "()Ljava/util/Enumeration;", _chm_keys_enum)
+    _add("Ljava/util/concurrent/ConcurrentHashMap;", "elements", "()Ljava/util/Enumeration;",
+         lambda a: JObject("Ljava/util/Enumeration;", {
+             "__items": list((a[0].fields.get("map", {}) or {}).values()) if a and isinstance(a[0], JObject) else [],
+             "__idx": 0,
+         }))
+
+    AQS = "Ljava/util/concurrent/locks/AbstractQueuedSynchronizer;"
+    AOS = "Ljava/util/concurrent/locks/AbstractOwnableSynchronizer;"
+    _add(AOS, "<init>", "()V", lambda a: a[0] if a else None)
+    _add(AOS, "setExclusiveOwnerThread", "(Ljava/lang/Thread;)V", lambda a: a[0].fields.__setitem__("_owner_thread", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(AOS, "getExclusiveOwnerThread", "()Ljava/lang/Thread;", lambda a: a[0].fields.get("_owner_thread") if a and isinstance(a[0], JObject) else None)
+    _add(AQS, "<init>", "()V", lambda a: (a[0].fields.setdefault("_aqs_state", 0), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(AQS, "getState", "()I", lambda a: int(a[0].fields.get("_aqs_state", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(AQS, "setState", "(I)V", lambda a: a[0].fields.__setitem__("_aqs_state", int(a[1] if len(a) > 1 else 0)) if a and isinstance(a[0], JObject) else None)
+    _add(AQS, "compareAndSetState", "(II)Z", lambda a: (a[0].fields.__setitem__("_aqs_state", int(a[2])), 1)[1] if (len(a) > 2 and isinstance(a[0], JObject) and int(a[0].fields.get("_aqs_state", 0)) == int(a[1])) else 0)
+
+    def _comparable_cmp_scalar(x):
+        if x is None or isinstance(x, (int, float)):
+            return ("num", 0 if x is None else x)
+        if isinstance(x, JString):
+            return ("str", x.text or "")
+        if isinstance(x, JObject):
+            if "_bi" in x.fields:
+                return ("num", int(x.fields["_bi"]))
+            if "_dec" in x.fields:
+                return ("num", x.fields["_dec"])
+            if "__ms" in x.fields:
+                return ("num", int(x.fields["__ms"]))
+            if "__ordinal" in x.fields:
+                return ("num", int(x.fields["__ordinal"]))
+            if "value" in x.fields and isinstance(x.fields["value"], (int, float, bool)):
+                return ("num", int(x.fields["value"]) if isinstance(x.fields["value"], bool) else x.fields["value"])
+        return ("str", stubs._obj_to_str(x))
+
+    def _comparable_compare_to(a):
+        if len(a) < 2:
+            return 0
+        lhs, rhs = a[0], a[1]
+        if lhs is rhs:
+            return 0
+        if lhs is None:
+            return -1
+        if rhs is None:
+            return 1
+        kl, vl = _comparable_cmp_scalar(lhs)
+        kr, vr = _comparable_cmp_scalar(rhs)
+        if kl == kr:
+            return -1 if vl < vr else (1 if vl > vr else 0)
+        sl, sr = stubs._obj_to_str(lhs), stubs._obj_to_str(rhs)
+        return -1 if sl < sr else (1 if sl > sr else 0)
+
+    _add("Ljava/lang/Comparable;", "compareTo", "(Ljava/lang/Object;)I", _comparable_compare_to)
+
+    DFS_TXT = "Ljava/text/DateFormatSymbols;"
+    _DFS_ERAS = ("BC", "AD")
+    _DFS_MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December", "")
+    _DFS_SHORT_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "")
+    _DFS_WEEKDAYS = ("", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+    _DFS_SHORT_WEEKDAYS = ("", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+    _DFS_AMPM = ("AM", "PM")
+    _add(DFS_TXT, "<init>", "()V", lambda a: a[0] if a else None)
+    _add(DFS_TXT, "<init>", "(Ljava/util/Locale;)V", lambda a: a[0].fields.__setitem__("_locale", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(DFS_TXT, "getInstance", f"(){DFS_TXT}", lambda a: JObject(DFS_TXT, {}))
+    _add(DFS_TXT, "getInstance", f"(Ljava/util/Locale;){DFS_TXT}", lambda a: JObject(DFS_TXT, {"_locale": a[0] if a else None}))
+    _add(DFS_TXT, "getEras", "()[Ljava/lang/String;", lambda a: JArray("[Ljava/lang/String;", [JString(x) for x in _DFS_ERAS]))
+    _add(DFS_TXT, "getMonths", "()[Ljava/lang/String;", lambda a: JArray("[Ljava/lang/String;", [JString(x) for x in _DFS_MONTHS]))
+    _add(DFS_TXT, "getShortMonths", "()[Ljava/lang/String;", lambda a: JArray("[Ljava/lang/String;", [JString(x) for x in _DFS_SHORT_MONTHS]))
+    _add(DFS_TXT, "getWeekdays", "()[Ljava/lang/String;", lambda a: JArray("[Ljava/lang/String;", [JString(x) for x in _DFS_WEEKDAYS]))
+    _add(DFS_TXT, "getShortWeekdays", "()[Ljava/lang/String;", lambda a: JArray("[Ljava/lang/String;", [JString(x) for x in _DFS_SHORT_WEEKDAYS]))
+    _add(DFS_TXT, "getAmPmStrings", "()[Ljava/lang/String;", lambda a: JArray("[Ljava/lang/String;", [JString(x) for x in _DFS_AMPM]))
+
+    _add("Ljava/io/RandomAccessFile;", "readFully", "([BII)V", _raf_read_fully)
+
+
+def _install_audit_env_stubs(stubs, _add, R, RB) -> None:
+    """Ergaenzt fehlende generische AOSP-/JDK-/Dalvik-Umgebungsstubs aus dem 12-App-Audit."""
+
+    # --- 1. android.content.UriMatcher & Context-Speicherpfade ---
+    UM = "Landroid/content/UriMatcher;"
+
+    def _um_init(a):
+        if a and isinstance(a[0], JObject):
+            no_match = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+            a[0].fields["_no_match"] = no_match
+            a[0].fields["_rules"] = []
+        return a[0] if a else None
+
+    def _um_add(a):
+        if len(a) >= 4 and isinstance(a[0], JObject):
+            auth = _str_or_empty(a[1])
+            path = _str_or_empty(a[2]).lstrip("/")
+            code = int(a[3]) if isinstance(a[3], int) else -1
+            a[0].fields.setdefault("_rules", []).append((auth, path, code))
+        return None
+
+    def _um_match(a):
+        if len(a) < 2 or not isinstance(a[0], JObject):
+            return -1
+        no_match = int(a[0].fields.get("_no_match", -1))
+        uri_str = _str_or_empty(a[1])
+        if not uri_str:
+            return no_match
+        from urllib.parse import urlparse as _uparse
+        parsed = _uparse(uri_str)
+        u_auth = parsed.netloc or ""
+        u_segs = [s for s in (parsed.path or "").split("/") if s]
+        for r_auth, r_path, code in a[0].fields.get("_rules", ()):
+            if r_auth != u_auth:
+                continue
+            r_segs = [s for s in r_path.split("/") if s]
+            if len(r_segs) != len(u_segs):
+                continue
+            matched = True
+            for rs, us in zip(r_segs, u_segs):
+                if rs == "*":
+                    continue
+                if rs == "#":
+                    if not us.isdigit():
+                        matched = False
+                        break
+                elif rs != us:
+                    matched = False
+                    break
+            if matched:
+                return code
+        return no_match
+
+    _add(UM, "<init>", "(I)V", _um_init)
+    _add(UM, "addURI", "(Ljava/lang/String;Ljava/lang/String;I)V", _um_add)
+    _add(UM, "match", "(Landroid/net/Uri;)I", _um_match)
+
+    def _pkg_data_root() -> str:
+        app_info = getattr(stubs, "_app_info", None) or {}
+        pkg = app_info.get("packageName") or "com.app"
+        return f"/data/data/{pkg}"
+
+    _add(
+        "Landroid/content/Context;",
+        "getDatabasePath",
+        "(Ljava/lang/String;)Ljava/io/File;",
+        lambda a: JObject(
+            "Ljava/io/File;",
+            {"path": f"{_pkg_data_root()}/databases/{_str_or_empty(a[1] if len(a) > 1 else 'db') or 'db'}"},
+        ),
+    )
+    _add(
+        "Landroid/content/Context;",
+        "getDir",
+        "(Ljava/lang/String;I)Ljava/io/File;",
+        lambda a: (
+            lambda d: (
+                _vfs_mkdirs(stubs, d, parents=True),
+                JObject("Ljava/io/File;", {"path": d}),
+            )[1]
+        )(f"{_pkg_data_root()}/app_{_str_or_empty(a[1] if len(a) > 1 else 'd') or 'd'}"),
+    )
+
+    # --- 2. PackageManager / ApplicationInfo / Activity / JobScheduler / Observable ---
+    def _app_info_label(a):
+        if a and isinstance(a[0], JObject):
+            f = a[0].fields
+            for k in ("nonLocalizedLabel", "name", "packageName"):
+                v = f.get(k)
+                if v:
+                    return v if isinstance(v, JString) else JString(str(v))
+        return JString("App")
+
+    _add("Landroid/content/pm/ApplicationInfo;", "loadLabel", "(Landroid/content/pm/PackageManager;)Ljava/lang/CharSequence;", _app_info_label)
+    _add("Landroid/content/pm/PackageManager;", "queryBroadcastReceivers", "(Landroid/content/Intent;I)Ljava/util/List;",
+         lambda a: JObject("Ljava/util/ArrayList;", {"__items": []}))
+    _add("Landroid/content/pm/PackageManager;", "queryBroadcastReceivers",
+         "(Landroid/content/Intent;Landroid/content/pm/PackageManager$ResolveInfoFlags;)Ljava/util/List;",
+         lambda a: JObject("Ljava/util/ArrayList;", {"__items": []}))
+    _add("Landroid/app/ActivityManager;", "isRunningInUserTestHarness", "()Z", lambda a: 0)
+    _add("Landroid/app/Activity;", "overrideActivityTransition", "(III)V", lambda a: None)
+    _add("Landroid/app/Activity;", "overrideActivityTransition", "(IIII)V", lambda a: None)
+    _add("Landroid/app/job/JobScheduler;", "forNamespace", "(Ljava/lang/String;)Landroid/app/job/JobScheduler;",
+         lambda a: JObject("Landroid/app/job/JobScheduler;", {"_namespace": _str_or_empty(a[1] if len(a) > 1 else "")}))
+
+    DB_OBS = "Landroid/database/Observable;"
+    _add(DB_OBS, "<init>", "()V", lambda a: a[0].fields.setdefault("mObservers", []) if a and isinstance(a[0], JObject) else None)
+    _add(DB_OBS, "registerObserver", "(Ljava/lang/Object;)V",
+         lambda a: a[0].fields.setdefault("mObservers", []).append(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] not in a[0].fields.setdefault("mObservers", []) else None)
+    _add(DB_OBS, "unregisterObserver", "(Ljava/lang/Object;)V",
+         lambda a: a[0].fields.get("mObservers", []).remove(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] in a[0].fields.get("mObservers", []) else None)
+    _add(DB_OBS, "unregisterAll", "()V", lambda a: a[0].fields.setdefault("mObservers", []).clear() if a and isinstance(a[0], JObject) else None)
+
+    # --- 3. WifiManager Locks, PowerManager$WakeLock, Telephony, OS & StatFs ---
+    WM = "Landroid/net/wifi/WifiManager;"
+    WM_ML = "Landroid/net/wifi/WifiManager$MulticastLock;"
+    WM_WL = "Landroid/net/wifi/WifiManager$WifiLock;"
+    _add(WM, "createMulticastLock", f"(Ljava/lang/String;){WM_ML}",
+         lambda a: JObject(WM_ML, {"_tag": _str_or_empty(a[1] if len(a) > 1 else ""), "_held": 0, "_ref_cnt": 1}))
+    _add(WM, "createWifiLock", f"(ILjava/lang/String;){WM_WL}",
+         lambda a: JObject(WM_WL, {"_tag": _str_or_empty(a[2] if len(a) > 2 else ""), "_held": 0, "_ref_cnt": 1}))
+    _add(WM, "createWifiLock", f"(Ljava/lang/String;){WM_WL}",
+         lambda a: JObject(WM_WL, {"_tag": _str_or_empty(a[1] if len(a) > 1 else ""), "_held": 0, "_ref_cnt": 1}))
+    _add(WM, "is5GHzBandSupported", "()Z", lambda a: 1)
+    _add("Landroid/net/wifi/WifiInfo;", "getFrequency", "()I", lambda a: 5180)
+    for _lc in (WM_ML, WM_WL, "Landroid/os/PowerManager$WakeLock;"):
+        _add(_lc, "acquire", "()V", lambda a: a[0].fields.__setitem__("_held", 1) if a and isinstance(a[0], JObject) else None)
+        _add(_lc, "acquire", "(J)V", lambda a: a[0].fields.__setitem__("_held", 1) if a and isinstance(a[0], JObject) else None)
+        _add(_lc, "release", "()V", lambda a: a[0].fields.__setitem__("_held", 0) if a and isinstance(a[0], JObject) else None)
+        _add(_lc, "release", "(I)V", lambda a: a[0].fields.__setitem__("_held", 0) if a and isinstance(a[0], JObject) else None)
+        _add(_lc, "isHeld", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_held")) else 0)
+        _add(_lc, "setReferenceCounted", "(Z)V",
+             lambda a: a[0].fields.__setitem__("_ref_cnt", 1 if (len(a) > 1 and a[1]) else 0) if a and isinstance(a[0], JObject) else None)
+        _add(_lc, "setWorkSource", "(Landroid/os/WorkSource;)V", lambda a: None)
+
+    _add("Landroid/os/Environment;", "getExternalStorageState", "()Ljava/lang/String;", lambda a: JString("mounted"))
+    _add("Landroid/os/Environment;", "getExternalStorageState", "(Ljava/io/File;)Ljava/lang/String;", lambda a: JString("mounted"))
+    _add("Landroid/os/Environment;", "getRootDirectory", "()Ljava/io/File;", lambda a: JObject("Ljava/io/File;", {"path": "/system"}))
+
+    def _sys_clock_sleep(a):
+        ms = max(0, min(60_000, int(a[0]) if a and isinstance(a[0], int) else 0))
+        if hasattr(stubs, "_clock_ms"):
+            stubs._clock_ms = int(getattr(stubs, "_clock_ms", 0) or 0) + ms
+        return None
+
+    _add("Landroid/os/SystemClock;", "sleep", "(J)V", _sys_clock_sleep)
+    _add("Landroid/os/HandlerThread;", "isAlive", "()Z",
+         lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_started", True)) else 0)
+    _add("Landroid/os/Message;", "setTarget", "(Landroid/os/Handler;)V",
+         lambda a: a[0].fields.__setitem__("target", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add("Landroid/os/Message;", "getTarget", "()Landroid/os/Handler;",
+         lambda a: a[0].fields.get("target") if a and isinstance(a[0], JObject) else None)
+    _add("Landroid/os/StrictMode;", "noteSlowCall", "(Ljava/lang/String;)V", lambda a: None)
+
+    SFS = "Landroid/os/StatFs;"
+    _SFS_BLK_SZ = 4096
+    _SFS_BLK_TOT = 16 * 1024 * 1024
+    _SFS_BLK_AVAIL = 8 * 1024 * 1024
+    _add(SFS, "<init>", "(Ljava/lang/String;)V",
+         lambda a: a[0].fields.update({"_path": _str_or_empty(a[1] if len(a) > 1 else "/")}) if a and isinstance(a[0], JObject) else None)
+    _add(SFS, "restat", "(Ljava/lang/String;)V",
+         lambda a: a[0].fields.update({"_path": _str_or_empty(a[1] if len(a) > 1 else "/")}) if a and isinstance(a[0], JObject) else None)
+    _add(SFS, "getBlockSizeLong", "()J", lambda a: _SFS_BLK_SZ)
+    _add(SFS, "getBlockSize", "()I", lambda a: _SFS_BLK_SZ)
+    _add(SFS, "getBlockCountLong", "()J", lambda a: _SFS_BLK_TOT)
+    _add(SFS, "getBlockCount", "()I", lambda a: _SFS_BLK_TOT)
+    _add(SFS, "getAvailableBlocksLong", "()J", lambda a: _SFS_BLK_AVAIL)
+    _add(SFS, "getFreeBlocksLong", "()J", lambda a: _SFS_BLK_AVAIL)
+    _add(SFS, "getAvailableBytes", "()J", lambda a: _SFS_BLK_AVAIL * _SFS_BLK_SZ)
+    _add(SFS, "getFreeBytes", "()J", lambda a: _SFS_BLK_AVAIL * _SFS_BLK_SZ)
+    _add(SFS, "getTotalBytes", "()J", lambda a: _SFS_BLK_TOT * _SFS_BLK_SZ)
+
+    for _at_m, _at_s in (
+        ("onPreExecute", "()V"),
+        ("onPostExecute", "(Ljava/lang/Object;)V"),
+        ("onProgressUpdate", "([Ljava/lang/Object;)V"),
+        ("onCancelled", "()V"),
+        ("onCancelled", "(Ljava/lang/Object;)V"),
+    ):
+        _add("Landroid/os/AsyncTask;", _at_m, _at_s, lambda a: None)
+
+    TM = "Landroid/telephony/TelephonyManager;"
+    _add(TM, "getNetworkOperatorName", "()Ljava/lang/String;", lambda a: JString("Android"))
+    _add(TM, "getSimOperatorName", "()Ljava/lang/String;", lambda a: JString("Android"))
+    _add(TM, "getNetworkOperator", "()Ljava/lang/String;", lambda a: JString("310260"))
+    _add(TM, "getSimOperator", "()Ljava/lang/String;", lambda a: JString("310260"))
+
+    # --- 4. java.lang.*, Security, Process, Charset, NumberFormat, Properties, Observable ---
+    _add("Ljava/lang/System;", "getSecurityManager", "()Ljava/lang/SecurityManager;", lambda a: None)
+    _add("Ljava/lang/System;", "exit", "(I)V",
+         lambda a: setattr(stubs, "_last_exit_code", int(a[0]) if a and isinstance(a[0], int) else 0))
+
+    TG = "Ljava/lang/ThreadGroup;"
+    _add("Ljava/lang/Thread;", "getThreadGroup", f"(){TG}",
+         lambda a: a[0].fields.setdefault("_tg", JObject(TG, {"name": "main"})) if a and isinstance(a[0], JObject) else JObject(TG, {"name": "main"}))
+    _add(TG, "getName", "()Ljava/lang/String;", lambda a: JString(str(a[0].fields.get("name", "main"))) if a and isinstance(a[0], JObject) else JString("main"))
+    _add(TG, "getParent", f"(){TG}", lambda a: None)
+    _add(TG, "activeCount", "()I", lambda a: 1)
+    _add(TG, "enumerate", "([Ljava/lang/Thread;)I", lambda a: 0)
+    _add(TG, "isDaemon", "()Z", lambda a: 0)
+
+    PD = "Ljava/security/ProtectionDomain;"
+    CSRC = "Ljava/security/CodeSource;"
+    _add("Ljava/lang/Class;", "getProtectionDomain", f"(){PD}",
+         lambda a: JObject(PD, {"_cls": a[0] if a else None}))
+    _add(PD, "getCodeSource", f"(){CSRC}", lambda a: JObject(CSRC, {}))
+    _add(CSRC, "getLocation", "()Ljava/net/URL;", lambda a: None)
+
+    PROC = "Ljava/lang/Process;"
+
+    def _rt_exec(a):
+        raw_cmd = a[1] if len(a) > 1 else (a[0] if a else "")
+        if isinstance(raw_cmd, JArray):
+            cmd_parts = [_str_or_empty(x) for x in raw_cmd.data]
+            cmd_str = " ".join(cmd_parts)
+        else:
+            cmd_str = _str_or_empty(raw_cmd)
+            cmd_parts = cmd_str.split()
+        first = posixpath.basename(cmd_parts[0]) if cmd_parts else ""
+        # Root-/Probing-Befehle (su/which) nicht auf dem Host ausfuehren, deterministisch Code 1 liefern.
+        exit_code = 1 if first in ("su", "which") else 0
+        return JObject(PROC, {
+            "_cmd": cmd_str,
+            "_exit": exit_code,
+            "_alive": 0,
+            "_out": JObject("Ljava/io/ByteArrayInputStream;", {"buf": b"", "pos": 0, "mark": 0}),
+            "_err": JObject("Ljava/io/ByteArrayInputStream;", {"buf": b"", "pos": 0, "mark": 0}),
+            "_in": JObject("Ljava/io/ByteArrayOutputStream;", {"buf": bytearray()}),
+        })
+
+    for _esig in (
+        f"(Ljava/lang/String;){PROC}",
+        f"([Ljava/lang/String;){PROC}",
+        f"(Ljava/lang/String;[Ljava/lang/String;){PROC}",
+        f"([Ljava/lang/String;[Ljava/lang/String;){PROC}",
+        f"(Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;){PROC}",
+        f"([Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;){PROC}",
+    ):
+        _add("Ljava/lang/Runtime;", "exec", _esig, _rt_exec)
+    _add(PROC, "waitFor", "()I", lambda a: int(a[0].fields.get("_exit", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(PROC, "waitFor", "(JLjava/util/concurrent/TimeUnit;)Z", lambda a: 1)
+    _add(PROC, "exitValue", "()I", lambda a: int(a[0].fields.get("_exit", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(PROC, "getInputStream", "()Ljava/io/InputStream;",
+         lambda a: a[0].fields.setdefault("_out", JObject("Ljava/io/ByteArrayInputStream;", {"buf": b"", "pos": 0})) if a and isinstance(a[0], JObject) else JObject("Ljava/io/ByteArrayInputStream;", {"buf": b"", "pos": 0}))
+    _add(PROC, "getErrorStream", "()Ljava/io/InputStream;",
+         lambda a: a[0].fields.setdefault("_err", JObject("Ljava/io/ByteArrayInputStream;", {"buf": b"", "pos": 0})) if a and isinstance(a[0], JObject) else JObject("Ljava/io/ByteArrayInputStream;", {"buf": b"", "pos": 0}))
+    _add(PROC, "getOutputStream", "()Ljava/io/OutputStream;",
+         lambda a: a[0].fields.setdefault("_in", JObject("Ljava/io/ByteArrayOutputStream;", {"buf": bytearray()})) if a and isinstance(a[0], JObject) else JObject("Ljava/io/ByteArrayOutputStream;", {"buf": bytearray()}))
+    _add(PROC, "destroy", "()V", lambda a: a[0].fields.__setitem__("_alive", 0) if a and isinstance(a[0], JObject) else None)
+    _add(PROC, "destroyForcibly", f"(){PROC}", lambda a: a[0] if a else None)
+    _add(PROC, "isAlive", "()Z", lambda a: int(a[0].fields.get("_alive", 0)) if a and isinstance(a[0], JObject) else 0)
+
+    def _cs_decode(a):
+        cs_name = "utf-8"
+        if a and isinstance(a[0], JObject):
+            cs_name = str(a[0].fields.get("name") or a[0].fields.get("_name") or a[0].fields.get("text") or "utf-8")
+        bb = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        if bb is not None:
+            ba = bb_buf(bb)
+            p = bb_pos(bb)
+            lim = min(bb_limit(bb), len(ba))
+            raw = bytes(ba[p:lim]) if p < lim else b""
+            bb_set_pos(bb, max(p, lim))
+        else:
+            raw = b""
+        try:
+            decoded = raw.decode(cs_name, errors="replace")
+        except Exception:
+            decoded = raw.decode("utf-8", errors="replace")
+        chars = [ord(c) for c in decoded]
+        return JObject("Ljava/nio/CharBuffer;", {"_chars": chars, "pos": 0, "limit": len(chars), "cap": len(chars)})
+
+    CB = "Ljava/nio/CharBuffer;"
+    _add("Ljava/nio/charset/Charset;", "decode", f"(Ljava/nio/ByteBuffer;){CB}", _cs_decode)
+    _add(CB, "toString", "()Ljava/lang/String;",
+         lambda a: JString("".join(chr(int(c) & 0xFFFF) for c in (a[0].fields.get("_chars") or ())[int(a[0].fields.get("pos", 0)):int(a[0].fields.get("limit", len(a[0].fields.get("_chars") or ())))])) if a and isinstance(a[0], JObject) else JString(""))
+    _add(CB, "length", "()I", lambda a: max(0, int(a[0].fields.get("limit", len(a[0].fields.get("_chars") or ()))) - int(a[0].fields.get("pos", 0))) if a and isinstance(a[0], JObject) else 0)
+    _add(CB, "charAt", "(I)C", lambda a: (lambda cs, p, i: int(cs[p + i]) if 0 <= p + i < len(cs) else 0)(a[0].fields.get("_chars") or (), int(a[0].fields.get("pos", 0)), int(a[1]) if len(a) > 1 else 0) if a and isinstance(a[0], JObject) else 0)
+    _add(CB, "remaining", "()I", lambda a: max(0, int(a[0].fields.get("limit", len(a[0].fields.get("_chars") or ()))) - int(a[0].fields.get("pos", 0))) if a and isinstance(a[0], JObject) else 0)
+    _add(CB, "hasRemaining", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and int(a[0].fields.get("pos", 0)) < int(a[0].fields.get("limit", len(a[0].fields.get("_chars") or ())))) else 0)
+
+    NF = "Ljava/text/NumberFormat;"
+    _add(NF, "getPercentInstance", f"(){NF}", lambda a: JObject(NF, {"_kind": "percent"}))
+    _add(NF, "getPercentInstance", f"(Ljava/util/Locale;){NF}", lambda a: JObject(NF, {"_kind": "percent"}))
+    _add(NF, "getNumberInstance", f"(){NF}", lambda a: JObject(NF, {"_kind": "number"}))
+    _add(NF, "getNumberInstance", f"(Ljava/util/Locale;){NF}", lambda a: JObject(NF, {"_kind": "number"}))
+    _add(NF, "getIntegerInstance", f"(){NF}", lambda a: JObject(NF, {"_kind": "integer"}))
+    _add(NF, "getIntegerInstance", f"(Ljava/util/Locale;){NF}", lambda a: JObject(NF, {"_kind": "integer"}))
+    _add(NF, "format", "(D)Ljava/lang/String;",
+         lambda a: (lambda kind, val: JString(f"{round(val * 100)}%") if kind == "percent" else (JString(str(int(round(val)))) if kind == "integer" else JString(f"{val:g}")))(
+             a[0].fields.get("_kind", "") if a and isinstance(a[0], JObject) else "",
+             _as_f64(a[1] if len(a) > 1 else 0.0),
+         ))
+
+    def _fmt_format_obj(a):
+        kind = a[0].fields.get("_kind", "") if a and isinstance(a[0], JObject) else ""
+        obj = a[1] if len(a) > 1 else None
+        if isinstance(obj, JString):
+            return obj
+        if isinstance(obj, JObject):
+            if "value" in obj.fields:
+                obj = obj.fields["value"]
+            elif "val" in obj.fields:
+                obj = obj.fields["val"]
+            elif "__ms" in obj.fields:
+                obj = obj.fields["__ms"]
+            else:
+                return JString(str(obj.fields.get("$text", obj.fields.get("text", "0"))))
+        if isinstance(obj, bool):
+            obj = int(obj)
+        if isinstance(obj, (int, float)):
+            if kind == "percent":
+                return JString(f"{round(float(obj) * 100)}%")
+            if kind == "integer":
+                return JString(str(int(round(float(obj)))))
+            return JString(f"{obj:g}" if isinstance(obj, float) else str(int(obj)))
+        return JString("" if obj is None else str(obj))
+
+    _add("Ljava/text/Format;", "format", "(Ljava/lang/Object;)Ljava/lang/String;", _fmt_format_obj)
+    _add(NF, "format", "(Ljava/lang/Object;)Ljava/lang/String;", _fmt_format_obj)
+
+    SE = "Landroid/os/ext/SdkExtensions;"
+    _add(SE, "getExtensionVersion", "(I)I", lambda a: 10)
+    _add(SE, "getAllExtensionVersions", "()Ljava/util/Map;", lambda a: JObject("Ljava/util/HashMap;", {"map": {}}))
+
+    def _props_dict(obj) -> dict:
+        if not isinstance(obj, JObject):
+            return {}
+        m = obj.fields.get("map")
+        if isinstance(m, dict):
+            return m
+        p = obj.fields.get("_props")
+        if isinstance(p, dict):
+            return p
+        return obj.fields.setdefault("map", {})
+
+    PR = "Ljava/util/Properties;"
+    _add(PR, "containsKey", "(Ljava/lang/Object;)Z",
+         lambda a: 1 if (len(a) > 1 and isinstance(a[0], JObject) and (stubs._mkey(a[1]) in _props_dict(a[0]) or _str_or_empty(a[1]) in _props_dict(a[0]))) else 0)
+    _add(PR, "containsValue", "(Ljava/lang/Object;)Z",
+         lambda a: 1 if (len(a) > 1 and isinstance(a[0], JObject) and any(stubs._eq_el(v, a[1]) for v in _props_dict(a[0]).values())) else 0)
+    _add(PR, "size", "()I", lambda a: len(_props_dict(a[0])) if a and isinstance(a[0], JObject) else 0)
+    _add(PR, "isEmpty", "()Z", lambda a: 0 if (a and isinstance(a[0], JObject) and _props_dict(a[0])) else 1)
+    _add(PR, "stringPropertyNames", "()Ljava/util/Set;",
+         lambda a: JObject("Ljava/util/HashSet;", {"__items": [JString(str(k)) for k in _props_dict(a[0]).keys()]}) if a and isinstance(a[0], JObject) else JObject("Ljava/util/HashSet;", {"__items": []}))
+
+    J_OBS = "Ljava/util/Observable;"
+    _add(J_OBS, "<init>", "()V", lambda a: a[0].fields.update({"_observers": [], "_changed": False}) if a and isinstance(a[0], JObject) else None)
+    _add(J_OBS, "addObserver", "(Ljava/util/Observer;)V",
+         lambda a: a[0].fields.setdefault("_observers", []).append(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] is not None and a[1] not in a[0].fields.setdefault("_observers", []) else None)
+    _add(J_OBS, "deleteObserver", "(Ljava/util/Observer;)V",
+         lambda a: a[0].fields.get("_observers", []).remove(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] in a[0].fields.get("_observers", []) else None)
+    _add(J_OBS, "deleteObservers", "()V", lambda a: a[0].fields.setdefault("_observers", []).clear() if a and isinstance(a[0], JObject) else None)
+    _add(J_OBS, "setChanged", "()V", lambda a: a[0].fields.__setitem__("_changed", True) if a and isinstance(a[0], JObject) else None)
+    _add(J_OBS, "clearChanged", "()V", lambda a: a[0].fields.__setitem__("_changed", False) if a and isinstance(a[0], JObject) else None)
+    _add(J_OBS, "hasChanged", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_changed")) else 0)
+    _add(J_OBS, "countObservers", "()I", lambda a: len(a[0].fields.get("_observers", ())) if a and isinstance(a[0], JObject) else 0)
+
+    def _obs_notify(a):
+        if not (a and isinstance(a[0], JObject)):
+            return None
+        if not a[0].fields.get("_changed"):
+            return None
+        a[0].fields["_changed"] = False
+        arg = a[1] if len(a) > 1 else None
+        vm = getattr(stubs, "vm", None)
+        for obs in list(a[0].fields.get("_observers", ())):
+            if isinstance(obs, JObject) and vm is not None:
+                try:
+                    vm.invoke_virtual(obs, "update", "(Ljava/util/Observable;Ljava/lang/Object;)V", (obs, a[0], arg))
+                except Exception:
+                    pass
+        return None
+
+    _add(J_OBS, "notifyObservers", "()V", _obs_notify)
+    _add(J_OBS, "notifyObservers", "(Ljava/lang/Object;)V", _obs_notify)
+
+    def _chm_compute_if_absent(a):
+        if len(a) < 3 or not isinstance(a[0], JObject):
+            return None
+        m = a[0].fields.setdefault("map", {})
+        rk = a[0].fields.setdefault("__raw_keys", {})
+        key = a[1]
+        mk = stubs._mkey(key)
+        if mk in m:
+            return m[mk]
+        fn = a[2]
+        vm = getattr(stubs, "vm", None)
+        val = None
+        if isinstance(fn, JObject) and vm is not None:
+            val = vm.invoke_virtual(fn, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (fn, key))
+        if val is not None:
+            m[mk] = val
+            rk[mk] = key
+        return val
+
+    _add("Ljava/util/concurrent/ConcurrentHashMap;", "computeIfAbsent",
+         "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", _chm_compute_if_absent)
+    _add("Ljava/util/concurrent/ScheduledThreadPoolExecutor;", "purge", "()V", lambda a: None)
+    _add("Ljava/util/concurrent/ThreadPoolExecutor;", "purge", "()V", lambda a: None)
+
+    JLOG = "Ljava/util/logging/Logger;"
+    _add(JLOG, "setUseParentHandlers", "(Z)V",
+         lambda a: a[0].fields.__setitem__("_use_parent", bool(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(JLOG, "getUseParentHandlers", "()Z",
+         lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_use_parent", True)) else 0)
+    _add(JLOG, "getHandlers", "()[Ljava/util/logging/Handler;",
+         lambda a: JArray("[Ljava/util/logging/Handler;", list(a[0].fields.get("_handlers", ()))) if a and isinstance(a[0], JObject) else JArray("[Ljava/util/logging/Handler;", []))
+    _add(JLOG, "addHandler", "(Ljava/util/logging/Handler;)V",
+         lambda a: a[0].fields.setdefault("_handlers", []).append(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] is not None else None)
+    _add(JLOG, "removeHandler", "(Ljava/util/logging/Handler;)V",
+         lambda a: a[0].fields.get("_handlers", []).remove(a[1]) if len(a) > 1 and isinstance(a[0], JObject) and a[1] in a[0].fields.get("_handlers", []) else None)
+
+    ZPV = "Ldalvik/system/ZipPathValidator;"
+    _add(ZPV, "clearCallback", "()V", lambda a: setattr(stubs, "_zip_path_cb", None))
+    _add(ZPV, "setCallback", "(Ldalvik/system/ZipPathValidator$Callback;)V",
+         lambda a: setattr(stubs, "_zip_path_cb", a[0] if a else None))
+    _add(ZPV, "isClear", "()Z", lambda a: 1 if getattr(stubs, "_zip_path_cb", None) is None else 0)
+
+    # --- 5. java.io.RandomAccessFile, DataOutput / DataOutputStream, FileWriter ---
+    def _raf_backing(obj) -> bytearray:
+        mem = obj.fields.get("_mem")
+        if isinstance(mem, bytearray):
+            return mem
+        p = _norm_path(obj.fields.get("path", ""))
+        raw = _vfs_read_bytes(stubs, p) if p else None
+        ba = bytearray(raw or b"")
+        obj.fields["_mem"] = ba
+        return ba
+
+    def _raf_read_fmt(a, fmt: str, size: int):
+        if not (a and isinstance(a[0], JObject)):
+            _raise_exc("Ljava/io/EOFException;", "null RandomAccessFile")
+        ba = _raf_backing(a[0])
+        pos = max(0, int(a[0].fields.get("pos", 0)))
+        chunk = bytes(ba[pos:pos + size])
+        if len(chunk) < size:
+            _raise_exc("Ljava/io/EOFException;", "EOF in RandomAccessFile")
+        a[0].fields["pos"] = pos + size
+        return struct.unpack(fmt, chunk)[0]
+
+    def _raf_write_bytes(a, raw: bytes):
+        if not (a and isinstance(a[0], JObject)):
+            return None
+        ba = _raf_backing(a[0])
+        pos = max(0, int(a[0].fields.get("pos", 0)))
+        end = pos + len(raw)
+        if end > len(ba):
+            ba.extend(b"\x00" * (end - len(ba)))
+        ba[pos:end] = raw
+        a[0].fields["pos"] = end
+        p = _norm_path(a[0].fields.get("path", ""))
+        if p:
+            _vfs_write_bytes(stubs, p, bytes(ba))
+        return None
+
+    RAF = "Ljava/io/RandomAccessFile;"
+    _add(RAF, "readByte", "()B", lambda a: _raf_read_fmt(a, ">b", 1))
+    _add(RAF, "readUnsignedByte", "()I", lambda a: _raf_read_fmt(a, ">B", 1))
+    _add(RAF, "readShort", "()S", lambda a: _raf_read_fmt(a, ">h", 2))
+    _add(RAF, "readInt", "()I", lambda a: _raf_read_fmt(a, ">i", 4))
+    _add(RAF, "readLong", "()J", lambda a: _raf_read_fmt(a, ">q", 8))
+    _add(RAF, "writeByte", "(I)V", lambda a: _raf_write_bytes(a, struct.pack(">B", int(a[1] if len(a) > 1 else 0) & 0xFF)))
+    _add(RAF, "writeShort", "(I)V", lambda a: _raf_write_bytes(a, struct.pack(">H", int(a[1] if len(a) > 1 else 0) & 0xFFFF)))
+    _add(RAF, "writeInt", "(I)V", lambda a: _raf_write_bytes(a, struct.pack(">I", int(a[1] if len(a) > 1 else 0) & 0xFFFFFFFF)))
+    _add(RAF, "writeLong", "(J)V", lambda a: _raf_write_bytes(a, struct.pack(">Q", int(a[1] if len(a) > 1 else 0) & 0xFFFFFFFFFFFFFFFF)))
+
+    def _dout_write_raw(a, raw: bytes):
+        if not (a and isinstance(a[0], JObject)):
+            return None
+        o = a[0]
+        if o.cls == RAF:
+            return _raf_write_bytes(a, raw)
+        inner = o.fields.get("out")
+        if isinstance(inner, JObject) and inner is not o:
+            _write_stream_bytes(stubs, inner, raw)
+            return None
+        ba = o.fields.get("buf")
+        if not isinstance(ba, bytearray):
+            ba = bytearray(_bytes_from(ba))
+            o.fields["buf"] = ba
+        ba.extend(raw)
+        o.fields["_buf"] = ba
+        p = _norm_path(o.fields.get("path", ""))
+        if p:
+            _vfs_write_bytes(stubs, p, bytes(ba))
+        return None
+
+    for _doc in ("Ljava/io/DataOutput;", "Ljava/io/DataOutputStream;"):
+        _add(_doc, "writeByte", "(I)V", lambda a: _dout_write_raw(a, struct.pack(">B", int(a[1] if len(a) > 1 else 0) & 0xFF)))
+        _add(_doc, "writeShort", "(I)V", lambda a: _dout_write_raw(a, struct.pack(">H", int(a[1] if len(a) > 1 else 0) & 0xFFFF)))
+        _add(_doc, "writeInt", "(I)V", lambda a: _dout_write_raw(a, struct.pack(">I", int(a[1] if len(a) > 1 else 0) & 0xFFFFFFFF)))
+        _add(_doc, "writeLong", "(J)V", lambda a: _dout_write_raw(a, struct.pack(">Q", int(a[1] if len(a) > 1 else 0) & 0xFFFFFFFFFFFFFFFF)))
+        _add(_doc, "writeBoolean", "(Z)V", lambda a: _dout_write_raw(a, b"\x01" if (len(a) > 1 and a[1]) else b"\x00"))
+        _add(_doc, "write", "([B)V", lambda a: _dout_write_raw(a, _bytes_from(a[1] if len(a) > 1 else b"")))
+        _add(_doc, "write", "([BII)V",
+             lambda a: (lambda b, o, n: _dout_write_raw(a, b[o:o + n]))(
+                 _bytes_from(a[1] if len(a) > 1 else b""),
+                 max(0, int(a[2])) if len(a) > 2 else 0,
+                 max(0, int(a[3])) if len(a) > 3 else 0,
+             ))
+        _add(_doc, "writeUTF", "(Ljava/lang/String;)V",
+             lambda a: (lambda enc: _dout_write_raw(a, struct.pack(">H", len(enc) & 0xFFFF) + enc))(
+                 _str_or_empty(a[1] if len(a) > 1 else "").encode("utf-8", errors="replace")
+             ))
+
+    FW = "Ljava/io/FileWriter;"
+
+    def _fw_init(a):
+        if not (a and isinstance(a[0], JObject)):
+            return None
+        src = a[1] if len(a) > 1 else None
+        p = _norm_path(src.fields.get("path", "") if isinstance(src, JObject) else (_txt(src) or ""))
+        append = bool(a[2]) if len(a) > 2 and isinstance(a[2], (bool, int)) else False
+        init_bytes = (_vfs_read_bytes(stubs, p) or b"") if (append and p) else b""
+        a[0].fields["path"] = p
+        a[0].fields["buf"] = bytearray(init_bytes)
+        if p and not append:
+            _vfs_write_bytes(stubs, p, b"")
+        return None
+
+    def _fw_flush(a):
+        if a and isinstance(a[0], JObject):
+            p = _norm_path(a[0].fields.get("path", ""))
+            ba = a[0].fields.get("buf")
+            if p and isinstance(ba, (bytearray, bytes)):
+                _vfs_write_bytes(stubs, p, bytes(ba))
+        return None
+
+    def _fw_write_text(a, txt: str):
+        if a and isinstance(a[0], JObject):
+            ba = a[0].fields.setdefault("buf", bytearray())
+            ba.extend(txt.encode("utf-8", errors="replace"))
+            _fw_flush(a)
+        return None
+
+    _add(FW, "<init>", "(Ljava/io/File;)V", _fw_init)
+    _add(FW, "<init>", "(Ljava/io/File;Z)V", _fw_init)
+    _add(FW, "<init>", "(Ljava/lang/String;)V", _fw_init)
+    _add(FW, "<init>", "(Ljava/lang/String;Z)V", _fw_init)
+    _add(FW, "write", "(Ljava/lang/String;)V", lambda a: _fw_write_text(a, _str_or_empty(a[1] if len(a) > 1 else "")))
+    _add(FW, "write", "(Ljava/lang/String;II)V",
+         lambda a: (lambda s, o, n: _fw_write_text(a, s[o:o + n]))(
+             _str_or_empty(a[1] if len(a) > 1 else ""),
+             max(0, int(a[2])) if len(a) > 2 else 0,
+             max(0, int(a[3])) if len(a) > 3 else 0,
+         ))
+    _add(FW, "write", "([CII)V",
+         lambda a: (lambda arr, o, n: _fw_write_text(
+             a, "".join(chr(int(c) & 0xFFFF) for c in (arr.data[o:o + n] if isinstance(arr, JArray) else ()))
+         ))(a[1] if len(a) > 1 else None, max(0, int(a[2])) if len(a) > 2 else 0, max(0, int(a[3])) if len(a) > 3 else 0))
+    _add(FW, "write", "(I)V", lambda a: _fw_write_text(a, chr(int(a[1] if len(a) > 1 else 0) & 0xFFFF)))
+    _add(FW, "flush", "()V", _fw_flush)
+    _add(FW, "close", "()V", _fw_flush)
+
+    # --- 6. Tiefere JDK- & AOSP-Umgebungsstubs (Character, Comparator, Timer, XML DOM...) ---
+    def _is_java_id_start(cp: int) -> bool:
+        if cp < 0 or cp > 0x10FFFF:
+            return False
+        if 0x41 <= cp <= 0x5A or 0x61 <= cp <= 0x7A or cp in (0x24, 0x5F):
+            return True
+        if cp < 0x80:
+            return False
+        return unicodedata.category(chr(cp)) in ("Lu", "Ll", "Lt", "Lm", "Lo", "Nl", "Sc", "Pc")
+
+    def _is_java_id_part(cp: int) -> bool:
+        if cp < 0 or cp > 0x10FFFF:
+            return False
+        if _is_java_id_start(cp) or 0x30 <= cp <= 0x39:
+            return True
+        if (0x00 <= cp <= 0x08) or (0x0E <= cp <= 0x1B) or (0x7F <= cp <= 0x9F):
+            return True
+        if cp < 0x80:
+            return False
+        return unicodedata.category(chr(cp)) in ("Nd", "Mn", "Mc", "Cf")
+
+    CHR = "Ljava/lang/Character;"
+    _add(CHR, "isJavaIdentifierStart", "(C)Z", lambda a: 1 if _is_java_id_start(int(a[0] if a else 0) & 0xFFFF) else 0)
+    _add(CHR, "isJavaIdentifierStart", "(I)Z", lambda a: 1 if _is_java_id_start(int(a[0] if a else 0)) else 0)
+    _add(CHR, "isJavaIdentifierPart", "(C)Z", lambda a: 1 if _is_java_id_part(int(a[0] if a else 0) & 0xFFFF) else 0)
+    _add(CHR, "isJavaIdentifierPart", "(I)Z", lambda a: 1 if _is_java_id_part(int(a[0] if a else 0)) else 0)
+
+    _add("Ljava/lang/System;", "lineSeparator", "()Ljava/lang/String;", lambda a: JString("\n"))
+
+    COLS = "Ljava/util/Collections;"
+    _add(COLS, "emptyIterator", "()Ljava/util/Iterator;", lambda a: JObject("Ljava/util/Iterator;", {"__items": [], "__idx": 0}))
+    _add(COLS, "emptyListIterator", "()Ljava/util/ListIterator;", lambda a: JObject("Ljava/util/ListIterator;", {"__items": [], "__idx": 0}))
+    _add(COLS, "emptyEnumeration", "()Ljava/util/Enumeration;", lambda a: JObject("Ljava/util/Enumeration;", {"__items": [], "__idx": 0}))
+
+    def _cmp_key(x):
+        if x is None:
+            return ("num", 0)
+        if isinstance(x, (int, float)):
+            return ("num", x)
+        if isinstance(x, JString):
+            return ("str", x.text or "")
+        if isinstance(x, JObject):
+            if "_bi" in x.fields:
+                return ("num", int(x.fields["_bi"]))
+            if "_dec" in x.fields:
+                return ("num", x.fields["_dec"])
+            if "__ms" in x.fields:
+                return ("num", int(x.fields["__ms"]))
+            if "__ordinal" in x.fields:
+                return ("num", int(x.fields["__ordinal"]))
+            if "value" in x.fields and isinstance(x.fields["value"], (int, float, bool)):
+                return ("num", int(x.fields["value"]) if isinstance(x.fields["value"], bool) else x.fields["value"])
+        return ("str", stubs._obj_to_str(x))
+
+    def _comparator_compare(a):
+        if len(a) < 3:
+            return 0
+        lhs, rhs = a[1], a[2]
+        rev = bool(a[0].fields.get("_reverse")) if isinstance(a[0], JObject) else False
+        if lhs is rhs:
+            res = 0
+        elif lhs is None:
+            res = -1
+        elif rhs is None:
+            res = 1
+        else:
+            kl, vl = _cmp_key(lhs)
+            kr, vr = _cmp_key(rhs)
+            if kl == kr:
+                res = -1 if vl < vr else (1 if vl > vr else 0)
+            else:
+                sl, sr = stubs._obj_to_str(lhs), stubs._obj_to_str(rhs)
+                res = -1 if sl < sr else (1 if sl > sr else 0)
+        return -res if rev else res
+
+    CMP = "Ljava/util/Comparator;"
+    _add(CMP, "reverseOrder", f"(){CMP}", lambda a: JObject(CMP, {"_reverse": True}))
+    _add(CMP, "naturalOrder", f"(){CMP}", lambda a: JObject(CMP, {"_reverse": False}))
+    _add(CMP, "reversed", f"(){CMP}",
+         lambda a: JObject(CMP, {"_reverse": not bool(a[0].fields.get("_reverse"))}) if a and isinstance(a[0], JObject) else JObject(CMP, {"_reverse": True}))
+    _add(CMP, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", _comparator_compare)
+
+    TMR = "Ljava/util/Timer;"
+    TTASK = "Ljava/util/TimerTask;"
+    _add(TMR, "schedule", f"({TTASK}J)V",
+         lambda a: (stubs._queue_runnable(a[1] if len(a) > 1 else None, int(a[2]) if len(a) > 2 else 0), None)[1])
+    _add(TMR, "schedule", f"({TTASK}Ljava/util/Date;)V",
+         lambda a: (stubs._queue_runnable(a[1] if len(a) > 1 else None, 0), None)[1])
+    _add(TMR, "scheduleAtFixedRate", f"({TTASK}JJ)V",
+         lambda a: (stubs._queue_runnable(a[1] if len(a) > 1 else None, int(a[2]) if len(a) > 2 else 0), None)[1])
+    _add(TMR, "cancel", "()V", lambda a: None)
+    _add(TMR, "purge", "()I", lambda a: 0)
+    _add(TTASK, "<init>", "()V", lambda a: a[0].fields.setdefault("_cancelled", False) if a and isinstance(a[0], JObject) else None)
+    _add(TTASK, "cancel", "()Z",
+         lambda a: (a[0].fields.__setitem__("_cancelled", True), 1)[1] if a and isinstance(a[0], JObject) else 1)
+    _add(TTASK, "scheduledExecutionTime", "()J", lambda a: 0)
+
+    _add("Landroid/os/Environment;", "getExternalStoragePublicDirectory", "(Ljava/lang/String;)Ljava/io/File;",
+         lambda a: (lambda sub: JObject("Ljava/io/File;", {"path": f"/storage/emulated/0/{sub}" if sub else "/storage/emulated/0"}))(
+             _str_or_empty(a[0] if a else "").strip("/")
+         ))
+    _add("Landroid/app/Activity;", "getReferrer", "()Landroid/net/Uri;", lambda a: None)
+    _add(SFS, "getAvailableBlocks", "()I", lambda a: _SFS_BLK_AVAIL)
+    _add(SFS, "getFreeBlocks", "()I", lambda a: _SFS_BLK_AVAIL)
+
+    # javax.xml.parsers.* + org.w3c.dom.*
+    DBF = "Ljavax/xml/parsers/DocumentBuilderFactory;"
+    DB = "Ljavax/xml/parsers/DocumentBuilder;"
+    DOM_DOC = "Lorg/w3c/dom/Document;"
+    DOM_EL = "Lorg/w3c/dom/Element;"
+    DOM_NODE = "Lorg/w3c/dom/Node;"
+    DOM_NL = "Lorg/w3c/dom/NodeList;"
+    DOM_NNM = "Lorg/w3c/dom/NamedNodeMap;"
+    DOM_ATTR = "Lorg/w3c/dom/Attr;"
+
+    def _dom_build_elem(et_el, parent=None) -> JObject:
+        tag = et_el.tag.split("}", 1)[-1] if "}" in str(et_el.tag) else str(et_el.tag)
+        attrs = dict(et_el.attrib or {})
+        text_full = "".join(et_el.itertext())
+        node = JObject(DOM_EL, {
+            "_tag": tag,
+            "_attrs": attrs,
+            "_text": (et_el.text or "").strip(),
+            "_text_full": text_full,
+            "_children": [],
+            "_parent": parent,
+            "_next": None,
+            "_node_type": 1,
+        })
+        prev = None
+        for ch in list(et_el):
+            cnode = _dom_build_elem(ch, parent=node)
+            node.fields["_children"].append(cnode)
+            if prev is not None:
+                prev.fields["_next"] = cnode
+            prev = cnode
+        return node
+
+    def _dom_parse_bytes(raw: bytes) -> JObject:
+        doc = JObject(DOM_DOC, {"_root": None, "_node_type": 9, "_tag": "#document"})
+        text = raw.decode("utf-8", errors="replace").strip() if raw else ""
+        if not text:
+            return doc
+        import xml.etree.ElementTree as _ET
+        try:
+            et_root = _ET.fromstring(text)
+            doc.fields["_root"] = _dom_build_elem(et_root, parent=doc)
+        except Exception:
+            doc.fields["_root"] = None
+        return doc
+
+    def _dom_parse(a):
+        src = a[1] if len(a) > 1 else None
+        raw = b""
+        if isinstance(src, JString):
+            p = _norm_path(src.text)
+            raw = _vfs_read_bytes(stubs, p) or b""
+        elif isinstance(src, JObject):
+            if src.cls == "Ljava/io/File;":
+                raw = _vfs_read_bytes(stubs, _norm_path(src.fields.get("path", ""))) or b""
+            elif "byteStream" in src.fields or "_stream" in src.fields or "characterStream" in src.fields:
+                inner = src.fields.get("byteStream") or src.fields.get("_stream") or src.fields.get("characterStream")
+                if isinstance(inner, JObject):
+                    raw = _read_stream_bytes(stubs, inner)
+                elif "systemId" in src.fields:
+                    raw = _vfs_read_bytes(stubs, _norm_path(src.fields.get("systemId", ""))) or b""
+            else:
+                raw = _read_stream_bytes(stubs, src)
+        return _dom_parse_bytes(raw)
+
+    def _dom_collect_by_tag(root_el, want: str, out: list) -> None:
+        if not isinstance(root_el, JObject):
+            return
+        if want == "*" or root_el.fields.get("_tag") == want:
+            out.append(root_el)
+        for ch in root_el.fields.get("_children", ()):
+            _dom_collect_by_tag(ch, want, out)
+
+    def _dom_get_by_tag(a):
+        want = _str_or_empty(a[1] if len(a) > 1 else "*")
+        found = []
+        if a and isinstance(a[0], JObject):
+            if "_root" in a[0].fields:
+                r = a[0].fields.get("_root")
+                if r is not None:
+                    _dom_collect_by_tag(r, want, found)
+            else:
+                for ch in a[0].fields.get("_children", ()):
+                    _dom_collect_by_tag(ch, want, found)
+        return JObject(DOM_NL, {"__items": found})
+
+    def _dom_attrs_map(obj) -> JObject:
+        attrs = obj.fields.get("_attrs", {}) if isinstance(obj, JObject) else {}
+        attr_objs = [JObject(DOM_ATTR, {"_name": str(k), "_val": str(v), "_node_type": 2}) for k, v in attrs.items()]
+        return JObject(DOM_NNM, {"__items": attr_objs, "_by_name": {str(k): ao for k, ao in zip(attrs.keys(), attr_objs)}})
+
+    _add(DBF, "newInstance", f"(){DBF}", lambda a: JObject(DBF, {}))
+    _add(DBF, "newDocumentBuilder", f"(){DB}", lambda a: JObject(DB, {}))
+    for _dbf_setter, _dbf_sig in (
+        ("setExpandEntityReferences", "(Z)V"),
+        ("setNamespaceAware", "(Z)V"),
+        ("setValidating", "(Z)V"),
+        ("setCoalescing", "(Z)V"),
+        ("setIgnoringComments", "(Z)V"),
+        ("setIgnoringElementContentWhitespace", "(Z)V"),
+        ("setXIncludeAware", "(Z)V"),
+        ("setFeature", "(Ljava/lang/String;Z)V"),
+        ("setAttribute", "(Ljava/lang/String;Ljava/lang/Object;)V"),
+    ):
+        _add(DBF, _dbf_setter, _dbf_sig, lambda a: None)
+
+    for _psig in (
+        f"(Ljava/io/InputStream;){DOM_DOC}",
+        f"(Ljava/io/File;){DOM_DOC}",
+        f"(Ljava/lang/String;){DOM_DOC}",
+        f"(Lorg/xml/sax/InputSource;){DOM_DOC}",
+    ):
+        _add(DB, "parse", _psig, _dom_parse)
+    _add(DB, "newDocument", f"(){DOM_DOC}", lambda a: JObject(DOM_DOC, {"_root": None, "_node_type": 9, "_tag": "#document"}))
+    _add(DB, "setErrorHandler", "(Lorg/xml/sax/ErrorHandler;)V", lambda a: None)
+    _add(DB, "setEntityResolver", "(Lorg/xml/sax/EntityResolver;)V", lambda a: None)
+
+    _add(DOM_DOC, "getDocumentElement", f"(){DOM_EL}", lambda a: a[0].fields.get("_root") if a and isinstance(a[0], JObject) else None)
+    _add(DOM_EL, "getTagName", "()Ljava/lang/String;", lambda a: JString(str(a[0].fields.get("_tag", ""))) if a and isinstance(a[0], JObject) else JString(""))
+    _add(DOM_EL, "getAttribute", "(Ljava/lang/String;)Ljava/lang/String;",
+         lambda a: JString(str(a[0].fields.get("_attrs", {}).get(_str_or_empty(a[1] if len(a) > 1 else ""), ""))) if a and isinstance(a[0], JObject) else JString(""))
+    _add(DOM_EL, "hasAttribute", "(Ljava/lang/String;)Z",
+         lambda a: 1 if (a and len(a) > 1 and isinstance(a[0], JObject) and _str_or_empty(a[1]) in a[0].fields.get("_attrs", {})) else 0)
+
+    for _dom_cls in (DOM_DOC, DOM_EL, DOM_NODE):
+        _add(_dom_cls, "getElementsByTagName", f"(Ljava/lang/String;){DOM_NL}", _dom_get_by_tag)
+        _add(_dom_cls, "getNodeName", "()Ljava/lang/String;",
+             lambda a: JString(str(a[0].fields.get("_tag", a[0].fields.get("_name", "")))) if a and isinstance(a[0], JObject) else JString(""))
+        _add(_dom_cls, "getNodeValue", "()Ljava/lang/String;",
+             lambda a: JString(str(a[0].fields["_text"])) if a and isinstance(a[0], JObject) and a[0].fields.get("_text") else None)
+        _add(_dom_cls, "getTextContent", "()Ljava/lang/String;",
+             lambda a: JString(str(a[0].fields.get("_text_full", a[0].fields.get("_text", "")))) if a and isinstance(a[0], JObject) else JString(""))
+        _add(_dom_cls, "getNodeType", "()S",
+             lambda a: int(a[0].fields.get("_node_type", 1)) if a and isinstance(a[0], JObject) else 1)
+        _add(_dom_cls, "getChildNodes", f"(){DOM_NL}",
+             lambda a: JObject(DOM_NL, {"__items": list(a[0].fields.get("_children", ())) if a and isinstance(a[0], JObject) else []}))
+        _add(_dom_cls, "getFirstChild", f"(){DOM_NODE}",
+             lambda a: (a[0].fields.get("_children") or [None])[0] if a and isinstance(a[0], JObject) else None)
+        _add(_dom_cls, "getLastChild", f"(){DOM_NODE}",
+             lambda a: (a[0].fields.get("_children") or [None])[-1] if a and isinstance(a[0], JObject) else None)
+        _add(_dom_cls, "getNextSibling", f"(){DOM_NODE}",
+             lambda a: a[0].fields.get("_next") if a and isinstance(a[0], JObject) else None)
+        _add(_dom_cls, "getParentNode", f"(){DOM_NODE}",
+             lambda a: a[0].fields.get("_parent") if a and isinstance(a[0], JObject) else None)
+        _add(_dom_cls, "getAttributes", f"(){DOM_NNM}",
+             lambda a: _dom_attrs_map(a[0] if a else None))
+
+    _add(DOM_NL, "getLength", "()I", lambda a: len(a[0].fields.get("__items", ())) if a and isinstance(a[0], JObject) else 0)
+    _add(DOM_NL, "item", f"(I){DOM_NODE}",
+         lambda a: (lambda it, i: it[i] if 0 <= i < len(it) else None)(a[0].fields.get("__items", ()), int(a[1]) if len(a) > 1 else -1) if a and isinstance(a[0], JObject) else None)
+    _add(DOM_NNM, "getLength", "()I", lambda a: len(a[0].fields.get("__items", ())) if a and isinstance(a[0], JObject) else 0)
+    _add(DOM_NNM, "item", f"(I){DOM_NODE}",
+         lambda a: (lambda it, i: it[i] if 0 <= i < len(it) else None)(a[0].fields.get("__items", ()), int(a[1]) if len(a) > 1 else -1) if a and isinstance(a[0], JObject) else None)
+    _add(DOM_NNM, "getNamedItem", f"(Ljava/lang/String;){DOM_NODE}",
+         lambda a: a[0].fields.get("_by_name", {}).get(_str_or_empty(a[1] if len(a) > 1 else "")) if a and isinstance(a[0], JObject) else None)
+    _add(DOM_ATTR, "getName", "()Ljava/lang/String;", lambda a: JString(str(a[0].fields.get("_name", ""))) if a and isinstance(a[0], JObject) else JString(""))
+    _add(DOM_ATTR, "getNodeName", "()Ljava/lang/String;", lambda a: JString(str(a[0].fields.get("_name", ""))) if a and isinstance(a[0], JObject) else JString(""))
+    _add(DOM_ATTR, "getValue", "()Ljava/lang/String;", lambda a: JString(str(a[0].fields.get("_val", ""))) if a and isinstance(a[0], JObject) else JString(""))
+    _add(DOM_ATTR, "getNodeValue", "()Ljava/lang/String;", lambda a: JString(str(a[0].fields.get("_val", ""))) if a and isinstance(a[0], JObject) else JString(""))
+    _add(DOM_ATTR, "getNodeType", "()S", lambda a: 2)
+
+    # --- 7. Locale, UnicodeBlock, Vector/Stack, Normalizer, AccessController, IntentFilter, Telephony, JsonReader ---
+    _add("Ljava/util/Locale;", "getAvailableLocales", "()[Ljava/util/Locale;",
+         lambda a: JArray("[Ljava/util/Locale;", [
+             JObject("Ljava/util/Locale;", {"lang": lg, "country": ct})
+             for lg, ct in (("en", "US"), ("de", "DE"), ("en", "GB"), ("fr", "FR"), ("es", "ES"), ("zh", "CN"), ("ja", "JP"))
+         ]))
+
+    _UB_RANGES = (
+        (0x0000, 0x007F, "BASIC_LATIN"),
+        (0x0080, 0x00FF, "LATIN_1_SUPPLEMENT"),
+        (0x0100, 0x017F, "LATIN_EXTENDED_A"),
+        (0x0180, 0x024F, "LATIN_EXTENDED_B"),
+        (0x0370, 0x03FF, "GREEK"),
+        (0x0400, 0x04FF, "CYRILLIC"),
+        (0x0590, 0x05FF, "HEBREW"),
+        (0x0600, 0x06FF, "ARABIC"),
+        (0x2000, 0x206F, "GENERAL_PUNCTUATION"),
+        (0x3000, 0x303F, "CJK_SYMBOLS_AND_PUNCTUATION"),
+        (0x3040, 0x309F, "HIRAGANA"),
+        (0x30A0, 0x30FF, "KATAKANA"),
+        (0x4E00, 0x9FFF, "CJK_UNIFIED_IDEOGRAPHS"),
+        (0xAC00, 0xD7AF, "HANGUL_SYLLABLES"),
+        (0xF900, 0xFAFF, "CJK_COMPATIBILITY_IDEOGRAPHS"),
+        (0xFF00, 0xFFEF, "HALFWIDTH_AND_FULLWIDTH_FORMS"),
+    )
+
+    def _ub_for_cp(cp: int) -> Optional[JObject]:
+        if cp < 0 or cp > 0x10FFFF:
+            return None
+        for lo, hi, nm in _UB_RANGES:
+            if lo <= cp <= hi:
+                return _unicode_block(nm)
+        return _unicode_block("SPECIALS" if cp >= 0xFFF0 else "BASIC_LATIN")
+
+    CUB = "Ljava/lang/Character$UnicodeBlock;"
+    _add(CUB, "of", f"(C){CUB}", lambda a: _ub_for_cp(int(a[0] if a else 0) & 0xFFFF))
+    _add(CUB, "of", f"(I){CUB}", lambda a: _ub_for_cp(int(a[0] if a else 0)))
+    _add(CUB, "forName", f"(Ljava/lang/String;){CUB}",
+         lambda a: _unicode_block(_str_or_empty(a[0] if a else "").strip().upper().replace(" ", "_") or "BASIC_LATIN"))
+
+    def _vec_items(obj: Any) -> list:
+        if not isinstance(obj, JObject):
+            return []
+        items = obj.fields.get("__items")
+        if not isinstance(items, list):
+            legacy = obj.fields.get("list")
+            items = legacy if isinstance(legacy, list) else []
+            obj.fields["__items"] = items
+        obj.fields["list"] = items
+        return items
+
+    for _vc in ("Ljava/util/Vector;", "Ljava/util/Stack;"):
+        _add(_vc, "<init>", "()V", lambda a: (_vec_items(a[0]).clear() if a and isinstance(a[0], JObject) else None))
+        _add(_vc, "<init>", "(I)V", lambda a: (_vec_items(a[0]).clear() if a and isinstance(a[0], JObject) else None))
+        _add(_vc, "<init>", "(II)V", lambda a: (_vec_items(a[0]).clear() if a and isinstance(a[0], JObject) else None))
+        _add(_vc, "insertElementAt", "(Ljava/lang/Object;I)V",
+             lambda a: (lambda lst, idx: lst.insert(max(0, min(len(lst), idx)), a[1]))(_vec_items(a[0]), int(a[2] if len(a) > 2 else 0)) if len(a) > 2 and isinstance(a[0], JObject) else None)
+        _add(_vc, "elementAt", "(I)Ljava/lang/Object;",
+             lambda a: (lambda lst, idx: lst[idx] if 0 <= idx < len(lst) else None)(_vec_items(a[0]), int(a[1] if len(a) > 1 else -1)) if a and isinstance(a[0], JObject) else None)
+        _add(_vc, "removeElementAt", "(I)V",
+             lambda a: (lambda lst, idx: lst.pop(idx) if 0 <= idx < len(lst) else None)(_vec_items(a[0]), int(a[1] if len(a) > 1 else -1)) if a and isinstance(a[0], JObject) else None)
+        _add(_vc, "setElementAt", "(Ljava/lang/Object;I)V",
+             lambda a: (lambda lst, idx: lst.__setitem__(idx, a[1]) if 0 <= idx < len(lst) else None)(_vec_items(a[0]), int(a[2] if len(a) > 2 else -1)) if len(a) > 2 and isinstance(a[0], JObject) else None)
+        _add(_vc, "firstElement", "()Ljava/lang/Object;",
+             lambda a: (lambda lst: lst[0] if lst else None)(_vec_items(a[0])) if a and isinstance(a[0], JObject) else None)
+        _add(_vc, "lastElement", "()Ljava/lang/Object;",
+             lambda a: (lambda lst: lst[-1] if lst else None)(_vec_items(a[0])) if a and isinstance(a[0], JObject) else None)
+
+    NORM = "Ljava/text/Normalizer;"
+    NORMF = "Ljava/text/Normalizer$Form;"
+
+    def _norm_form_name(f_obj: Any) -> str:
+        if isinstance(f_obj, JObject):
+            nm = str(f_obj.fields.get("__ename") or "NFC").upper()
+            if nm in ("NFD", "NFC", "NFKD", "NFKC"):
+                return nm
+        return "NFC"
+
+    _add(NORM, "normalize", f"(Ljava/lang/CharSequence;{NORMF})Ljava/lang/String;",
+         lambda a: JString(unicodedata.normalize(_norm_form_name(a[1] if len(a) > 1 else None), _str_or_empty(a[0] if a else ""))))
+    _add(NORM, "isNormalized", f"(Ljava/lang/CharSequence;{NORMF})Z",
+         lambda a: 1 if unicodedata.is_normalized(_norm_form_name(a[1] if len(a) > 1 else None), _str_or_empty(a[0] if a else "")) else 0)
+
+    _add("Ljava/security/AccessController;", "checkPermission", "(Ljava/security/Permission;)V", lambda a: None)
+
+    _add("Landroid/content/IntentFilter;", "setPriority", "(I)V",
+         lambda a: a[0].fields.__setitem__("_priority", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add("Landroid/content/IntentFilter;", "getPriority", "()I",
+         lambda a: int(a[0].fields.get("_priority", 0)) if a and isinstance(a[0], JObject) else 0)
+
+    _add(TM, "getPhoneType", "()I", lambda a: 1)
+
+    # android.util.JsonReader & JsonToken
+    JR = "Landroid/util/JsonReader;"
+    JT = "Landroid/util/JsonToken;"
+
+    def _read_all_from_reader(reader_obj: Any) -> str:
+        if not isinstance(reader_obj, JObject):
+            return ""
+        cur = reader_obj
+        for _ in range(8):
+            nxt = cur.fields.get("_reader") or cur.fields.get("in")
+            if isinstance(nxt, JObject):
+                cur = nxt
+            else:
+                break
+        if "_u16" in cur.fields:
+            u16 = cur.fields.get("_u16") or ()
+            pos = max(0, int(cur.fields.get("_pos", 0) or 0))
+            b = bytearray()
+            for u in u16[pos:]:
+                v = int(u) & 0xFFFF
+                b.extend((v & 0xFF, (v >> 8) & 0xFF))
+            return b.decode("utf-16-le", errors="replace")
+        if isinstance(cur.fields.get("_in"), JObject):
+            raw = _read_stream_bytes(stubs, cur.fields["_in"])
+            enc = str(cur.fields.get("_enc") or "utf-8")
+            try:
+                return raw.decode(enc, errors="replace")
+            except LookupError:
+                return raw.decode("utf-8", errors="replace")
+        for fk in ("s", "text", "$text", "_text"):
+            if fk in cur.fields and cur.fields[fk] is not None:
+                return _str_or_empty(cur.fields[fk])
+        # Fallback: VM/Stub read([CII)I auf beliebiger Reader-Subklasse
+        out_u16 = []
+        cbuf = JArray("[C", [0] * 4096)
+        while len(out_u16) < 2 * 1024 * 1024:
+            ok, k = _invoke_vm_or_stub(stubs, reader_obj, "Ljava/io/Reader;", "read", "([CII)I", [cbuf, 0, 4096])
+            if not ok or not isinstance(k, int) or k <= 0:
+                break
+            out_u16.extend(cbuf.data[:k])
+        if out_u16:
+            b = bytearray()
+            for u in out_u16:
+                v = int(u) & 0xFFFF
+                b.extend((v & 0xFF, (v >> 8) & 0xFF))
+            return b.decode("utf-16-le", errors="replace")
+        return ""
+
+    def _jr_init(a):
+        if not a or not isinstance(a[0], JObject):
+            return None
+        jr = a[0]
+        raw_txt = _read_all_from_reader(a[1] if len(a) > 1 else None)
+        s = raw_txt.strip()
+        jr.fields["_lenient"] = False
+        jr.fields["_closed"] = False
+        jr.fields["_bad"] = False
+        if not s:
+            jr.fields["_stack"] = []
+            return jr
+        try:
+            parsed = json.loads(s)
+            jr.fields["_stack"] = [["root", parsed, False]]
+        except Exception:
+            jr.fields["_stack"] = []
+            jr.fields["_bad"] = True
+        return jr
+
+    def _jr_peek_name(jr: JObject) -> str:
+        if jr.fields.get("_bad"):
+            _raise_exc("Ljava/io/IOException;", "Malformed JSON")
+        st = jr.fields.get("_stack") or []
+        if not st:
+            return "END_DOCUMENT"
+        top = st[-1]
+        kind = top[0]
+        if kind == "root":
+            if top[2]:
+                return "END_DOCUMENT"
+            val = top[1]
+        elif kind == "obj":
+            items, idx, exp_name = top[1], top[2], top[3]
+            if idx >= len(items):
+                return "END_OBJECT"
+            if exp_name:
+                return "NAME"
+            val = items[idx][1]
+        elif kind == "arr":
+            items, idx = top[1], top[2]
+            if idx >= len(items):
+                return "END_ARRAY"
+            val = items[idx]
+        else:
+            return "END_DOCUMENT"
+        if isinstance(val, dict):
+            return "BEGIN_OBJECT"
+        if isinstance(val, list):
+            return "BEGIN_ARRAY"
+        if isinstance(val, bool):
+            return "BOOLEAN"
+        if isinstance(val, (int, float)):
+            return "NUMBER"
+        if val is None:
+            return "NULL"
+        return "STRING"
+
+    def _jr_consume_val(jr: JObject):
+        st = jr.fields.get("_stack") or []
+        if not st:
+            return None
+        top = st[-1]
+        if top[0] == "root":
+            if top[2]:
+                return None
+            top[2] = True
+            return top[1]
+        if top[0] == "obj":
+            items, idx, exp_name = top[1], top[2], top[3]
+            if idx >= len(items) or exp_name:
+                return None
+            val = items[idx][1]
+            top[2] = idx + 1
+            top[3] = True
+            return val
+        if top[0] == "arr":
+            items, idx = top[1], top[2]
+            if idx >= len(items):
+                return None
+            val = items[idx]
+            top[2] = idx + 1
+            return val
+        return None
+
+    def _jr_begin_obj(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return None
+        if _jr_peek_name(jr) != "BEGIN_OBJECT":
+            _raise_exc("Ljava/lang/IllegalStateException;", f"Expected BEGIN_OBJECT but was {_jr_peek_name(jr)}")
+        val = _jr_consume_val(jr)
+        jr.fields["_stack"].append(["obj", list((val or {}).items()), 0, True])
+        return None
+
+    def _jr_end_obj(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return None
+        st = jr.fields.get("_stack") or []
+        if not st or st[-1][0] != "obj":
+            _raise_exc("Ljava/lang/IllegalStateException;", "Not in object")
+        st.pop()
+        return None
+
+    def _jr_begin_arr(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return None
+        if _jr_peek_name(jr) != "BEGIN_ARRAY":
+            _raise_exc("Ljava/lang/IllegalStateException;", f"Expected BEGIN_ARRAY but was {_jr_peek_name(jr)}")
+        val = _jr_consume_val(jr)
+        jr.fields["_stack"].append(["arr", list(val or ()), 0])
+        return None
+
+    def _jr_end_arr(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return None
+        st = jr.fields.get("_stack") or []
+        if not st or st[-1][0] != "arr":
+            _raise_exc("Ljava/lang/IllegalStateException;", "Not in array")
+        st.pop()
+        return None
+
+    def _jr_has_next(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None or jr.fields.get("_bad"):
+            return 0
+        st = jr.fields.get("_stack") or []
+        if not st:
+            return 0
+        top = st[-1]
+        if top[0] in ("obj", "arr"):
+            return 1 if top[2] < len(top[1]) else 0
+        return 0 if top[2] else 1
+
+    def _jr_next_name(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return JString("")
+        st = jr.fields.get("_stack") or []
+        if not st or st[-1][0] != "obj" or not st[-1][3] or st[-1][2] >= len(st[-1][1]):
+            _raise_exc("Ljava/lang/IllegalStateException;", f"Expected NAME but was {_jr_peek_name(jr)}")
+        top = st[-1]
+        name = top[1][top[2]][0]
+        top[3] = False
+        return JString(str(name))
+
+    def _jr_next_str(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return JString("")
+        v = _jr_consume_val(jr)
+        if v is None:
+            return JString("")
+        if isinstance(v, bool):
+            return JString("true" if v else "false")
+        return JString(str(v))
+
+    def _jr_next_num(a, is_long=False, is_float=False):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return 0.0 if is_float else 0
+        v = _jr_consume_val(jr)
+        try:
+            if is_float:
+                return float(v)
+            iv = int(v) if isinstance(v, (int, bool)) else int(float(v))
+            if is_long:
+                u = iv & ((1 << 64) - 1)
+                return u - (1 << 64) if u >= (1 << 63) else u
+            u = iv & 0xFFFFFFFF
+            return u - (1 << 32) if u >= (1 << 31) else u
+        except Exception:
+            return 0.0 if is_float else 0
+
+    def _jr_next_bool(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return 0
+        v = _jr_consume_val(jr)
+        if isinstance(v, bool):
+            return 1 if v else 0
+        if isinstance(v, str):
+            return 1 if v.strip().lower() == "true" else 0
+        return 1 if v else 0
+
+    def _jr_skip_val(a):
+        jr = a[0] if a and isinstance(a[0], JObject) else None
+        if jr is None:
+            return None
+        pk = _jr_peek_name(jr)
+        if pk == "NAME":
+            st = jr.fields.get("_stack") or []
+            if st and st[-1][0] == "obj" and st[-1][2] < len(st[-1][1]):
+                st[-1][3] = False
+                _jr_consume_val(jr)
+        elif pk not in ("END_OBJECT", "END_ARRAY", "END_DOCUMENT"):
+            _jr_consume_val(jr)
+        return None
+
+    _add(JR, "<init>", "(Ljava/io/Reader;)V", _jr_init)
+    _add(JR, "beginObject", "()V", _jr_begin_obj)
+    _add(JR, "endObject", "()V", _jr_end_obj)
+    _add(JR, "beginArray", "()V", _jr_begin_arr)
+    _add(JR, "endArray", "()V", _jr_end_arr)
+    _add(JR, "hasNext", "()Z", _jr_has_next)
+    _add(JR, "peek", f"(){JT}", lambda a: _json_token(_jr_peek_name(a[0])) if a and isinstance(a[0], JObject) else _json_token("END_DOCUMENT"))
+    _add(JR, "nextName", "()Ljava/lang/String;", _jr_next_name)
+    _add(JR, "nextString", "()Ljava/lang/String;", _jr_next_str)
+    _add(JR, "nextInt", "()I", lambda a: _jr_next_num(a))
+    _add(JR, "nextLong", "()J", lambda a: _jr_next_num(a, is_long=True))
+    _add(JR, "nextDouble", "()D", lambda a: _jr_next_num(a, is_float=True))
+    _add(JR, "nextBoolean", "()Z", _jr_next_bool)
+    _add(JR, "nextNull", "()V", lambda a: (_jr_consume_val(a[0]) if a and isinstance(a[0], JObject) else None, None)[1])
+    _add(JR, "skipValue", "()V", _jr_skip_val)
+    _add(JR, "setLenient", "(Z)V", lambda a: a[0].fields.__setitem__("_lenient", bool(a[1] if len(a) > 1 else False)) if a and isinstance(a[0], JObject) else None)
+    _add(JR, "isLenient", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_lenient")) else 0)
+    _add(JR, "close", "()V", lambda a: a[0].fields.__setitem__("_closed", True) if a and isinstance(a[0], JObject) else None)
+
+    # java.io.FileReader & java.io.PushbackInputStream
+    FRD = "Ljava/io/FileReader;"
+
+    def _fr_init(a):
+        if not a or not isinstance(a[0], JObject):
+            return None
+        src = a[1] if len(a) > 1 else ""
+        if isinstance(src, JObject):
+            path = str(src.fields.get("path", "") or "")
+        else:
+            path = _str_or_empty(src)
+        raw = _vfs_read_bytes(stubs, _norm_path(path)) or b""
+        txt = raw.decode("utf-8", errors="replace")
+        b16 = txt.encode("utf-16-le", errors="surrogatepass")
+        a[0].fields["_u16"] = [b16[i] | (b16[i + 1] << 8) for i in range(0, len(b16), 2)]
+        a[0].fields["_pos"] = 0
+        a[0].fields["_mark"] = 0
+        a[0].fields["path"] = _norm_path(path)
+        return a[0]
+
+    _add(FRD, "<init>", "(Ljava/io/File;)V", _fr_init)
+    _add(FRD, "<init>", "(Ljava/lang/String;)V", _fr_init)
+
+    PBIS = "Ljava/io/PushbackInputStream;"
+
+    def _pb_init(a):
+        if a and isinstance(a[0], JObject):
+            inp = a[1] if len(a) > 1 else None
+            a[0].fields["_in"] = inp
+            a[0].fields["in"] = inp
+            a[0].fields["_pb_buf"] = bytearray()
+        return a[0] if a else None
+
+    def _pb_read_one(a):
+        if not a or not isinstance(a[0], JObject):
+            return -1
+        pb = a[0].fields.setdefault("_pb_buf", bytearray())
+        if pb:
+            b = pb.pop(0)
+            return int(b) & 0xFF
+        inp = a[0].fields.get("_in")
+        if isinstance(inp, JObject):
+            ok, rv = _invoke_vm_or_stub(stubs, inp, "Ljava/io/InputStream;", "read", "()I", [])
+            if ok and isinstance(rv, int):
+                return rv
+        return -1
+
+    def _pb_read_buf(a, with_range=False):
+        if len(a) < 2 or not isinstance(a[0], JObject) or not isinstance(a[1], JArray):
+            return -1
+        dst = a[1]
+        off = max(0, int(a[2] or 0)) if with_range and len(a) > 2 else 0
+        ln = max(0, int(a[3] or 0)) if with_range and len(a) > 3 else max(0, len(dst.data) - off)
+        if ln <= 0:
+            return 0
+        pb = a[0].fields.setdefault("_pb_buf", bytearray())
+        copied = 0
+        if pb:
+            take = min(ln, len(pb), max(0, len(dst.data) - off))
+            for i in range(take):
+                b = pb[i]
+                dst.data[off + i] = b - 256 if b >= 128 else b
+            del pb[:take]
+            copied += take
+            if copied >= ln:
+                return copied
+        inp = a[0].fields.get("_in")
+        if isinstance(inp, JObject):
+            rem = ln - copied
+            if copied == 0 and not with_range:
+                ok, rv = _invoke_vm_or_stub(stubs, inp, "Ljava/io/InputStream;", "read", "([B)I", [dst])
+                return rv if ok and isinstance(rv, int) else -1
+            if copied == 0 and with_range:
+                ok, rv = _invoke_vm_or_stub(stubs, inp, "Ljava/io/InputStream;", "read", "([BII)I", [dst, off, rem])
+                return rv if ok and isinstance(rv, int) else -1
+            ok, rv = _invoke_vm_or_stub(stubs, inp, "Ljava/io/InputStream;", "read", "([BII)I", [dst, off + copied, rem])
+            if ok and isinstance(rv, int) and rv > 0:
+                return copied + rv
+        return copied if copied > 0 else -1
+
+    def _pb_unread(a, with_range=False):
+        if len(a) < 2 or not isinstance(a[0], JObject):
+            return None
+        pb = a[0].fields.setdefault("_pb_buf", bytearray())
+        if isinstance(a[1], JArray):
+            off = max(0, int(a[2] or 0)) if with_range and len(a) > 2 else 0
+            ln = max(0, int(a[3] or 0)) if with_range and len(a) > 3 else max(0, len(a[1].data) - off)
+            chunk = bytes(int(x) & 0xFF for x in a[1].data[off:off + ln])
+            pb[:0] = chunk
+        else:
+            pb.insert(0, int(a[1] or 0) & 0xFF)
+        return None
+
+    _add(PBIS, "<init>", "(Ljava/io/InputStream;)V", _pb_init)
+    _add(PBIS, "<init>", "(Ljava/io/InputStream;I)V", _pb_init)
+    _add(PBIS, "read", "()I", _pb_read_one)
+    _add(PBIS, "read", "([B)I", lambda a: _pb_read_buf(a, with_range=False))
+    _add(PBIS, "read", "([BII)I", lambda a: _pb_read_buf(a, with_range=True))
+    _add(PBIS, "unread", "(I)V", lambda a: _pb_unread(a, with_range=False))
+    _add(PBIS, "unread", "([B)V", lambda a: _pb_unread(a, with_range=False))
+    _add(PBIS, "unread", "([BII)V", lambda a: _pb_unread(a, with_range=True))
+    _add(PBIS, "available", "()I", lambda a: len(a[0].fields.get("_pb_buf", ())) if a and isinstance(a[0], JObject) else 0)
+    _add(PBIS, "close", "()V", lambda a: (_invoke_vm_or_stub(stubs, a[0].fields["_in"], "Ljava/io/InputStream;", "close", "()V", []) if a and isinstance(a[0], JObject) and isinstance(a[0].fields.get("_in"), JObject) else None, None)[1])
+
 
 # ---------------------------------------------------------------------------
 # Public Entrypoints: seed_g15_statics + install_g15_stubs
 # ---------------------------------------------------------------------------
 
+_JSON_TOKEN_NAMES = (
+    "BEGIN_ARRAY",
+    "END_ARRAY",
+    "BEGIN_OBJECT",
+    "END_OBJECT",
+    "NAME",
+    "STRING",
+    "NUMBER",
+    "BOOLEAN",
+    "NULL",
+    "END_DOCUMENT",
+)
+_JSON_TOKENS: dict[str, JObject] = {
+    nm: JObject("Landroid/util/JsonToken;", {"__ename": nm, "__ordinal": idx})
+    for idx, nm in enumerate(_JSON_TOKEN_NAMES)
+}
+_NORMALIZER_FORMS: dict[str, JObject] = {
+    nm: JObject("Ljava/text/Normalizer$Form;", {"__ename": nm, "__ordinal": idx})
+    for idx, nm in enumerate(("NFD", "NFC", "NFKD", "NFKC"))
+}
+_UNICODE_BLOCKS: dict[str, JObject] = {
+    nm: JObject("Ljava/lang/Character$UnicodeBlock;", {"__ename": nm, "_name": nm})
+    for nm in (
+        "BASIC_LATIN",
+        "LATIN_1_SUPPLEMENT",
+        "LATIN_EXTENDED_A",
+        "LATIN_EXTENDED_B",
+        "GREEK",
+        "CYRILLIC",
+        "HEBREW",
+        "ARABIC",
+        "GENERAL_PUNCTUATION",
+        "CJK_SYMBOLS_AND_PUNCTUATION",
+        "HIRAGANA",
+        "KATAKANA",
+        "CJK_UNIFIED_IDEOGRAPHS",
+        "HANGUL_SYLLABLES",
+        "CJK_COMPATIBILITY_IDEOGRAPHS",
+        "HALFWIDTH_AND_FULLWIDTH_FORMS",
+        "SPECIALS",
+    )
+}
+
+
+def _json_token(name: str) -> JObject:
+    return _JSON_TOKENS.get(name, _JSON_TOKENS["END_DOCUMENT"])
+
+
+def _unicode_block(name: str) -> JObject:
+    blk = _UNICODE_BLOCKS.get(name)
+    if blk is None:
+        blk = JObject("Ljava/lang/Character$UnicodeBlock;", {"__ename": name, "_name": name})
+        _UNICODE_BLOCKS[name] = blk
+    return blk
+
+
 def seed_g15_statics(stubs, vm) -> None:
-    """Seedet statische Konstanten (Math/StrictMath, Thread$State, BigInteger/Decimal, MapMode, Bundle.EMPTY, Uri.EMPTY)."""
+    """Seedet statische Konstanten (Math/StrictMath, Thread$State, BigInteger/Decimal, MapMode, JsonToken, Normalizer$Form, UnicodeBlock)."""
     if vm is None or not hasattr(vm, "statics"):
         return
     st = vm.statics
+    st.setdefault("Landroid/util/JsonToken;", {}).update(_JSON_TOKENS)
+    st.setdefault("Ljava/text/Normalizer$Form;", {}).update(_NORMALIZER_FORMS)
+    st.setdefault("Ljava/lang/Character$UnicodeBlock;", {}).update(_UNICODE_BLOCKS)
     st.setdefault("Ljava/lang/Math;", {}).update({"PI": math.pi, "E": math.e})
     st.setdefault("Ljava/lang/StrictMath;", {}).update({"PI": math.pi, "E": math.e})
 
@@ -5358,6 +7682,525 @@ def seed_g15_statics(stubs, vm) -> None:
     empty_bmap = {}
     st.setdefault("Landroid/os/Bundle;", {}).setdefault("EMPTY", JObject("Landroid/os/Bundle;", {"map": empty_bmap, "$map": empty_bmap}))
     st.setdefault("Landroid/net/Uri;", {}).setdefault("EMPTY", JObject("Landroid/net/Uri;", {"$uri": ""}))
+    for _ms_cls, _ms_path in (
+        ("Landroid/provider/MediaStore$Images$Media;", "content://media/external/images/media"),
+        ("Landroid/provider/MediaStore$Video$Media;", "content://media/external/video/media"),
+        ("Landroid/provider/MediaStore$Audio$Media;", "content://media/external/audio/media"),
+        ("Landroid/provider/MediaStore$Files;", "content://media/external/file"),
+        ("Landroid/provider/MediaStore$Downloads;", "content://media/external/downloads"),
+    ):
+        st.setdefault(_ms_cls, {}).update({
+            "EXTERNAL_CONTENT_URI": JObject("Landroid/net/Uri;", {"$uri": _ms_path}),
+            "INTERNAL_CONTENT_URI": JObject("Landroid/net/Uri;", {"$uri": _ms_path.replace("/external/", "/internal/")}),
+        })
+
+
+def _install_pkg4_jdk8_nio_ipc(stubs, _add, R, RB) -> None:
+    # --- JDK 8+ Optional / OptionalInt / OptionalLong / OptionalDouble ---
+    OPT = "Ljava/util/Optional;"
+    OPTI = "Ljava/util/OptionalInt;"
+    OPTL = "Ljava/util/OptionalLong;"
+    OPTD = "Ljava/util/OptionalDouble;"
+    _OPT_EMPTY = JObject(OPT, {"_present": False, "_val": None})
+
+    def _opt_of(a, allow_null=False):
+        val = a[0] if a else None
+        if val is None:
+            if not allow_null:
+                _raise_exc("Ljava/lang/NullPointerException;", "Optional.of(null)")
+            return _OPT_EMPTY
+        return JObject(OPT, {"_present": True, "_val": val})
+
+    def _opt_present(obj):
+        return bool(isinstance(obj, JObject) and obj.fields.get("_present"))
+
+    def _opt_get(a):
+        o = a[0] if a else None
+        if not _opt_present(o):
+            _raise_exc("Ljava/util/NoSuchElementException;", "No value present")
+        return o.fields.get("_val")
+
+    def _opt_or_else_get(a):
+        o = a[0] if a else None
+        if _opt_present(o):
+            return o.fields.get("_val")
+        sup = a[1] if len(a) > 1 else None
+        if isinstance(sup, JObject):
+            ok, res = _invoke_vm_or_stub(stubs, sup, sup.cls, "get", "()Ljava/lang/Object;", [])
+            if ok:
+                return res
+        return None
+
+    def _opt_or_else_throw(a):
+        o = a[0] if a else None
+        if _opt_present(o):
+            return o.fields.get("_val")
+        sup = a[1] if len(a) > 1 else None
+        if isinstance(sup, JObject):
+            ok, exc = _invoke_vm_or_stub(stubs, sup, sup.cls, "get", "()Ljava/lang/Object;", [])
+            if ok and isinstance(exc, JObject):
+                raise DalvikException(f"throw {exc!r}", payload=exc)
+        _raise_exc("Ljava/util/NoSuchElementException;", "No value present")
+
+    def _opt_if_present(a):
+        o = a[0] if a else None
+        if _opt_present(o) and len(a) > 1 and isinstance(a[1], JObject):
+            _invoke_vm_or_stub(stubs, a[1], a[1].cls, "accept", "(Ljava/lang/Object;)V", [o.fields.get("_val")])
+        elif not _opt_present(o) and len(a) > 2 and isinstance(a[2], JObject):
+            _invoke_vm_or_stub(stubs, a[2], a[2].cls, "run", "()V", [])
+        return None
+
+    def _opt_map(a, flat=False):
+        o = a[0] if a else None
+        if not _opt_present(o) or len(a) < 2 or not isinstance(a[1], JObject):
+            return _OPT_EMPTY
+        ok, res = _invoke_vm_or_stub(stubs, a[1], a[1].cls, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [o.fields.get("_val")])
+        if not ok or res is None:
+            return _OPT_EMPTY
+        if flat:
+            return res if isinstance(res, JObject) and res.cls == OPT else _OPT_EMPTY
+        return JObject(OPT, {"_present": True, "_val": res})
+
+    def _opt_filter(a):
+        o = a[0] if a else None
+        if not _opt_present(o) or len(a) < 2 or not isinstance(a[1], JObject):
+            return _OPT_EMPTY
+        ok, keep = _invoke_vm_or_stub(stubs, a[1], a[1].cls, "test", "(Ljava/lang/Object;)Z", [o.fields.get("_val")])
+        return o if (ok and keep) else _OPT_EMPTY
+
+    _add(OPT, "empty", f"(){OPT}", lambda a: _OPT_EMPTY)
+    _add(OPT, "of", f"(Ljava/lang/Object;){OPT}", lambda a: _opt_of(a, False))
+    _add(OPT, "ofNullable", f"(Ljava/lang/Object;){OPT}", lambda a: _opt_of(a, True))
+    _add(OPT, "isPresent", "()Z", lambda a: 1 if _opt_present(a[0] if a else None) else 0)
+    _add(OPT, "isEmpty", "()Z", lambda a: 0 if _opt_present(a[0] if a else None) else 1)
+    _add(OPT, "get", "()Ljava/lang/Object;", _opt_get)
+    _add(OPT, "orElse", "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: a[0].fields.get("_val") if _opt_present(a[0] if a else None) else (a[1] if len(a) > 1 else None))
+    _add(OPT, "orElseGet", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", _opt_or_else_get)
+    _add(OPT, "orElseThrow", "()Ljava/lang/Object;", _opt_or_else_throw)
+    _add(OPT, "orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", _opt_or_else_throw)
+    _add(OPT, "ifPresent", "(Ljava/util/function/Consumer;)V", _opt_if_present)
+    _add(OPT, "ifPresentOrElse", "(Ljava/util/function/Consumer;Ljava/lang/Runnable;)V", _opt_if_present)
+    _add(OPT, "filter", f"(Ljava/util/function/Predicate;){OPT}", _opt_filter)
+    _add(OPT, "map", f"(Ljava/util/function/Function;){OPT}", lambda a: _opt_map(a, False))
+    _add(OPT, "flatMap", f"(Ljava/util/function/Function;){OPT}", lambda a: _opt_map(a, True))
+    _add(OPT, "or", f"(Ljava/util/function/Supplier;){OPT}",
+         lambda a: a[0] if _opt_present(a[0] if a else None) else (_invoke_vm_or_stub(stubs, a[1], a[1].cls, "get", "()Ljava/lang/Object;", [])[1] if len(a) > 1 and isinstance(a[1], JObject) else _OPT_EMPTY))
+    _add(OPT, "stream", "()Ljava/util/stream/Stream;",
+         lambda a: JObject("Ljava/util/stream/Stream;", {"__items": [a[0].fields.get("_val")] if _opt_present(a[0] if a else None) else []}))
+    _add(OPT, "equals", "(Ljava/lang/Object;)Z",
+         lambda a: 1 if (len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JObject) and a[1].cls == OPT and _opt_present(a[0]) == _opt_present(a[1]) and a[0].fields.get("_val") == a[1].fields.get("_val")) else 0)
+    _add(OPT, "hashCode", "()I", lambda a: hash(a[0].fields.get("_val")) & 0x7FFFFFFF if _opt_present(a[0] if a else None) else 0)
+    _add(OPT, "toString", "()Ljava/lang/String;", lambda a: JString(f"Optional[{stubs._obj_to_str(a[0].fields.get('_val'))}]" if _opt_present(a[0] if a else None) else "Optional.empty"))
+
+    for _ocls, _psig, _getm, _orelsem, _supm in (
+        (OPTI, "I", "getAsInt", "orElse", "getAsInt"),
+        (OPTL, "J", "getAsLong", "orElse", "getAsLong"),
+        (OPTD, "D", "getAsDouble", "orElse", "getAsDouble"),
+    ):
+        _add(_ocls, "empty", f"(){_ocls}", lambda a, c=_ocls: JObject(c, {"_present": False, "_val": 0}))
+        _add(_ocls, "of", f"({_psig}){_ocls}", lambda a, c=_ocls: JObject(c, {"_present": True, "_val": a[0] if a else 0}))
+        _add(_ocls, "isPresent", "()Z", lambda a: 1 if _opt_present(a[0] if a else None) else 0)
+        _add(_ocls, "isEmpty", "()Z", lambda a: 0 if _opt_present(a[0] if a else None) else 1)
+        _add(_ocls, _getm, f"(){_psig}", lambda a: a[0].fields.get("_val", 0) if _opt_present(a[0] if a else None) else (_raise_exc("Ljava/util/NoSuchElementException;", "No value present"), 0)[1])
+        _add(_ocls, _orelsem, f"({_psig}){_psig}", lambda a: a[0].fields.get("_val", 0) if _opt_present(a[0] if a else None) else (a[1] if len(a) > 1 else 0))
+
+    # --- JDK 8+ Stream / IntStream / Collectors ---
+    STRM = "Ljava/util/stream/Stream;"
+    ISTR = "Ljava/util/stream/IntStream;"
+    COLR = "Ljava/util/stream/Collector;"
+    COLS = "Ljava/util/stream/Collectors;"
+    SBLD = "Ljava/util/stream/Stream$Builder;"
+
+    def _strm_items(s) -> list:
+        if isinstance(s, JObject):
+            return list(s.fields.get("__items") or ())
+        return []
+
+    def _mk_stream(items) -> JObject:
+        return JObject(STRM, {"__items": list(items)})
+
+    def _strm_of_arr(a):
+        src = a[0] if a else None
+        if isinstance(src, JArray):
+            return _mk_stream(src.data)
+        return _mk_stream([src] if src is not None else [])
+
+    def _strm_map(a):
+        fn = a[1] if len(a) > 1 else None
+        out = []
+        for it in _strm_items(a[0] if a else None):
+            if isinstance(fn, JObject):
+                ok, res = _invoke_vm_or_stub(stubs, fn, fn.cls, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [it])
+                out.append(res if ok else it)
+            else:
+                out.append(it)
+        return _mk_stream(out)
+
+    def _strm_filter(a):
+        pr = a[1] if len(a) > 1 else None
+        out = []
+        for it in _strm_items(a[0] if a else None):
+            if isinstance(pr, JObject):
+                ok, keep = _invoke_vm_or_stub(stubs, pr, pr.cls, "test", "(Ljava/lang/Object;)Z", [it])
+                if not ok or keep:
+                    out.append(it)
+            else:
+                out.append(it)
+        return _mk_stream(out)
+
+    def _strm_flatmap(a):
+        fn = a[1] if len(a) > 1 else None
+        out = []
+        for it in _strm_items(a[0] if a else None):
+            if isinstance(fn, JObject):
+                ok, sub = _invoke_vm_or_stub(stubs, fn, fn.cls, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [it])
+                if ok and isinstance(sub, JObject):
+                    out.extend(_strm_items(sub))
+        return _mk_stream(out)
+
+    def _strm_distinct(a):
+        seen = []
+        for it in _strm_items(a[0] if a else None):
+            if it not in seen:
+                seen.append(it)
+        return _mk_stream(seen)
+
+    def _strm_sorted(a):
+        items = _strm_items(a[0] if a else None)
+        cmp_obj = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        if cmp_obj is not None:
+            from functools import cmp_to_key
+            def _cmp_fn(x, y):
+                ok, res = _invoke_vm_or_stub(stubs, cmp_obj, cmp_obj.cls, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", [x, y])
+                return int(res) if ok and isinstance(res, int) else 0
+            try:
+                items.sort(key=cmp_to_key(_cmp_fn))
+            except Exception:
+                pass
+        else:
+            try:
+                items.sort(key=lambda x: stubs._obj_to_str(x))
+            except Exception:
+                pass
+        return _mk_stream(items)
+
+    def _strm_foreach(a):
+        cons = a[1] if len(a) > 1 else None
+        if isinstance(cons, JObject):
+            for it in _strm_items(a[0] if a else None):
+                _invoke_vm_or_stub(stubs, cons, cons.cls, "accept", "(Ljava/lang/Object;)V", [it])
+        return None
+
+    def _strm_match(a, mode: str) -> int:
+        pr = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        items = _strm_items(a[0] if a else None)
+        if mode == "any":
+            for it in items:
+                if pr is None or (_invoke_vm_or_stub(stubs, pr, pr.cls, "test", "(Ljava/lang/Object;)Z", [it])[1]):
+                    return 1
+            return 0
+        if mode == "all":
+            for it in items:
+                if pr is not None and not _invoke_vm_or_stub(stubs, pr, pr.cls, "test", "(Ljava/lang/Object;)Z", [it])[1]:
+                    return 0
+            return 1
+        for it in items:
+            if pr is not None and _invoke_vm_or_stub(stubs, pr, pr.cls, "test", "(Ljava/lang/Object;)Z", [it])[1]:
+                return 0
+        return 1
+
+    def _strm_collect(a):
+        items = _strm_items(a[0] if a else None)
+        col = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        if col is None:
+            return JObject("Ljava/util/ArrayList;", {"__items": list(items)})
+        ckind = col.fields.get("_col_kind", "toList")
+        if ckind == "toList":
+            return JObject("Ljava/util/ArrayList;", {"__items": list(items)})
+        if ckind == "toSet":
+            uniq = []
+            for it in items:
+                if it not in uniq:
+                    uniq.append(it)
+            return JObject("Ljava/util/LinkedHashSet;", {"__items": uniq})
+        if ckind == "joining":
+            sep = str(col.fields.get("_sep", ""))
+            pref = str(col.fields.get("_pref", ""))
+            suf = str(col.fields.get("_suf", ""))
+            return JString(pref + sep.join(_str_or_empty(it) for it in items) + suf)
+        if ckind == "counting":
+            return len(items)
+        if ckind == "toMap":
+            kf = col.fields.get("_kf")
+            vf = col.fields.get("_vf")
+            mp = {}
+            for it in items:
+                k = _invoke_vm_or_stub(stubs, kf, kf.cls, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [it])[1] if isinstance(kf, JObject) else it
+                v = _invoke_vm_or_stub(stubs, vf, vf.cls, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [it])[1] if isinstance(vf, JObject) else it
+                mp[k] = v
+            return JObject("Ljava/util/HashMap;", {"map": mp})
+        if ckind == "groupingBy":
+            kf = col.fields.get("_kf")
+            mp = {}
+            for it in items:
+                k = _invoke_vm_or_stub(stubs, kf, kf.cls, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [it])[1] if isinstance(kf, JObject) else it
+                lst = mp.get(k)
+                if not isinstance(lst, JObject):
+                    lst = JObject("Ljava/util/ArrayList;", {"__items": []})
+                    mp[k] = lst
+                lst.fields["__items"].append(it)
+            return JObject("Ljava/util/HashMap;", {"map": mp})
+        return JObject("Ljava/util/ArrayList;", {"__items": list(items)})
+
+    def _strm_reduce(a):
+        items = _strm_items(a[0] if a else None)
+        if len(a) >= 3:
+            acc = a[1]
+            op = a[2]
+            for it in items:
+                if isinstance(op, JObject):
+                    ok, nxt = _invoke_vm_or_stub(stubs, op, op.cls, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [acc, it])
+                    if ok:
+                        acc = nxt
+            return acc
+        op = a[1] if len(a) > 1 else None
+        if not items:
+            return _OPT_EMPTY
+        acc = items[0]
+        for it in items[1:]:
+            if isinstance(op, JObject):
+                ok, nxt = _invoke_vm_or_stub(stubs, op, op.cls, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [acc, it])
+                if ok:
+                    acc = nxt
+        return JObject(OPT, {"_present": True, "_val": acc})
+
+    _add(STRM, "empty", f"(){STRM}", lambda a: _mk_stream([]))
+    _add(STRM, "of", f"(Ljava/lang/Object;){STRM}", lambda a: _mk_stream([a[0]] if a else []))
+    _add(STRM, "of", f"([Ljava/lang/Object;){STRM}", _strm_of_arr)
+    _add(STRM, "ofNullable", f"(Ljava/lang/Object;){STRM}", lambda a: _mk_stream([a[0]] if a and a[0] is not None else []))
+    _add(STRM, "concat", f"({STRM}{STRM}){STRM}", lambda a: _mk_stream(_strm_items(a[0] if a else None) + _strm_items(a[1] if len(a) > 1 else None)))
+    _add(STRM, "builder", f"(){SBLD}", lambda a: JObject(SBLD, {"__items": []}))
+    _add(SBLD, "add", f"(Ljava/lang/Object;){SBLD}", lambda a: (a[0].fields.setdefault("__items", []).append(a[1] if len(a) > 1 else None), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(SBLD, "accept", "(Ljava/lang/Object;)V", lambda a: a[0].fields.setdefault("__items", []).append(a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    _add(SBLD, "build", f"(){STRM}", lambda a: _mk_stream(a[0].fields.get("__items") or ()) if a and isinstance(a[0], JObject) else _mk_stream([]))
+    _add(STRM, "map", f"(Ljava/util/function/Function;){STRM}", _strm_map)
+    _add(STRM, "filter", f"(Ljava/util/function/Predicate;){STRM}", _strm_filter)
+    _add(STRM, "flatMap", f"(Ljava/util/function/Function;){STRM}", _strm_flatmap)
+    _add(STRM, "distinct", f"(){STRM}", _strm_distinct)
+    _add(STRM, "sorted", f"(){STRM}", _strm_sorted)
+    _add(STRM, "sorted", f"(Ljava/util/Comparator;){STRM}", _strm_sorted)
+    _add(STRM, "limit", f"(J){STRM}", lambda a: _mk_stream(_strm_items(a[0] if a else None)[:max(0, int(a[1] if len(a) > 1 else 0))]))
+    _add(STRM, "skip", f"(J){STRM}", lambda a: _mk_stream(_strm_items(a[0] if a else None)[max(0, int(a[1] if len(a) > 1 else 0)):]))
+    _add(STRM, "forEach", "(Ljava/util/function/Consumer;)V", _strm_foreach)
+    _add(STRM, "forEachOrdered", "(Ljava/util/function/Consumer;)V", _strm_foreach)
+    _add(STRM, "count", "()J", lambda a: len(_strm_items(a[0] if a else None)))
+    _add(STRM, "toArray", "()[Ljava/lang/Object;", lambda a: JArray("[Ljava/lang/Object;", _strm_items(a[0] if a else None)))
+    _add(STRM, "toList", "()Ljava/util/List;", lambda a: JObject("Ljava/util/ArrayList;", {"__items": _strm_items(a[0] if a else None)}))
+    _add(STRM, "collect", f"({COLR})Ljava/lang/Object;", _strm_collect)
+    _add(STRM, "findFirst", f"(){OPT}", lambda a: (lambda its: JObject(OPT, {"_present": True, "_val": its[0]}) if its else _OPT_EMPTY)(_strm_items(a[0] if a else None)))
+    _add(STRM, "findAny", f"(){OPT}", lambda a: (lambda its: JObject(OPT, {"_present": True, "_val": its[0]}) if its else _OPT_EMPTY)(_strm_items(a[0] if a else None)))
+    _add(STRM, "anyMatch", "(Ljava/util/function/Predicate;)Z", lambda a: _strm_match(a, "any"))
+    _add(STRM, "allMatch", "(Ljava/util/function/Predicate;)Z", lambda a: _strm_match(a, "all"))
+    _add(STRM, "noneMatch", "(Ljava/util/function/Predicate;)Z", lambda a: _strm_match(a, "none"))
+    _add(STRM, "reduce", f"(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;", _strm_reduce)
+    _add(STRM, "reduce", f"(Ljava/util/function/BinaryOperator;){OPT}", _strm_reduce)
+    _add(STRM, "sequential", f"(){STRM}", lambda a: a[0] if a else _mk_stream([]))
+    _add(STRM, "parallel", f"(){STRM}", lambda a: a[0] if a else _mk_stream([]))
+    _add(STRM, "unordered", f"(){STRM}", lambda a: a[0] if a else _mk_stream([]))
+    _add(STRM, "close", "()V", lambda a: None)
+
+    _add(ISTR, "empty", f"(){ISTR}", lambda a: JObject(ISTR, {"__items": []}))
+    _add(ISTR, "of", f"(I){ISTR}", lambda a: JObject(ISTR, {"__items": [int(a[0]) if a else 0]}))
+    _add(ISTR, "range", f"(II){ISTR}", lambda a: JObject(ISTR, {"__items": list(range(int(a[0]), int(a[1])))}))
+    _add(ISTR, "rangeClosed", f"(II){ISTR}", lambda a: JObject(ISTR, {"__items": list(range(int(a[0]), int(a[1]) + 1))}))
+    _add(ISTR, "boxed", f"(){STRM}", lambda a: _mk_stream([stubs._box_int(x) if hasattr(stubs, "_box_int") else int(x) for x in _strm_items(a[0] if a else None)]))
+    _add(ISTR, "sum", "()I", lambda a: sum(int(x) for x in _strm_items(a[0] if a else None)))
+    _add(ISTR, "count", "()J", lambda a: len(_strm_items(a[0] if a else None)))
+    _add(ISTR, "toArray", "()[I", lambda a: JArray("[I", [int(x) for x in _strm_items(a[0] if a else None)]))
+    _add(ISTR, "findFirst", f"(){OPTI}", lambda a: (lambda its: JObject(OPTI, {"_present": True, "_val": int(its[0])}) if its else JObject(OPTI, {"_present": False, "_val": 0}))(_strm_items(a[0] if a else None)))
+
+    _add(COLS, "toList", f"(){COLR}", lambda a: JObject(COLR, {"_col_kind": "toList"}))
+    _add(COLS, "toUnmodifiableList", f"(){COLR}", lambda a: JObject(COLR, {"_col_kind": "toList"}))
+    _add(COLS, "toSet", f"(){COLR}", lambda a: JObject(COLR, {"_col_kind": "toSet"}))
+    _add(COLS, "toUnmodifiableSet", f"(){COLR}", lambda a: JObject(COLR, {"_col_kind": "toSet"}))
+    _add(COLS, "counting", f"(){COLR}", lambda a: JObject(COLR, {"_col_kind": "counting"}))
+    _add(COLS, "joining", f"(){COLR}", lambda a: JObject(COLR, {"_col_kind": "joining", "_sep": "", "_pref": "", "_suf": ""}))
+    _add(COLS, "joining", f"(Ljava/lang/CharSequence;){COLR}", lambda a: JObject(COLR, {"_col_kind": "joining", "_sep": _str_or_empty(a[0] if a else ""), "_pref": "", "_suf": ""}))
+    _add(COLS, "joining", f"(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;){COLR}",
+         lambda a: JObject(COLR, {"_col_kind": "joining", "_sep": _str_or_empty(a[0]), "_pref": _str_or_empty(a[1]), "_suf": _str_or_empty(a[2])}))
+    _add(COLS, "toMap", f"(Ljava/util/function/Function;Ljava/util/function/Function;){COLR}",
+         lambda a: JObject(COLR, {"_col_kind": "toMap", "_kf": a[0] if a else None, "_vf": a[1] if len(a) > 1 else None}))
+    _add(COLS, "groupingBy", f"(Ljava/util/function/Function;){COLR}",
+         lambda a: JObject(COLR, {"_col_kind": "groupingBy", "_kf": a[0] if a else None}))
+
+    for _cc in (
+        "Ljava/util/Collection;", "Ljava/util/List;", "Ljava/util/Set;",
+        "Ljava/util/ArrayList;", "Ljava/util/LinkedList;", "Ljava/util/HashSet;",
+        "Ljava/util/LinkedHashSet;", "Ljava/util/Queue;",
+    ):
+        _add(_cc, "stream", f"(){STRM}", lambda a: _mk_stream(stubs._extract_coll_items(a[0] if a else None)))
+        _add(_cc, "parallelStream", f"(){STRM}", lambda a: _mk_stream(stubs._extract_coll_items(a[0] if a else None)))
+    _add("Ljava/util/Arrays;", "stream", f"([Ljava/lang/Object;){STRM}", _strm_of_arr)
+    _add("Ljava/util/Arrays;", "stream", f"([I){ISTR}", lambda a: JObject(ISTR, {"__items": list(a[0].data) if a and isinstance(a[0], JArray) else []}))
+
+    # --- NIO SocketChannel / Selector / SelectionKey ---
+    SC = "Ljava/nio/channels/SocketChannel;"
+    SEL = "Ljava/nio/channels/Selector;"
+    SK = "Ljava/nio/channels/SelectionKey;"
+    BB = "Ljava/nio/ByteBuffer;"
+
+    def _sc_open(a):
+        sc = JObject(SC, {"_open": True, "_connected": False, "_blocking": True, "_sock": JObject("Ljava/net/Socket;", {"closed": 0, "connected": 0})})
+        if a and isinstance(a[0], JObject):
+            stubs.resolve(SC, "connect", "(Ljava/net/SocketAddress;)Z", [sc, a[0]], False)
+        return sc
+
+    def _sc_connect(a):
+        sc = a[0] if a and isinstance(a[0], JObject) else None
+        sa = a[1] if len(a) > 1 else None
+        if sc is None:
+            return 0
+        sock = sc.fields.get("_sock")
+        if isinstance(sock, JObject):
+            stubs.resolve("Ljava/net/Socket;", "connect", "(Ljava/net/SocketAddress;)V", [sock, sa], False)
+            sc.fields["_host"] = sock.fields.get("$host", "localhost")
+            sc.fields["_port"] = sock.fields.get("$port", 0)
+        sc.fields["_connected"] = True
+        return 1
+
+    def _sc_read(a):
+        sc = a[0] if a and isinstance(a[0], JObject) else None
+        bb = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        if sc is None or bb is None:
+            return -1
+        sock = sc.fields.get("_sock")
+        if not isinstance(sock, JObject):
+            return -1
+        ok, inp = stubs.resolve("Ljava/net/Socket;", "getInputStream", "()Ljava/io/InputStream;", [sock], False)
+        if not ok or not isinstance(inp, JObject):
+            return -1
+        pos = int(bb.fields.get("pos", 0))
+        lim = int(bb.fields.get("limit", bb.fields.get("cap", 0)))
+        avail = max(0, lim - pos)
+        if avail <= 0:
+            return 0
+        tmp = JArray("[B", [0] * avail)
+        ok_r, n = stubs.resolve(inp.cls, "read", "([BII)I", [inp, tmp, 0, avail], False)
+        nr = int(n) if ok_r and isinstance(n, int) else -1
+        if nr > 0:
+            dst_buf = bb.fields.setdefault("buf", bytearray(lim))
+            dst_buf[pos:pos + nr] = bytes(int(x) & 0xFF for x in tmp.data[:nr])
+            bb.fields["pos"] = pos + nr
+        return nr
+
+    def _sc_write(a):
+        sc = a[0] if a and isinstance(a[0], JObject) else None
+        bb = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        if sc is None or bb is None:
+            return 0
+        sock = sc.fields.get("_sock")
+        pos = int(bb.fields.get("pos", 0))
+        lim = int(bb.fields.get("limit", bb.fields.get("cap", len(bb.fields.get("buf") or b""))))
+        chunk = bytes((bb.fields.get("buf") or b"")[pos:lim])
+        if not chunk:
+            return 0
+        if isinstance(sock, JObject):
+            ok, out_s = stubs.resolve("Ljava/net/Socket;", "getOutputStream", "()Ljava/io/OutputStream;", [sock], False)
+            if ok and isinstance(out_s, JObject):
+                arr = JArray("[B", list(chunk))
+                stubs.resolve(out_s.cls, "write", "([BII)V", [out_s, arr, 0, len(chunk)], False)
+        bb.fields["pos"] = pos + len(chunk)
+        return len(chunk)
+
+    def _sc_register(a):
+        sc = a[0] if a else None
+        sel = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        ops = int(a[2]) if len(a) > 2 else 0
+        att = a[3] if len(a) > 3 else None
+        sk = JObject(SK, {"_ch": sc, "_sel": sel, "_interest": ops, "_ready": ops, "_valid": True, "_att": att})
+        if sel is not None:
+            sel.fields.setdefault("_keys", []).append(sk)
+        return sk
+
+    _add(SC, "open", f"(){SC}", _sc_open)
+    _add(SC, "open", f"(Ljava/net/SocketAddress;){SC}", _sc_open)
+    _add(SC, "connect", "(Ljava/net/SocketAddress;)Z", _sc_connect)
+    _add(SC, "finishConnect", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_connected")) else 1)
+    _add(SC, "isConnected", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_connected")) else 0)
+    _add(SC, "isConnectionPending", "()Z", lambda a: 0)
+    _add(SC, "isOpen", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_open", True)) else 0)
+    _add(SC, "configureBlocking", "(Z)Ljava/nio/channels/SelectableChannel;", lambda a: (a[0].fields.__setitem__("_blocking", bool(a[1] if len(a) > 1 else True)), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(SC, "isBlocking", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_blocking", True)) else 0)
+    _add(SC, "socket", "()Ljava/net/Socket;", lambda a: a[0].fields.get("_sock") if a and isinstance(a[0], JObject) else None)
+    _add(SC, "read", f"({BB})I", _sc_read)
+    _add(SC, "write", f"({BB})I", _sc_write)
+    _add(SC, "register", f"({SEL}I){SK}", _sc_register)
+    _add(SC, "register", f"({SEL}ILjava/lang/Object;){SK}", _sc_register)
+    _add(SC, "close", "()V", lambda a: (a[0].fields.__setitem__("_open", False), stubs.resolve("Ljava/net/Socket;", "close", "()V", [a[0].fields.get("_sock")], False))[0] if a and isinstance(a[0], JObject) else None)
+
+    _add(SEL, "open", f"(){SEL}", lambda a: JObject(SEL, {"_open": True, "_keys": [], "_sel": []}))
+    _add(SEL, "isOpen", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_open", True)) else 0)
+    _add(SEL, "keys", "()Ljava/util/Set;", lambda a: JObject("Ljava/util/LinkedHashSet;", {"__items": [k for k in (a[0].fields.get("_keys") or ()) if k.fields.get("_valid", True)]}) if a and isinstance(a[0], JObject) else JObject("Ljava/util/LinkedHashSet;", {"__items": []}))
+    _add(SEL, "selectedKeys", "()Ljava/util/Set;", lambda a: (lambda ks: JObject("Ljava/util/LinkedHashSet;", {"__items": ks}))(a[0].fields.setdefault("_sel", [])) if a and isinstance(a[0], JObject) else JObject("Ljava/util/LinkedHashSet;", {"__items": []}))
+    def _sel_select(a):
+        if not a or not isinstance(a[0], JObject):
+            return 0
+        valid = [k for k in (a[0].fields.get("_keys") or ()) if isinstance(k, JObject) and k.fields.get("_valid", True)]
+        a[0].fields["_sel"] = list(valid)
+        return len(valid)
+    _add(SEL, "select", "()I", _sel_select)
+    _add(SEL, "select", "(J)I", _sel_select)
+    _add(SEL, "selectNow", "()I", _sel_select)
+    _add(SEL, "wakeup", f"(){SEL}", lambda a: a[0] if a else None)
+    _add(SEL, "close", "()V", lambda a: a[0].fields.__setitem__("_open", False) if a and isinstance(a[0], JObject) else None)
+
+    _add(SK, "channel", "()Ljava/nio/channels/SelectableChannel;", lambda a: a[0].fields.get("_ch") if a and isinstance(a[0], JObject) else None)
+    _add(SK, "selector", f"(){SEL}", lambda a: a[0].fields.get("_sel") if a and isinstance(a[0], JObject) else None)
+    _add(SK, "isValid", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_valid", True)) else 0)
+    _add(SK, "cancel", "()V", lambda a: a[0].fields.__setitem__("_valid", False) if a and isinstance(a[0], JObject) else None)
+    _add(SK, "interestOps", "()I", lambda a: int(a[0].fields.get("_interest", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(SK, "interestOps", f"(I){SK}", lambda a: (a[0].fields.__setitem__("_interest", int(a[1] if len(a) > 1 else 0)), a[0])[1] if a and isinstance(a[0], JObject) else None)
+    _add(SK, "readyOps", "()I", lambda a: int(a[0].fields.get("_ready", 0)) if a and isinstance(a[0], JObject) else 0)
+    _add(SK, "isReadable", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and (int(a[0].fields.get("_ready", 0)) & 1)) else 0)
+    _add(SK, "isConnectable", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and (int(a[0].fields.get("_ready", 0)) & 8)) else 0)
+    _add(SK, "isWritable", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and (int(a[0].fields.get("_ready", 0)) & 4)) else 0)
+    _add(SK, "isAcceptable", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and (int(a[0].fields.get("_ready", 0)) & 16)) else 0)
+    _add(SK, "attach", "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: (a[0].fields.get("_att"), a[0].fields.__setitem__("_att", a[1] if len(a) > 1 else None))[0] if a and isinstance(a[0], JObject) else None)
+    _add(SK, "attachment", "()Ljava/lang/Object;", lambda a: a[0].fields.get("_att") if a and isinstance(a[0], JObject) else None)
+
+    # --- Android BiometricManager / BiometricPrompt / MediaStore / AndroidKeyStore ---
+    for _bm in ("Landroid/hardware/biometrics/BiometricManager;", "Landroidx/biometric/BiometricManager;"):
+        _add(_bm, "from", f"(Landroid/content/Context;){_bm}", lambda a, c=_bm: JObject(c, {}))
+        _add(_bm, "canAuthenticate", "()I", lambda a: 11)   # BIOMETRIC_ERROR_NONE_ENROLLED
+        _add(_bm, "canAuthenticate", "(I)I", lambda a: 11)
+    BP = "Landroidx/biometric/BiometricPrompt;"
+    _add(BP, "<init>", "(Landroidx/fragment/app/FragmentActivity;Ljava/util/concurrent/Executor;Landroidx/biometric/BiometricPrompt$AuthenticationCallback;)V",
+         lambda a: a[0].fields.update({"_cb": a[3] if len(a) > 3 else None}) if a and isinstance(a[0], JObject) else None)
+    _add(BP, "authenticate", "(Landroidx/biometric/BiometricPrompt$PromptInfo;)V",
+         lambda a: _invoke_vm_or_stub(stubs, a[0].fields.get("_cb"), "Landroidx/biometric/BiometricPrompt$AuthenticationCallback;", "onAuthenticationError", "(ILjava/lang/CharSequence;)V", [11, JString("No biometrics enrolled")]) if a and isinstance(a[0], JObject) and isinstance(a[0].fields.get("_cb"), JObject) else None)
+    _add(BP, "cancelAuthentication", "()V", lambda a: None)
+
+    for _ms_cls, _ms_base in (
+        ("Landroid/provider/MediaStore$Images$Media;", "content://media/%s/images/media"),
+        ("Landroid/provider/MediaStore$Video$Media;", "content://media/%s/video/media"),
+        ("Landroid/provider/MediaStore$Audio$Media;", "content://media/%s/audio/media"),
+        ("Landroid/provider/MediaStore$Files;", "content://media/%s/file"),
+        ("Landroid/provider/MediaStore$Downloads;", "content://media/%s/downloads"),
+    ):
+        _add(_ms_cls, "getContentUri", "(Ljava/lang/String;)Landroid/net/Uri;",
+             lambda a, tpl=_ms_base: JObject("Landroid/net/Uri;", {"$uri": tpl % (_str_or_empty(a[0] if a else "external") or "external")}))
+
+    KS = "Ljava/security/KeyStore;"
+    ks_aliases = stubs.__dict__.setdefault("_keystore_aliases", {})
+    _add(KS, "setKeyEntry", "(Ljava/lang/String;Ljava/security/Key;[C[Ljava/security/cert/Certificate;)V",
+         lambda a: ks_aliases.__setitem__(_str_or_empty(a[1]), a[2]) if len(a) > 2 else None)
+    _add(KS, "setEntry", "(Ljava/lang/String;Ljava/security/KeyStore$Entry;Ljava/security/KeyStore$ProtectionParameter;)V",
+         lambda a: ks_aliases.__setitem__(_str_or_empty(a[1]), a[2].fields.get("_key") if isinstance(a[2], JObject) and "_key" in a[2].fields else a[2]) if len(a) > 2 else None)
+    _add(KS, "size", "()I", lambda a: len(ks_aliases))
+    _add(KS, "aliases", "()Ljava/util/Enumeration;",
+         lambda a: JObject("Ljava/util/Enumeration;", {"__items": [JString(k) for k in ks_aliases.keys()], "__idx": 0}))
+    _add(KS, "getCertificate", "(Ljava/lang/String;)Ljava/security/cert/Certificate;",
+         lambda a: a[0].fields.get("$certs", {}).get(_str_or_empty(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
 
 
 def install_g15_stubs(stubs) -> None:
@@ -5382,6 +8225,22 @@ def install_g15_stubs(stubs) -> None:
     _install_android_framework(stubs, _add, R, RB)
     _install_resources_and_notifications(stubs, _add, R, RB)
     _install_nio_net_ssl_time(stubs, _add, R, RB)
+    _install_audit_env_stubs(stubs, _add, R, RB)
+    _install_pkg4_jdk8_nio_ipc(stubs, _add, R, RB)
+
+    # Modulare HW-Provider (Wi-Fi / Sensoren / NFC / Audio / CameraX) uebernehmen Live-Upgrades ueber Alt-Stubs
+    try:
+        from core.hw.wifi_provider import install_wifi_stubs
+        from core.hw.location_sensors_provider import install_location_sensors_stubs
+        from core.hw.media_provider import install_media_stubs
+        from core.hw.system_events_provider import install_system_events_stubs
+
+        install_wifi_stubs(stubs)
+        install_location_sensors_stubs(stubs)
+        install_media_stubs(stubs)
+        install_system_events_stubs(stubs)
+    except Exception:
+        pass
 
     if getattr(stubs, "vm", None) is not None:
         seed_g15_statics(stubs, stubs.vm)

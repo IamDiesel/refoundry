@@ -40,13 +40,22 @@ class BreakpointHit(Exception):
 _M64 = (1 << 64) - 1
 
 
-def _classify_run_exc(e):
+def _classify_run_exc(e, eng=None):
     """Klassifiziert eine Run-Ausnahme fuer das Ergebnis-Dict.
 
     'maxins@0x..' / 'timeout@0x..' / 'stall@0x..' sind KEINE Abstuerze, sondern kontrollierte
     Budgets/Limits -> why='maxins'|'timeout'|'stall' mit Zieladresse (at/pc).
     Alles andere bleibt why='error'. Rein additiv; aendert keinen Erfolgspfad."""
     s = repr(e)
+    msg = str(e).strip()
+    if msg and (s.endswith("()") or msg not in s):
+        s = f"{type(e).__name__}: {msg}"
+    pc_fallback = None
+    if eng is not None:
+        try:
+            pc_fallback = int(getattr(eng.cpu, "pc", 0) or 0) & _M64
+        except Exception:
+            pc_fallback = None
     for tag, why in (("maxins@", "maxins"), ("timeout@", "timeout"), ("stall@", "stall")):
         if tag in s:
             pc = None
@@ -62,12 +71,17 @@ def _classify_run_exc(e):
                     pc = int(hexs, 16)
             except Exception:
                 pc = None
+            if pc is None:
+                pc = pc_fallback
             d = {"why": why, "error": s}
             if pc is not None:
                 d["at"] = f"0x{pc:x}"
                 d["pc"] = pc & _M64
             return d
-    return {"why": "error", "error": s}
+    out = {"why": "error", "error": s}
+    if pc_fallback is not None:
+        out["pc"] = pc_fallback
+    return out
 _ARENA_BASE = 0x70000000  # Scratch-Arena fuer Pointer/Buffer-Argumente (weit ueber den Lade-Segmenten)
 
 
@@ -85,8 +99,8 @@ class NativeEmuService:
                 pass  # EventBus darf einen Lauf nie sprengen
 
     # ---- Engine / Laden ---------------------------------------------------
-    def new_engine(self) -> Arm64Engine:
-        return Arm64Engine()
+    def new_engine(self, backend: str = "arm64mini", *, count_insns: bool = True) -> Arm64Engine:
+        return Arm64Engine(backend=str(backend or "arm64mini"), count_insns=bool(count_insns))
 
     def load_image(self, eng: Arm64Engine, image, apply_relocs: bool = False,
                    load_bias: int = 0) -> int:
@@ -141,7 +155,8 @@ class NativeEmuService:
     def run(self, eng: Arm64Engine, entry, args: Sequence[int] = (),
             mem_overrides=None, sp: Optional[int] = None,
             maxins: int = 2_000_000, image=None,
-            max_wall_s: Optional[float] = None) -> dict:
+            max_wall_s: Optional[float] = None,
+            fp_args=None) -> dict:
         """Fuehrt ab `entry` aus und liefert {ok, ret, x[], sp, lr, pc, flags}.
         Publiziert PROGRESS(start) / DONE bzw. UNKNOWN_INSTR / ERROR."""
         depth = int(getattr(eng, "_run_depth", 0) or 0)
@@ -157,6 +172,7 @@ class NativeEmuService:
                 int(c.z),
                 int(c.c),
                 int(c.vf),
+                [bytearray(v) for v in getattr(c, "v", ())],
                 bool(getattr(c, "stopped", False)),
                 getattr(c, "stop_reason", None),
             )
@@ -182,6 +198,9 @@ class NativeEmuService:
 
             try:
                 int_args, outbufs = self.materialize_args(eng, args)
+                if fp_args and hasattr(eng.cpu, "vset"):
+                    for fidx, raw_fp in fp_args:
+                        eng.cpu.vset(int(fidx), bytes(raw_fp))
             except Exception as e:
                 self._emit(NATIVE_EMU_ERROR, {"error": repr(e)})
                 return {"ok": False, "why": "args", "error": repr(e)}
@@ -201,7 +220,7 @@ class NativeEmuService:
                 return {"ok": False, "why": "unknown_instr", **d}
             except Exception as e:
                 self._emit(NATIVE_EMU_ERROR, {"error": repr(e)})
-                return {"ok": False, **_classify_run_exc(e)}
+                return {"ok": False, **_classify_run_exc(e, eng=eng)}
 
             stopped = bool(getattr(eng.cpu, "stopped", False))
             stop_reason = getattr(eng.cpu, "stop_reason", None)
@@ -212,6 +231,14 @@ class NativeEmuService:
                         "stopped": True, "stop_reason": "user_stop"}
 
             snap = self.snapshot_regs(eng)
+            v0_bytes = b""
+            try:
+                if hasattr(eng.cpu, "vget"):
+                    v0_bytes = bytes(eng.cpu.vget(0, 16))
+                elif hasattr(eng.cpu, "v") and eng.cpu.v:
+                    v0_bytes = bytes(eng.cpu.v[0])[:16]
+            except Exception:
+                pass
             out = {}
             for name, a, n in outbufs:
                 try:
@@ -219,7 +246,7 @@ class NativeEmuService:
                 except Exception:
                     pass
             self._emit(NATIVE_EMU_DONE, {"ret": int(ret) & _M64})
-            res = {"ok": True, "ret": int(ret) & _M64, **snap}
+            res = {"ok": True, "ret": int(ret) & _M64, "v0": v0_bytes, **snap}
             if stopped and not str(stop_reason or "").startswith("futex_stall"):
                 res["stopped"] = True
                 res["stop_reason"] = stop_reason or "stopped"
@@ -229,12 +256,16 @@ class NativeEmuService:
         finally:
             if saved is not None:
                 c = eng.cpu
-                sx, ssp, slr, spc, sn, sz, sc, svf, sstopped, sreason = saved
+                sx, ssp, slr, spc, sn, sz, sc, svf, sv, sstopped, sreason = saved
                 c.x[:] = sx
                 c.sp = ssp
                 c.lr = slr
                 c.pc = spc
                 c.n, c.z, c.c, c.vf = sn, sz, sc, svf
+                if hasattr(c, "v") and sv:
+                    for idx_v, vb in enumerate(sv):
+                        if idx_v < len(c.v):
+                            c.v[idx_v] = vb
                 c.stopped = sstopped
                 c.stop_reason = sreason
             eng._run_depth = depth
@@ -340,10 +371,32 @@ class NativeEmuService:
             self._emit(NATIVE_EMU_DONE, {"ret": res["ret"]})
         return res
 
+    def step_insn(self, eng: Arm64Engine) -> dict:
+        """Fuehrt genau EINE Instruktion/Stub am aktuellen pc aus (Probes ignoriert)."""
+        fn = getattr(eng.cpu, "step_insn", None) or eng.cpu.step_block
+        try:
+            pc = fn()
+        except iface.UnknownInstructionError as e:
+            d = {"pc": getattr(e, "pc", None), "raw": getattr(e, "raw", None),
+                 "mnem": getattr(e, "mnemonic", None), "encoding": getattr(e, "encoding", "")}
+            self._emit(NATIVE_UNKNOWN_INSTR, d)
+            return {"ok": False, "why": "unknown_instr", **d}
+        except Exception as e:
+            self._emit(NATIVE_EMU_ERROR, {"error": repr(e)})
+            return {"ok": False, **_classify_run_exc(e)}
+        done = (int(pc) == self._SENT)
+        snap = self.snapshot_regs(eng)
+        res = {"ok": True, "done": done, **snap}
+        if done:
+            res["ret"] = int(eng.cpu.x[0]) & _M64
+            self._emit(NATIVE_EMU_DONE, {"ret": res["ret"]})
+        return res
+
     def resume(self, eng: Arm64Engine, breakpoints=(), maxins: int = 2_000_000, image=None) -> dict:
         """Setzt am aktuellen pc fort bis zum naechsten Breakpoint oder bis zum Ende.
-        Springt zuerst EINEN Schritt ueber den aktuellen pc (sonst wuerde ein dort gesetzter
-        Breakpoint sofort wieder ausloesen); nutzt cpu.run_from (additiv)."""
+        Springt zuerst EINEN Instruktions-Schritt ueber den aktuellen pc (sonst wuerde ein dort
+        gesetzter Breakpoint sofort wieder ausloesen oder ein zweiter BP im selben Basisblock
+        uebersprungen); nutzt cpu.run_from (additiv)."""
         if int(eng.cpu.pc) == self._SENT:
             return {"ok": True, "paused": False, "done": True,
                     "ret": int(eng.cpu.x[0]) & _M64, **self.snapshot_regs(eng)}
@@ -353,9 +406,10 @@ class NativeEmuService:
                 bps.append(self.resolve_entry(b, image))
             except Exception:
                 pass
-        # 1) ein Schritt ueber den aktuellen pc
+        # 1) genau eine Instruktion ueber den aktuellen pc (erhaelt Mid-Block-BPs direkt dahinter)
         try:
-            pc = eng.cpu.step_block()
+            _step1 = getattr(eng.cpu, "step_insn", None) or eng.cpu.step_block
+            pc = _step1()
         except iface.UnknownInstructionError as e:
             # Einheitliche Felder fuer Coverage-Loop + GUI (pc/raw/mnem/encoding).
             d = {"pc": getattr(e, "pc", None), "raw": getattr(e, "raw", None),
@@ -475,26 +529,65 @@ class NativeEmuService:
             installed.append(addr)
         return installed
 
-    # ---- Snapshot (Mem-Seiten + Register) ---------------------------------
+    # ---- Snapshot (Mem-Seiten + Register; arm64mini & Unicorn) -------------
     def save_snapshot(self, eng: Arm64Engine, path: str) -> str:
-        """Speichert Mem-Seiten + Register nach `path` (lzma-komprimiertes pickle)."""
+        """Speichert Mem-Seiten + alle CPU-/NEON-Register nach `path` (lzma-komprimiertes pickle)."""
         import pickle, lzma
         m = eng.mem.m
-        pages = {int(p): bytes(b) for p, b in getattr(m, "pages", {}).items()}
+        raw_pages = getattr(m, "pages", None)
+        if isinstance(raw_pages, dict) and raw_pages:
+            pages = {int(p): bytes(b) for p, b in raw_pages.items()}
+        elif isinstance(getattr(m, "_mapped", None), dict):
+            psize = int(getattr(m, "PAGE", 4096) or 4096)
+            pages = {}
+            for pg in list(m._mapped.keys()):
+                try:
+                    pages[int(pg)] = bytes(m.rb(int(pg), psize))
+                except Exception:
+                    pass
+        else:
+            pages = {}
         c = eng.cpu
-        regs = {"x": [int(c.x[i]) & _M64 for i in range(31)],
-                "sp": int(c.sp) & _M64, "lr": int(c.lr) & _M64}
+        v_regs = []
+        for i in range(32):
+            try:
+                if hasattr(c, "vget"):
+                    v_regs.append(bytes(c.vget(i, 16)))
+                elif hasattr(c, "v") and i < len(c.v):
+                    v_regs.append(bytes(c.v[i])[:16])
+            except Exception:
+                pass
+        regs = {
+            "x": [int(c.x[i]) & _M64 for i in range(31)],
+            "sp": int(c.sp) & _M64,
+            "lr": int(c.lr) & _M64,
+            "pc": int(getattr(c, "pc", 0) or 0) & _M64,
+            "n": int(getattr(c, "n", 0) or 0) & 1,
+            "z": int(getattr(c, "z", 0) or 0) & 1,
+            "c": int(getattr(c, "c", 0) or 0) & 1,
+            "vf": int(getattr(c, "vf", 0) or 0) & 1,
+            "tpidr_el0": int(getattr(c, "tpidr_el0", 0) or 0) & _M64,
+            "v": v_regs,
+        }
         with lzma.open(path, "wb", preset=1) as f:
-            pickle.dump({"v": 1, "pages": pages, "regs": regs}, f, protocol=4)
+            pickle.dump({"v": 2, "pages": pages, "regs": regs}, f, protocol=4)
         return path
 
     def load_snapshot(self, eng: Arm64Engine, path: str) -> dict:
-        """Stellt Mem-Seiten + Register aus `path` wieder her (invalidiert Block-Caches)."""
+        """Stellt Mem-Seiten + Register aus `path` wieder her (arm64mini & Unicorn)."""
         import pickle, lzma
         with lzma.open(path, "rb") as f:
             d = pickle.load(f)
         m = eng.mem.m
-        m.pages = {int(p): bytearray(b) for p, b in d.get("pages", {}).items()}
+        snap_pages = d.get("pages", {})
+        if hasattr(m, "pages"):
+            m.pages = {int(p): bytearray(b) for p, b in snap_pages.items()}
+        elif hasattr(m, "wb"):
+            for p, b in snap_pages.items():
+                try:
+                    m.wb(int(p), bytes(b))
+                except Exception:
+                    pass
         for cache in ("u32", "u64"):
             if hasattr(m, cache):
                 try:
@@ -509,10 +602,30 @@ class NativeEmuService:
             c.sp = int(r["sp"]) & _M64
         if "lr" in r:
             c.lr = int(r["lr"]) & _M64
+            if len(c.x) > 30:
+                c.x[30] = int(r["lr"]) & _M64
+        if "pc" in r:
+            c.pc = int(r["pc"]) & _M64
+        for fk in ("n", "z", "c", "vf"):
+            if fk in r and hasattr(c, fk):
+                setattr(c, fk, int(r[fk]) & 1)
+        if "tpidr_el0" in r and hasattr(c, "tpidr_el0"):
+            c.tpidr_el0 = int(r["tpidr_el0"]) & _M64
+        if "v" in r:
+            for idx_v, vb in enumerate(r["v"][:32]):
+                try:
+                    if hasattr(c, "vset"):
+                        c.vset(idx_v, bytes(vb))
+                    elif hasattr(c, "v") and idx_v < len(c.v):
+                        c.v[idx_v] = bytearray(bytes(vb)[:16].ljust(16, b"\x00"))
+                except Exception:
+                    pass
         try:
             c.cache = {}; c.tcache = {}; c.bb = {}
             if hasattr(m, "_code_pages"):
                 m._code_pages = set()
+            if hasattr(c, "invalidate_code") and snap_pages:
+                c.invalidate_code(min(snap_pages), (max(snap_pages) - min(snap_pages)) + 4096)
         except Exception:
             pass
         return r

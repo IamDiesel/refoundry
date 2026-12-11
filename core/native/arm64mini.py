@@ -27,8 +27,14 @@ PAGE=0x1000; M64=(1<<64)-1
 class Mem:
     _U32_OK=(memoryview(bytearray(4)).cast('I').itemsize==4)
     _U64_OK=(memoryview(bytearray(8)).cast('Q').itemsize==8)
-    def __init__(self): self.pages={}; self.u32={}; self.u64={}; self._code_pages=set(); self._cpus=[]
+    def __init__(self): self.pages={}; self.u32={}; self.u64={}; self._code_pages=set(); self._cpus=[]; self._dirty_pages=set()
     def _inv(self,a,sz):
+        dp=getattr(self,"_dirty_pages",None)
+        if dp is not None:
+            p0_d=a&~(PAGE-1); p1_d=(a+max(sz,1)-1)&~(PAGE-1)
+            if p0_d==p1_d: dp.add(p0_d)
+            else:
+                for pg in range(p0_d,p1_d+1,PAGE): dp.add(pg)
         cp=getattr(self,"_code_pages",None)
         if not cp: return
         p0=a>>12; p1=(a+max(sz,1)-1)>>12
@@ -199,6 +205,28 @@ def _aes_inv_mixcolumns(s):
         o[c*4+3]=_gm(a[0],11)^_gm(a[1],13)^_gm(a[2],9)^_gm(a[3],14)
     return o
 
+class _WatchedDict(dict):
+    def __init__(self, initial=None, on_change=None):
+        super().__init__(initial or {})
+        self._on_change=on_change
+    def _hit(self):
+        cb=getattr(self,"_on_change",None)
+        if cb is not None: cb()
+    def __setitem__(self,k,v): super().__setitem__(k,v); self._hit()
+    def __delitem__(self,k): super().__delitem__(k); self._hit()
+    def pop(self,*a):
+        ex=bool(a and a[0] in self); r=super().pop(*a)
+        if ex: self._hit()
+        return r
+    def popitem(self): r=super().popitem(); self._hit(); return r
+    def clear(self):
+        if len(self): super().clear(); self._hit()
+    def update(self,*a,**kw): super().update(*a,**kw); self._hit()
+    def setdefault(self,k,d=None):
+        ab=k not in self; r=super().setdefault(k,d)
+        if ab: self._hit()
+        return r
+
 class CPU:
     def __init__(self, mem, stub=None):
         self.m=mem; self.x=[0]*31; self.sp=0; self.lr=0
@@ -206,9 +234,12 @@ class CPU:
         self.n=self.z=self.c=self.vf=0
         self.v=[bytearray(16) for _ in range(32)]   # SIMD/FP register file (128-bit each)
         self.md=None   # lazy: capstone erst bei cache-miss
-        self.stub=stub or {}; self.cache={}; self.tcache={}; self.bb={}; self.probes={}
+        self.cache={}; self.tcache={}; self.bb={}
+        self.stub=_WatchedDict(stub or {}, on_change=self.bb.clear)
+        self.probes=_WatchedDict({}, on_change=self.bb.clear)
         self.inline_loops=True   # Self-Loop-JIT-Inlining; Analyse/Profiling: False fuer exakte maxins/Block-Counts
         self.tpidr_el0=0
+        self.insn_count=0
         self.stopped=False
         self.stop_reason=None
         self._REG={}
@@ -259,16 +290,127 @@ class CPU:
         self.v[idx]=buf
     def _neon(self,m,T,o,nxt):
         """Handle SIMD/FP data ops. Return nxt if handled, else None."""
-        # fmov between scalar FP and GP / immediate
+        # fmov between scalar FP and GP / FP / immediate
         if m=="fmov":
             d=self._vinfo(T[0]); s=self._vinfo(T[1]) if len(T)>1 else None
+            if d is not None and s is not None and "." not in T[0] and "." not in T[1]:
+                self.vset(d[0], self.v[s[0]][:d[1]]); return nxt
             if d is not None and s is None and not T[1].startswith("#"):   # fmov Sd, Wn / Dd, Xn
                 self.vset(d[0], (self.rd(T[1])&((1<<(8*d[1]))-1)).to_bytes(d[1],"little")); return nxt
             if d is None and s is not None:                                # fmov Wd, Sn / Xd, Dn
                 self.wr(T[0], int.from_bytes(self.v[s[0]][:self.is32(T[0]) and 4 or 8],"little")); return nxt
-            if d is not None and T[1].startswith("#"):                     # fmov Sd/Dd, #imm (rare) -> store raw 0
-                self.vset(d[0], b"\x00"*d[1]); return nxt
+            if d is not None and T[1].startswith("#"):                     # fmov Sd/Dd, #imm
+                fmt="<f" if d[1]==4 else "<d"
+                try:
+                    fv=float(T[1][1:].strip())
+                    self.vset(d[0], struct.pack(fmt, fv))
+                except Exception:
+                    self.vset(d[0], b"\x00"*d[1])
+                return nxt
             return None
+        if m in ("fadd","fsub","fmul","fdiv") and T and "." not in T[0]:
+            d=self._vinfo(T[0]); s1=self._vinfo(T[1]); s2=self._vinfo(T[2])
+            if d is not None and s1 is not None and s2 is not None and d[1] in (4,8):
+                fmt="<f" if d[1]==4 else "<d"
+                a=struct.unpack(fmt, bytes(self.v[s1[0]][:d[1]]))[0]
+                b=struct.unpack(fmt, bytes(self.v[s2[0]][:d[1]]))[0]
+                if m=="fadd": r=a+b
+                elif m=="fsub": r=a-b
+                elif m=="fmul": r=a*b
+                else:
+                    if b==0.0:
+                        import math as _m
+                        r=float("nan") if a==0.0 or _m.isnan(a) else _m.copysign(float("inf"), a)*(1.0 if not _m.copysign(1.0,b)<0 else -1.0)
+                    else: r=a/b
+                self.vset(d[0], struct.pack(fmt, r)); return nxt
+        if m in ("fcmp","fcmpe") and T:
+            import math as _m
+            s1=self._vinfo(T[0]); s2=self._vinfo(T[1]) if len(T)>1 else None
+            if s1 is not None and s1[1] in (4,8):
+                fmt="<f" if s1[1]==4 else "<d"
+                a=struct.unpack(fmt, bytes(self.v[s1[0]][:s1[1]]))[0]
+                if len(T)>1 and (T[1].startswith("#") or T[1] in ("#0.0","0.0")):
+                    b=0.0
+                elif s2 is not None:
+                    b=struct.unpack(fmt, bytes(self.v[s2[0]][:s1[1]]))[0]
+                else:
+                    b=0.0
+                if _m.isnan(a) or _m.isnan(b):
+                    self.n,self.z,self.c,self.vf=0,0,1,1
+                elif a==b:
+                    self.n,self.z,self.c,self.vf=0,1,1,0
+                elif a<b:
+                    self.n,self.z,self.c,self.vf=1,0,0,0
+                else:
+                    self.n,self.z,self.c,self.vf=0,0,1,0
+                return nxt
+        if m=="fcsel" and len(T)>=4:
+            d=self._vinfo(T[0]); s1=self._vinfo(T[1]); s2=self._vinfo(T[2])
+            if d is not None and s1 is not None and s2 is not None:
+                pick=s1 if self._cond(T[3]) else s2
+                self.vset(d[0], self.v[pick[0]][:d[1]]); return nxt
+        if m in ("fabs","fneg","fsqrt") and len(T)>=2 and "." not in T[0]:
+            import math as _m
+            d=self._vinfo(T[0]); s=self._vinfo(T[1])
+            if d is not None and s is not None and d[1] in (4,8):
+                fmt="<f" if d[1]==4 else "<d"
+                fv=struct.unpack(fmt, bytes(self.v[s[0]][:d[1]]))[0]
+                if m=="fabs": r=abs(fv)
+                elif m=="fneg": r=-fv
+                else: r=float("nan") if fv<0 else _m.sqrt(fv)
+                self.vset(d[0], struct.pack(fmt, r)); return nxt
+        if m=="fcvt" and len(T)>=2:
+            d=self._vinfo(T[0]); s=self._vinfo(T[1])
+            if d is not None and s is not None and s[1] in (4,8) and d[1] in (4,8):
+                sfmt="<f" if s[1]==4 else "<d"
+                dfmt="<f" if d[1]==4 else "<d"
+                fv=struct.unpack(sfmt, bytes(self.v[s[0]][:s[1]]))[0]
+                self.vset(d[0], struct.pack(dfmt, fv)); return nxt
+        if m in ("fcvtzs","fcvtzu","fcvtpu","fcvtps","fcvtmu","fcvtms","fcvtau","fcvtas","fcvtns","fcvtnu") and len(T)>=2 and "." not in T[1]:
+            s=self._vinfo(T[1])
+            if s is not None and s[1] in (4,8):
+                import math as _m
+                from decimal import Decimal as _Dec, ROUND_HALF_UP as _RHU, ROUND_HALF_EVEN as _RHE
+                fmt="<f" if s[1]==4 else "<d"
+                fv=struct.unpack(fmt, bytes(self.v[s[0]][:s[1]]))[0]
+                bits=32 if self.is32(T[0]) else 64
+                signed = m.endswith("s")
+                rmode = m[4]
+                if _m.isnan(fv):
+                    iv = 0
+                elif _m.isinf(fv):
+                    if signed:
+                        iv = -(1<<(bits-1)) if fv < 0 else (1<<(bits-1))-1
+                    else:
+                        iv = 0 if fv < 0 else (1<<bits)-1
+                else:
+                    if rmode == "z":
+                        iv = int(fv)
+                    elif rmode == "p":
+                        iv = int(_m.ceil(fv))
+                    elif rmode == "m":
+                        iv = int(_m.floor(fv))
+                    elif rmode == "a":
+                        iv = int(_Dec.from_float(fv).to_integral_value(rounding=_RHU))
+                    else:  # 'n' ties-to-even
+                        iv = int(_Dec.from_float(fv).to_integral_value(rounding=_RHE))
+                    if signed:
+                        lo = -(1<<(bits-1)); hi = (1<<(bits-1))-1
+                        if iv < lo: iv = lo
+                        elif iv > hi: iv = hi
+                    else:
+                        hi = (1<<bits)-1
+                        if iv < 0: iv = 0
+                        elif iv > hi: iv = hi
+                self.wr(T[0], iv&((1<<bits)-1)); return nxt
+        if m in ("scvtf","ucvtf") and T and "." not in T[0]:
+            d=self._vinfo(T[0])
+            if d is not None and d[1] in (4,8):
+                bits=32 if self.is32(T[1]) else 64
+                raw=self.rd(T[1])&((1<<bits)-1)
+                val=_sx(raw,bits) if m=="scvtf" else raw
+                fmt="<f" if d[1]==4 else "<d"
+                self.vset(d[0], struct.pack(fmt, float(val))); return nxt
         if m in ("st1","ld1","st2","ld2","st3","ld3","st4","ld4","ld1r","ld2r","ld3r","ld4r"):
             addr=self._memaddr(o[o.rindex("["):])
             inner=o[o.index("{")+1:o.index("}")]
@@ -633,6 +775,15 @@ class CPU:
         elif hasattr(self.m,"_code_pages"):
             self.m._code_pages.add(pc>>12)
         self.pc=blk(self); return self.pc
+    def step_insn(self):
+        """Schritt 5b (additiv): fuehrt genau EINE Instruktion (oder einen Stub) am aktuellen pc aus."""
+        SENT=0xdead0000
+        pc=getattr(self,"pc",0)
+        if pc==SENT: return SENT
+        fn=self.stub.get(pc)
+        if fn is not None:
+            nxt=fn(self); self.pc=(nxt if type(nxt) is int else self.lr); return self.pc
+        self.pc=self.step(self.fetch(pc)); return self.pc
     # ===== Basic-Block-JIT: heisse GP-Instruktionen -> direktes Python; Rest -> step() =====
     _JTERM=("b","bl","blr","br","ret","cbz","cbnz","tbz","tbnz","brk","svc","hlt")
     _CONDX={"eq":"(cpu.z==1)","ne":"(cpu.z==0)","cs":"(cpu.c==1)","hs":"(cpu.c==1)",
@@ -752,7 +903,7 @@ class CPU:
     def _emit(self,ins):
         m=ins[1]; o=ins[2]; T=self._opsplit(o)
         w32=lambda t:t.strip().lower()[:1]=='w'
-        if m in ("nop","hint","isb","dmb","dsb","sev","sevl","wfe","yield","csdb","pssbb","prfm","prfum"): return ["pass"]
+        if m in ("nop","hint","isb","dmb","dsb","sev","sevl","wfe","yield","csdb","pssbb","prfm","prfum","bti","paciasp","autiasp","pacibsp","autibsp","xpaclri"): return ["pass"]
         if m in ("adrp","adr"):
             try: v=int(T[1].strip()[1:],0)&M64
             except: return None
@@ -905,13 +1056,17 @@ class CPU:
         if m in ("cset","csetm"):
             cx=self._condx(T[1]) or "cpu._cond(%r)"%T[1].strip(); val="M64" if m=="csetm" else "1"
             s=self._dv(T[0],"%s if %s else 0"%(val,cx)); return None if s is None else [s]
-        if m=="ldp":
+        if m in ("ldp","ldpsw"):
             if "." in T[0] or "." in T[1]: return None
             r=self._addr(o)
             if r is None: return None
-            addr,pre=r; sz=4 if w32(T[0]) else 8
-            if sz==8: s0=self._dv(T[0],"m.r64(_ea)"); s1=self._dv(T[1],"m.r64(_ea+8)")
-            else: s0=self._dv(T[0],"m.r(_ea,%d)"%sz); s1=self._dv(T[1],"m.r(_ea+%d,%d)"%(sz,sz))
+            addr,pre=r
+            if m=="ldpsw":
+                s0=self._dv(T[0],"_sx(m.r(_ea,4),32)"); s1=self._dv(T[1],"_sx(m.r(_ea+4,4),32)")
+            else:
+                sz=4 if w32(T[0]) else 8
+                if sz==8: s0=self._dv(T[0],"m.r64(_ea)"); s1=self._dv(T[1],"m.r64(_ea+8)")
+                else: s0=self._dv(T[0],"m.r(_ea,%d)"%sz); s1=self._dv(T[1],"m.r(_ea+%d,%d)"%(sz,sz))
             return None if (s0 is None or s1 is None) else pre+["_ea=%s"%addr, s0, s1]
         if m=="stp":
             if "." in T[0] or "." in T[1]: return None
@@ -1031,31 +1186,37 @@ class CPU:
         return None
     def _compile_block(self,pc0):
         insns=[]; stmts=[]; pc=pc0; term=False; loop_cont=None; loop_next=0
+        probes=self.probes; stub=self.stub
+        allow_loop=self.inline_loops and (pc0 not in probes) and (pc0 not in stub)
         while True:
+            if pc!=pc0 and ((probes and pc in probes) or (stub and pc in stub)):
+                stmts.append(" return %d"%pc); term=True; break
             ins=self.fetch(pc); k=len(insns); insns.append(ins)
             m=ins[1]
             if m in self._JTERM or m[:2]=="b.":
-                cont=self._selfloop_cond(ins,pc0) if self.inline_loops else None
+                cont=self._selfloop_cond(ins,pc0) if allow_loop else None
                 if cont is not None:
                     loop_cont=cont; loop_next=pc+4; term=True; break
                 ts=self._emit_term(ins,pc+4)
-                stmts.append(" "+(ts if ts is not None else "return cpu.step(INS[%d])"%k)); term=True; break
+                stmts.append(" "+(ts if ts is not None else "return cpu.step(INS[%d],True)"%k)); term=True; break
             body=self._emit(ins)
-            if body is None: stmts.append(" cpu.step(INS[%d])"%k)
+            if body is None: stmts.append(" cpu.step(INS[%d],True)"%k)
             else:
                 for s in body: stmts.append(" "+s)
             pc+=4
             if len(insns)>=400:
                 stmts.append(" return %d"%pc); term=True; break
+        n_ins=len(insns)
         if loop_cont is not None:
             inner="".join("  "+st[1:]+"\n" for st in stmts)
             src=(f"def _blk(cpu):\n x=cpu.x; m=cpu.m; _lc=0\n while True:\n"
                  f"  if cpu.stopped: return {pc0}\n"
+                 f"  cpu.insn_count+={n_ins}\n"
                  +inner
                  +f"  if {loop_cont}:\n   _lc+=1\n   if _lc>=4096: return {pc0}\n   continue\n"
                  f"  return {loop_next}\n")
         else:
-            src="def _blk(cpu):\n x=cpu.x; m=cpu.m\n"+"\n".join(stmts)+("\n" if term else "\n return %d\n"%pc)
+            src=f"def _blk(cpu):\n x=cpu.x; m=cpu.m; cpu.insn_count+={n_ins}\n"+"\n".join(stmts)+("\n" if term else "\n return %d\n"%pc)
         cp=getattr(self.m,"_code_pages",None)
         if cp is not None and insns:
             for pg in range(pc0>>12,(insns[-1][0]>>12)+1): cp.add(pg)
@@ -1146,7 +1307,9 @@ class CPU:
         bits=32 if w else 64; r=(a&b)&((1<<bits)-1)
         self.z=1 if r==0 else 0; self.n=(r>>(bits-1))&1
         return a&b
-    def step(self,ins):
+    def step(self,ins,_from_blk=False):
+        if not _from_blk:
+            self.insn_count+=1
         pc=ins[0]; nxt=pc+4; m=ins[1]; o=ins[2]
         T=self.tcache.get(pc)
         if T is None:
@@ -1176,7 +1339,7 @@ class CPU:
                 sh=int(shp.strip().split("#")[-1],0); return (val<<sh)&M64
             return int(t[1:],0)
         # ---- NEON/SIMD data ops dispatched before GP handlers (eor/and/add/mov collide by mnemonic) ----
-        if m in ("fmov","dup","neg","not","mvn","shl","ushr","sshr","ushl","sshl","ushll","ushll2","sshll","sshll2","uxtl","uxtl2","sxtl","sxtl2","sri","sli","st1","ld1","umov","smov","ins","abs","cmeq","cmtst","cmhi","cmhs","cmgt","cmge","rev16","rev32","rev64","tbl","tbx","ext","zip1","zip2","uzp1","uzp2","trn1","trn2","cnt","addp","uaddlv","saddlv","addv","aese","aesmc","aesd","aesimc","bsl","bit","bif") \
+        if m in ("fmov","fadd","fsub","fmul","fdiv","fcvtzs","fcvtzu","fcvtpu","fcvtps","fcvtmu","fcvtms","fcvtau","fcvtas","fcvtns","fcvtnu","scvtf","ucvtf","dup","neg","not","mvn","shl","ushr","sshr","ushl","sshl","ushll","ushll2","sshll","sshll2","uxtl","uxtl2","sxtl","sxtl2","sri","sli","st1","ld1","umov","smov","ins","abs","cmeq","cmtst","cmhi","cmhs","cmgt","cmge","rev16","rev32","rev64","tbl","tbx","ext","zip1","zip2","uzp1","uzp2","trn1","trn2","cnt","addp","uaddlv","saddlv","addv","aese","aesmc","aesd","aesimc","bsl","bit","bif") \
            or (m in ("and","orr","eor","bic","orn","add","sub","mul","mla","mls") and self._vinfo(T[0]) is not None):
             r=self._neon(m,T,o,nxt)
             if r is not None: return r
@@ -1332,6 +1495,39 @@ class CPU:
         if m in ("stlxr","stxr"):   # store-exclusive: status reg T[0], value T[1], [T[2]]
             addr=self._memaddr(o[o.index("["):])
             v=self.rd(T[1]); self.m.w(addr,v,4 if self.is32(T[1]) else 8); self.wr(T[0],0); return nxt
+        if m in ("cas","casa","casal","casl","casb","casab","casalb","caslb","cash","casah","casalh","cashl","caslh") and len(T)>=3:
+            addr=self._memaddr(o[o.index("["):])
+            nb=1 if m.endswith(("b",)) else (2 if m.endswith(("h",)) else (4 if self.is32(T[0]) else 8))
+            cur=self.m.r(addr, nb); exp=self.rd(T[0])&((1<<(8*nb))-1); newv=self.rd(T[1])&((1<<(8*nb))-1)
+            if cur==exp: self.m.w(addr, newv, nb)
+            self.wr(T[0], cur); return nxt
+        if m in ("swp","swpa","swpal","swpl","swpb","swpab","swpalb","swplb","swph","swpah","swpalh","swplh") and len(T)>=3:
+            addr=self._memaddr(o[o.index("["):])
+            nb=1 if m.endswith(("b",)) else (2 if m.endswith(("h",)) else (4 if self.is32(T[0]) else 8))
+            cur=self.m.r(addr, nb); newv=self.rd(T[0])&((1<<(8*nb))-1)
+            self.m.w(addr, newv, nb); self.wr(T[1], cur); return nxt
+        if m in ("ldadd","ldadda","ldaddal","ldaddl","ldaddb","ldaddab","ldaddalb","ldaddlb","ldaddh","ldaddah","ldaddalh","ldaddlh","stadd","staddl") and len(T)>=2:
+            addr=self._memaddr(o[o.index("["):])
+            nb=1 if m.endswith(("b",)) else (2 if m.endswith(("h",)) else (4 if self.is32(T[0]) else 8))
+            cur=self.m.r(addr, nb); addv=self.rd(T[0]); mask=(1<<(8*nb))-1
+            self.m.w(addr, (cur+addv)&mask, nb)
+            if m.startswith("ld") and len(T)>=3: self.wr(T[1], cur)
+            return nxt
+        if m in ("crc32b","crc32h","crc32w","crc32x","crc32cb","crc32ch","crc32cw","crc32cx") and len(T)>=3:
+            import zlib as _zlib
+            crc_in=self.rd(T[1])&0xffffffff
+            nb=1 if m.endswith("b") else (2 if m.endswith("h") else (4 if m.endswith("w") else 8))
+            data=(self.rd(T[2])&((1<<(8*nb))-1)).to_bytes(nb,"little")
+            if "crc32c" in m:
+                c=crc_in
+                for byte in data:
+                    c^=byte
+                    for _ in range(8):
+                        c=(c>>1)^0x82F63B78 if (c&1) else (c>>1)
+                self.wr(T[0], c&0xffffffff)
+            else:
+                self.wr(T[0], (_zlib.crc32(data, crc_in^0xffffffff)^0xffffffff)&0xffffffff)
+            return nxt
         # ---- SIMD/FP load/store (q/d/s/h/b and v<N>) ----
         if m in ("ldr","ldur","str","stur","ldp","stp","ldnp","stnp") and self._vinfo(T[0]) is not None:
             vi0=self._vinfo(T[0]); addr=self._memaddr(o[o.index("["):])
@@ -1392,6 +1588,9 @@ class CPU:
             addr=self._memaddr(o[o.index("["):])
             sz=4 if self.is32(T[0]) else 8
             self.wr(T[0],self.m.r(addr,sz)); self.wr(T[1],self.m.r(addr+sz,sz)); return nxt
+        if m=="ldpsw":
+            addr=self._memaddr(o[o.index("["):])
+            self.wr(T[0],_sx(self.m.r(addr,4),32)); self.wr(T[1],_sx(self.m.r(addr+4,4),32)); return nxt
         if m=="b": return int(T[0][1:],0)
         if m.startswith("b."):
             cc=m[2:];
@@ -1435,10 +1634,31 @@ class CPU:
             else: r=(-n)&M64 if hit else n
             self.wr(T[0],r); return nxt
         if m=="mrs":
-            self.wr(T[0], int(getattr(self, "tpidr_el0", 0)) & M64); return nxt
+            sr=T[1].lower() if len(T)>1 else ""
+            if "nzcv" in sr:
+                val=((self.n&1)<<31)|((self.z&1)<<30)|((self.c&1)<<29)|((self.vf&1)<<28)
+            elif "fpcr" in sr:
+                val=int(getattr(self,"fpcr",0))&0xffffffff
+            elif "fpsr" in sr:
+                val=int(getattr(self,"fpsr",0))&0xffffffff
+            elif "cntvct" in sr:
+                val=int(getattr(self,"insn_count",0) or 0)*100
+            elif "dczid" in sr:
+                val=0x04
+            else:
+                val=int(getattr(self, "tpidr_el0", 0)) & M64
+            self.wr(T[0], val); return nxt
         if m=="msr":
-            if T and "tpidr_el0" in T[0].lower() and len(T)>1:
-                self.tpidr_el0=self.rd(T[1])&M64
+            if T and len(T)>1:
+                dr=T[0].lower()
+                if "tpidr_el0" in dr:
+                    self.tpidr_el0=self.rd(T[1])&M64
+                elif "nzcv" in dr:
+                    v=self.rd(T[1]); self.n=(v>>31)&1; self.z=(v>>30)&1; self.c=(v>>29)&1; self.vf=(v>>28)&1
+                elif "fpcr" in dr:
+                    self.fpcr=self.rd(T[1])&0xffffffff
+                elif "fpsr" in dr:
+                    self.fpsr=self.rd(T[1])&0xffffffff
             return nxt
         if m=="nop": return nxt
         if m in("uxtb","uxth","uxtw","sxtb","sxth","sxtw"):
@@ -1521,7 +1741,7 @@ class CPU:
             else:
                 bits=32 if self.is32(T[0]) else 64; sa=_sx(a,bits);sb=_sx(b,bits); q=abs(sa)//abs(sb); r=(q if (sa<0)==(sb<0) else -q)&M64
             self.wr(T[0],r&M64); return nxt
-        if m=="dmb" or m=="dsb" or m=="isb" or m=="prfm" or m=="hint" or m=="sevl" or m=="yield": return nxt
+        if m in ("dmb","dsb","isb","prfm","hint","sevl","yield","bti","paciasp","autiasp","pacibsp","autibsp","xpaclri"): return nxt
         if m=="svc" or m=="hvc" or m=="smc":
             hk=getattr(self,"_svc_hook",None)
             if hk is not None:

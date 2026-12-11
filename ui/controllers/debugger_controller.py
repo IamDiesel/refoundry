@@ -13,11 +13,7 @@ import os
 import glob
 import threading
 
-DEFAULT_SMALI = (
-    "# Smali hier einfuegen oder per 'Aus Studio laden' holen\n"
-    ".method public static dbl(I)I\n    .locals 1\n"
-    "    add-int v0, p0, p0\n    return v0\n.end method\n"
-)
+DEFAULT_SMALI = "# Smali hier einfuegen oder per 'Aus Studio laden' holen\n"
 
 
 class DebuggerController:
@@ -50,8 +46,8 @@ class DebuggerController:
         self.glass_surface = None
         self._hermes_client = None
         self.net_log = None      # NetLog des gläsernen Laufs (Netz-Säule K-Track)
-        self._net_responder = None  # Responder (None = Record-Modus, leeres 200)
-        self.net_mode = "mock"      # AP1.5: "mock" | "live" | "db_replay"
+        self._net_responder = None  # Responder (None = Ask/Offline-Gate)
+        self.net_mode = "ask"       # "ask" | "offline" | "replay" | "db_replay" | "live"
         self._api_db = None
         self._mock_hint_urls = set()
         self.native_fusion = True   # gläserner Lauf mit echter arm64-Engine (Java<->nativ in einem Lauf)
@@ -103,14 +99,20 @@ class DebuggerController:
         try:
             from core.java.seam_config import SeamConfig
             from core.java.glass_runner import InstanceState, ProjectSnapshotService
+            from core.java.engine_settings import EngineSettings
             self.seam_config = SeamConfig.from_profile("self_cache")
             self.seam_config.persist_appdata = bool(self.persist_session)
             self.instance_state = InstanceState(zone=self.zone, apply_patches=self.apply_patches)
             self.snapshot_service = ProjectSnapshotService(base_dir=self._base_dir())
+            existing_es = getattr(self.app, "engine_settings", None) if self.app is not None else None
+            self.engine_settings = existing_es if isinstance(existing_es, EngineSettings) else EngineSettings.load(self._base_dir())
+            if self.app is not None and not isinstance(existing_es, EngineSettings):
+                self.app.engine_settings = self.engine_settings
         except Exception:
             self.seam_config = None
             self.instance_state = None
             self.snapshot_service = None
+            self.engine_settings = None
         self._active_pkg = ""
         try:
             from core.application.event_bus import EventBus
@@ -344,6 +346,85 @@ class DebuggerController:
         except Exception:
             pass
 
+    def _get_hermes_debugger(self, create: bool = True):
+        f = getattr(self, "_fusion", None)
+        if not isinstance(f, dict) or not f.get("eng"):
+            return None
+        hd = f.get("hermes_dbg")
+        if hd is None and create:
+            from core.native.hermes_hbc_debug import HermesHbcDebugger
+            hd = HermesHbcDebugger(f["eng"])
+            f["hermes_dbg"] = hd
+        return hd
+
+    def _hermes_snapshot_cached(self):
+        hd = self._get_hermes_debugger(create=False)
+        return hd.snapshot() if hd is not None else getattr(self, "_last_hermes_snap", None)
+
+    def _hermes_scan(self):
+        hd = self._get_hermes_debugger(create=True)
+        if hd is None:
+            return {"modules": [], "breakpoints": [], "last_stop": None, "functions": []}
+        hd.discover_in_ram()
+        snap = hd.snapshot()
+        mods = snap.get("modules") or []
+        snap["functions"] = self._hermes_list_functions(mods[0]["base_va"], limit=250) if mods else []
+        self._last_hermes_snap = snap
+        return snap
+
+    def _hermes_list_functions(self, base_va, query: str = "", limit: int = 250):
+        hd = self._get_hermes_debugger(create=False)
+        if hd is None:
+            return []
+        va = int(base_va, 16) if isinstance(base_va, str) else int(base_va)
+        rows = hd.functions(va, query=query, limit=limit)
+        for r in rows:
+            r["module_base"] = hex(va)
+        return rows
+
+    def _hermes_disasm(self, base_va, func_id: int):
+        hd = self._get_hermes_debugger(create=False)
+        if hd is None:
+            return []
+        va = int(base_va, 16) if isinstance(base_va, str) else int(base_va)
+        return hd.disassemble_function(va, int(func_id), max_insns=200)
+
+    def _hermes_set_bp(self, base_va, func_id: int):
+        hd = self._get_hermes_debugger(create=True)
+        if hd is None:
+            return self._hermes_scan()
+        va = int(base_va, 16) if isinstance(base_va, str) else int(base_va)
+        hd.set_function_breakpoint(va, int(func_id))
+        snap = hd.snapshot()
+        mods = snap.get("modules") or []
+        snap["functions"] = self._hermes_list_functions(mods[0]["base_va"], limit=250) if mods else []
+        self._last_hermes_snap = snap
+        return snap
+
+    def _hermes_clear_bps(self):
+        hd = self._get_hermes_debugger(create=False)
+        if hd is None:
+            return {"modules": [], "breakpoints": [], "last_stop": None, "functions": []}
+        hd.clear_all_breakpoints()
+        return self._hermes_scan()
+
+    def _sync_hermes_view(self, st=None):
+        mode = st.get("mode") if isinstance(st, dict) else None
+        if mode in ("run", "step", "over", "out"):
+            return
+        hd = self._get_hermes_debugger(create=False)
+        if hd is None:
+            return
+        snap = hd.snapshot()
+        mods = snap.get("modules") or []
+        snap["functions"] = self._hermes_list_functions(mods[0]["base_va"], limit=250) if mods else []
+        self._last_hermes_snap = snap
+        wid = self._wid("hermes_js")
+        if wid is not None:
+            fn = getattr(wid, "_apply_hermes_data", None)
+            if callable(fn):
+                fn(snap)
+
     def _schedule_live_state_push(self, st):
         """Schreibt Live-State & UI-Snapshot entkoppelt im Hintergrund-Thread (blockiert nie die Tk-Mainloop)."""
         self._pending_live_state = dict(st) if isinstance(st, dict) else {"mode": "idle"}
@@ -365,9 +446,9 @@ class DebuggerController:
         threading.Thread(target=_bg, daemon=True).start()
 
     def _push_live_state_json(self, st):
-        """Schreibt aktuellen Live-Zustand fuer MCP/KI-Abgleich nach secrets/probe/out/glass/live_state.json."""
+        """Schreibt aktuellen Live-Zustand fuer MCP/KI-Abgleich nach data/debug_sync/glass/live_state.json."""
         try:
-            out_dir = os.path.join(self._base_dir(), "secrets", "probe", "out", "glass")
+            out_dir = os.path.join(self._base_dir(), "data", "debug_sync", "glass")
             os.makedirs(out_dir, exist_ok=True)
             jdb = self._jdb
             views_snap = []
@@ -469,10 +550,12 @@ class DebuggerController:
                 "timeline_tail": tl_tail,
                 "jni_entries": self.jni_entries()[-30:],
                 "watches": watches_out,
+                "hermes": self._hermes_snapshot_cached(),
             }
+            from core.util.redactor import redact_obj
             tmp = os.path.join(out_dir, "live_state.json.tmp")
             dst = os.path.join(out_dir, "live_state.json")
-            raw = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+            raw = json.dumps(redact_obj(payload), ensure_ascii=False, indent=2, default=str)
             raw = raw.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
             with open(tmp, "w", encoding="utf-8", errors="replace") as fh:
                 fh.write(raw)
@@ -553,13 +636,16 @@ class DebuggerController:
                         rt.delete(x)
                     if getattr(self, "inspect_mode", "dalvik") == "arm64":
                         ns = self.native_state()
-                        if isinstance(ns, dict):
+                        if isinstance(ns, dict) and ns.get("available", True):
                             regs_d = ns.get("regs") or ns
-                            for k in ([f"x{i}" for i in range(31)] + ["sp", "pc", "cpsr"]):
+                            for k in ([f"x{i}" for i in range(31)] + ["sp", "lr", "pc", "cpsr", "tpidr_el0"]):
                                 if k in regs_d:
                                     v_val = regs_d[k]
-                                    rt.insert("", "end", text=k,
-                                              values=("arm64", hex(v_val) if isinstance(v_val, int) else repr(v_val)))
+                                    s_val = hex(v_val) if isinstance(v_val, int) else str(v_val)
+                                    rt.insert("", "end", text=k, values=("arm64", s_val))
+                            if isinstance(ns.get("nzcv"), dict):
+                                fstr = " ".join(f"{fk}={fv}" for fk, fv in ns["nzcv"].items())
+                                rt.insert("", "end", text="nzcv", values=("flags", fstr))
                         else:
                             rt.insert("", "end", text="-", values=("arm64", "(keine native Session aktiv)"))
                     else:
@@ -622,6 +708,25 @@ class DebuggerController:
                 except Exception:
                     pass
             self._sync_os_view()
+            self._sync_hermes_view(st)
+            try:
+                _miss_now = getattr(self._stubs, "missing", None) if self._stubs is not None else None
+                if _miss_now:
+                    self._fill_missing(_miss_now)
+            except Exception:
+                pass
+            try:
+                _vm_d = getattr(self._jdb, "vm", None) if self._jdb else None
+                _devs_o = getattr(_vm_d, "deviations", None) if _vm_d is not None else None
+                if _devs_o is not None and hasattr(_devs_o, "to_list"):
+                    self._last_deviations = _devs_o.to_list()
+                    _dtr = self._wid("deviations")
+                    if _dtr is not None:
+                        _dfn = getattr(_dtr, "_apply_deviations_data", None)
+                        if callable(_dfn):
+                            _dfn(self._last_deviations)
+            except Exception:
+                pass
             if not isinstance(st, dict) or st.get("mode") not in ("run", "step", "over", "out"):
                 self._schedule_live_state_push(st)
             v = getattr(self, "view", None)
@@ -938,19 +1043,7 @@ class DebuggerController:
                     return
                 if ("app" in label or label.startswith("ui-")) and self._should_persist_session():
                     self.persist_active_appdata()
-                if self.glass_tree is not None and getattr(self._jdb, "mode", None) in ("done", "idle"):
-                    try:
-                        _rt_root = self._resolve_root()
-                        if _rt_root:
-                            from core.java.app_runtime import mount_inphone_runtime_if_needed
-                            mount_inphone_runtime_if_needed(
-                                self.glass_tree,
-                                _rt_root,
-                                stubs=self._stubs,
-                                on_async_update=self._notify_glass_ui_updated,
-                            )
-                    except Exception:
-                        pass
+                # Kein Fallback auf mount_inphone_runtime_if_needed (Fake-Producer entfernt)
                 if self._run_seq != my_seq:
                     return
                 ins = (self._jdb.inspect() if self._jdb else {"mode": "idle"})
@@ -1034,6 +1127,28 @@ class DebuggerController:
         if self._jdb is not None:
             self._jdb.flight_recorder_enabled = self.flight_recorder_enabled
         self._log("> Flight-Recorder (data/glass_flight.jsonl): %s" % self.flight_recorder_enabled)
+
+    def set_watchpoint_kind(self, kind, enabled):
+        """Aktiviert/deaktiviert einen Abweichungs-Wachpunkt fuer aktuelle & kuenftige Laeufe."""
+        k = str(kind or "").strip()
+        if not k:
+            return
+        on = bool(enabled)
+        es = getattr(self, "engine_settings", None)
+        if es is not None and hasattr(es, "watchpoints"):
+            es.watchpoints[k] = on
+            try:
+                es.save(self._base_dir())
+            except Exception:
+                pass
+        vm = getattr(self._jdb, "vm", None) if self._jdb is not None else None
+        devs = getattr(vm, "deviations", None) if vm is not None else None
+        if devs is not None and hasattr(devs, "watchpoint_kinds"):
+            if on:
+                devs.watchpoint_kinds.add(k)
+            else:
+                devs.watchpoint_kinds.discard(k)
+        self._log("> Wachpunkt %s: %s" % (k, "EIN" if on else "AUS"))
 
     def set_net_condition(self, mode=None, latency_ms=None, kbps=None):
         from core.java.net_recorder import NetCondition
@@ -1515,12 +1630,14 @@ class DebuggerController:
                 zone=cfg_snap["zone"],
                 seam_config=seam_cfg,
                 instance_state=inst_state,
+                engine_settings=getattr(self, "engine_settings", None),
                 base_dir=self._base_dir(),
                 log_fn=self._log,
             )
             built = gr.build(
                 native_fusion=cfg_snap["native_fusion"],
-                net_mode=getattr(self, "net_mode", "mock"),
+                net_mode=getattr(self, "net_mode", "ask"),
+                net_gate_cb=self.prompt_net_gate_session,
                 net_responder=self._dispatch_net_request,
                 rules_path=_rules_path,
                 api_db=_api_db,
@@ -1566,6 +1683,19 @@ class DebuggerController:
             else:
                 self.jni_log = None
             self._session = built.get("session")
+            if self._fusion and self._fusion.get("eng") is not None:
+                self._sync_os_delta_to_fusion(self._fusion["eng"])
+            if getattr(self, "native_bps", None) and self._session is not None:
+                for _nb in list(self.native_bps):
+                    try:
+                        self._session.add_native_bp(
+                            addr=_nb.get("addr"),
+                            lib=_nb.get("lib", ""),
+                            vaddr=_nb.get("vaddr"),
+                            name=_nb.get("name", ""),
+                        )
+                    except Exception:
+                        pass
             if self._should_persist_session():
                 self._log("> Session-Modus: persistent (AppData aktiv)")
             else:
@@ -1733,7 +1863,7 @@ class DebuggerController:
         self._refresh()
 
     def set_net_mode(self, mode):
-        """AP1.5/6C: Netz-Modus umschalten: 'mock' | 'live' | 'db_replay' (greift sofort live)."""
+        """Schaltet den Netz-Modus um: 'ask' | 'offline' | 'replay' | 'db_replay' | 'live'."""
         low = str(mode or "").strip().lower()
         if "live" in low:
             self.net_mode = "live"
@@ -1747,10 +1877,79 @@ class DebuggerController:
                         self._api_db = ApiDbService(dbp)
                 except Exception:
                     pass
+        elif "off" in low:
+            self.net_mode = "offline"
+        elif "replay" in low or "mock" in low:
+            self.net_mode = "replay"
         else:
-            self.net_mode = "mock"
+            self.net_mode = "ask"
+        if getattr(self, "_stubs", None) is not None:
+            try:
+                self._stubs.net_mode = self.net_mode
+                if self.net_mode in ("offline", "replay", "live"):
+                    self._stubs._net_gate_decided = self.net_mode
+            except Exception:
+                pass
         self._log("> Netz-Modus aktiv (greift sofort live): %s" % self.net_mode)
         self._refresh()
+
+    def prompt_net_gate_session(self, req):
+        """Fragt im Modus 'ask' beim ersten Request ohne Regel interaktiv nach der Sitzungs-Freigabe."""
+        from core.util.redactor import sanitize_text_line
+        method = str(getattr(req, "method", "GET") or "GET")
+        url_safe = sanitize_text_line(str(getattr(req, "url", "") or ""))
+        app = getattr(self, "app", None)
+        if app is None or not hasattr(app, "after") or threading.get_ident() == getattr(self, "_main_thread_id", -1):
+            self._log("> [Netz-Gate] Erster Request (%s %s) im Modus 'ask' angehalten" % (method, url_safe))
+            return None
+        done = threading.Event()
+        choice = {"val": None}
+
+        def _ask_ui():
+            try:
+                import tkinter as tk
+                from tkinter import ttk
+                dlg = tk.Toplevel(app)
+                dlg.title("Netz-Schranke (erster Request)")
+                dlg.resizable(False, False)
+                ttk.Label(
+                    dlg,
+                    text="Erster Netzzugriff der App:\n\n%s %s\n\nWie soll in dieser Sitzung verfahren werden?"
+                    % (method, url_safe[:180]),
+                    justify="left",
+                    padding=12,
+                ).pack(fill="x")
+                bf = ttk.Frame(dlg, padding=(12, 0, 12, 12))
+                bf.pack(fill="x")
+
+                def _pick(val):
+                    choice["val"] = val
+                    try:
+                        dlg.destroy()
+                    except Exception:
+                        pass
+                    done.set()
+
+                ttk.Button(bf, text="Offline", command=lambda: _pick("offline")).pack(side="left", padx=4)
+                ttk.Button(bf, text="Replay", command=lambda: _pick("replay")).pack(side="left", padx=4)
+                ttk.Button(bf, text="Live-HTTP", command=lambda: _pick("live")).pack(side="left", padx=4)
+                ttk.Button(bf, text="Pause", command=lambda: _pick(None)).pack(side="right", padx=4)
+                dlg.protocol("WM_DELETE_WINDOW", lambda: _pick(None))
+                try:
+                    dlg.transient(app)
+                    dlg.grab_set()
+                except Exception:
+                    pass
+            except Exception:
+                done.set()
+
+        self._after(_ask_ui)
+        done.wait(timeout=60.0)
+        picked = choice["val"]
+        if picked in ("offline", "replay", "live"):
+            self.set_net_mode(picked)
+            return picked
+        return None
 
     def _match_net_mock(self, req):
         """Prueft, ob eine explizite Mock-Regel fuer den Request vorliegt."""
@@ -1775,7 +1974,7 @@ class DebuggerController:
         mocked = self._match_net_mock(req)
         if mocked is not None:
             return mocked
-        mode = str(getattr(self, "net_mode", "mock") or "mock").strip().lower()
+        mode = str(getattr(self, "net_mode", "ask") or "ask").strip().lower()
         if mode == "live":
             return self._net_responder_live(req)
         if mode == "db_replay":
@@ -1794,16 +1993,8 @@ class DebuggerController:
             self._mock_hint_urls = seen
         if hint_key not in seen:
             seen.add(hint_key)
-            self._log(
-                "> [Netz] Mock/Replay ohne Regel fuer %s -> leeres 200 (0B). "
-                "Tipp: Im Reiter 'Netz' unten Modus auf 'Live-HTTP' stellen fuer echte Server-Antwort!" % hint_key
-            )
-        return NetResponse(
-            200,
-            {"X-Glass-Source": "mock-default (0B — Modus auf 'Live-HTTP' stellen fuer echte Server-Antwort)"},
-            b"",
-            "OK",
-        )
+            self._log("> [Netz] Replay-Miss ohne Regel fuer %s -> ConnectException" % hint_key)
+        return NetResponse(0, {"X-Glass-Source": "replay-miss"}, b"", "Replay Miss")
 
     @staticmethod
     def _decode_live_body(raw_b, hdrs):
@@ -2047,6 +2238,16 @@ class DebuggerController:
         """Aktive VM des Laufs (ueber den JavaDebugger) oder None."""
         jdb = self._jdb
         return getattr(jdb, "vm", None) if jdb is not None else None
+
+    def loaded_classes_count(self):
+        """O(1)-Anzahl initialisierter Klassen ohne Sortieren (fuer Status-Overlays)."""
+        vm = self.cur_vm()
+        if vm is None:
+            return 0
+        try:
+            return len(getattr(vm, "_clinit_done", ()) or ())
+        except Exception:
+            return 0
 
     def loaded_classes(self):
         """Sortierte Liste der initialisierten Klassen (vm._clinit_done)."""
@@ -2398,8 +2599,8 @@ class DebuggerController:
         """System.loadLibrary im gläsernen Lauf: delegiert an NativeFusionLoader."""
         f = self._fusion
         if not f:
-            self._log("> loadLibrary(%s): keine Fusions-Engine aktiv" % name); return
-        self._get_fusion_loader(f).load_library(name)
+            self._log("> loadLibrary(%s): keine Fusions-Engine aktiv" % name); return None
+        return self._get_fusion_loader(f).load_library(name)
 
     def _fusion_vfs_read(self, eng, path):
         """Liest Bytes aus dem (virtuellen) lokalen Speicher der App via NativeFusionLoader."""
@@ -2410,22 +2611,25 @@ class DebuggerController:
         """System.load(absPfad): delegiert an NativeFusionLoader."""
         f = self._fusion
         if not f:
-            self._log("> System.load(%s): keine Fusions-Engine aktiv" % path); return
-        self._get_fusion_loader(f).load_path(path)
+            self._log("> System.load(%s): keine Fusions-Engine aktiv" % path); return None
+        return self._get_fusion_loader(f).load_path(path)
 
     def add_boundary_ap(self, fnptr=None, this_cls=None, cond=None,
-                        arg_assigns=None, ret_expr=None, one_shot=False, hit=None):
+                        arg_assigns=None, ret_expr=None, one_shot=False, hit=None,
+                        skip_native=False, method_name=None, method_sig=None):
         spec = dict(fnptr=(None if fnptr in ("", None) else int(fnptr, 0) if isinstance(fnptr, str) else int(fnptr)),
                     this_cls=(this_cls or None), cond=(cond or None),
                     arg_assigns=list(arg_assigns or []), ret_expr=(ret_expr or None),
-                    one_shot=bool(one_shot), hit=(int(hit) if hit else None))
+                    one_shot=bool(one_shot), hit=(int(hit) if hit else None),
+                    skip_native=bool(skip_native), method_name=(method_name or None),
+                    method_sig=(method_sig or None))
         self.jni_aps.append(spec)
         if self._fusion and self._fusion.get("hook"):
             try:
                 self._fusion["hook"].add_action_point(**spec)
             except Exception as e:
                 self._log("> Grenz-AP-Fehler: %r" % e)
-        self._log("> Grenz-Aktionspunkt + fn=%s cls=%s ret=%s" % (spec["fnptr"], spec["this_cls"], ret_expr or "-"))
+        self._log("> Grenz-Aktionspunkt + fn=%s cls=%s skip=%s ret=%s" % (spec["fnptr"], spec["this_cls"], bool(skip_native), ret_expr or "-"))
 
     def clear_boundary_aps(self):
         self.jni_aps = []
@@ -2448,31 +2652,8 @@ class DebuggerController:
         return getattr(getattr(eng, "_os", None), "net", None)
 
     def _sync_fusion_os_net_to_log(self):
-        """Spiegelt neue native Socket-Ereignisse aus OS-8 in self.net_log fuer die Netz-Spalte."""
-        net = self.fusion_os_net()
-        nl = getattr(self, "net_log", None)
-        if not isinstance(net, dict) or nl is None:
-            return
-        log = net.get("log")
-        if not isinstance(log, list):
-            return
-        already = int(getattr(self, "_synced_os_net_count", 0) or 0)
-        if already >= len(log):
-            return
-        from core.java.net_recorder import NetRequest, NetResponse
-        for ev in log[already:]:
-            if isinstance(ev, (tuple, list)) and len(ev) >= 3:
-                op, host, port = str(ev[0]), str(ev[1]), ev[2]
-                method = "CONNECT" if op == "connect" else op.upper()
-                url = f"tcp://{host}:{port}"
-            else:
-                method = "SOCKET"
-                url = str(ev)
-            nl.record(
-                NetRequest(method, url, {"X-Glass-Source": "native-socket"}),
-                NetResponse(200, {"X-Glass-Source": "native-socket"}, b"", "CONNECTED"),
-            )
-        self._synced_os_net_count = len(log)
+        """Ehrliche Netz-Sicht: keine synthetischen 200-CONNECTED-Eintraege mehr aus OS-Log."""
+        return
 
     # --- native Seite am (Java-)Halt: beobachten + manipulieren ---
     def native_state(self):
@@ -2492,6 +2673,55 @@ class DebuggerController:
     def native_set_reg(self, i, value):
         if self._session is None:
             return False
+        ok = self._session.native_set_reg(i, value)
+        self._refresh()
+        return ok
+
+    # --- Reader-Adapter fuer OsInspectorViews (VFS Peek / Mem Hex-Peek / Patch) ---
+    def read_file(self, path):
+        f = getattr(self, "_fusion", None)
+        if f and f.get("eng") is not None:
+            try:
+                return self._fusion_vfs_read(f["eng"], path)
+            except Exception:
+                return b""
+        return b""
+
+    def read_bytes(self, addr, n=256):
+        return self.native_mem_read(addr, n)
+
+    def patch_bytes(self, addr, data):
+        ok = self.native_mem_write(addr, data)
+        if ok:
+            self._log("> Native-Patch @0x%x (%dB)" % (int(addr), len(data or b"")))
+            self._refresh()
+        return ok
+
+    def _sync_os_delta_to_fusion(self, eng):
+        if eng is None:
+            return
+        v = getattr(self, "view", None)
+        delta = v.os_config_delta() if (v is not None and hasattr(v, "os_config_delta")) else {}
+        if not isinstance(delta, dict) or not delta:
+            return
+        st = getattr(eng, "_os", None)
+        if st is not None:
+            if isinstance(getattr(st, "config", None), dict):
+                st.config.update(delta)
+            for vp, vb in (delta.get("vfs_overrides") or {}).items():
+                try:
+                    if hasattr(st, "vfs_mount"):
+                        st.vfs_mount(vp, bytes(vb))
+                except Exception:
+                    pass
+            net_o = getattr(st, "net", None)
+            if net_o is not None and isinstance(getattr(net_o, "replay", None), dict):
+                for rk, rv in (delta.get("net_replay") or {}).items():
+                    net_o.replay[str(rk)] = bytes(rv)
+        if delta.get("rand_seed") is not None:
+            eng._deterministic_seed = int(delta["rand_seed"])
+        if "trace_syscalls" in delta:
+            eng._trace_os = bool(delta["trace_syscalls"])
         return self._session.native_set_reg(i, value)
 
     def _apply_aps(self):
@@ -2587,16 +2817,91 @@ class DebuggerController:
         self._log("> BP geleert")
         self._refresh()
 
-    def set_reg(self, i, v):
-        if not self._jdb:
-            self._log("> kein Lauf aktiv"); return
+    @staticmethod
+    def _parse_typed_dbg_value(raw_v):
+        from core.java.objects import JString
+        if raw_v is None:
+            return None
+        if isinstance(raw_v, (int, float, bool)):
+            return int(raw_v) if isinstance(raw_v, bool) else raw_v
+        s = str(raw_v).strip()
+        low = s.lower()
+        if low in ("null", "none"):
+            return None
+        if low == "true":
+            return 1
+        if low == "false":
+            return 0
+        if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+            return JString(s[1:-1])
         try:
-            i = int(i); v = int(v)
+            return int(s, 0)
         except Exception:
-            self._log("> Set Reg: idx/Wert ganzzahlig"); return
-        ok = self._jdb.set_register(i, v)
-        self._log("> set_register(%d,%d)->%s" % (i, v, ok))
+            pass
+        try:
+            return float(s)
+        except Exception:
+            return JString(s)
+
+    def set_reg(self, i, v):
+        if getattr(self, "inspect_mode", "dalvik") == "arm64" and self._session is not None:
+            try:
+                key = str(i).strip().lower()
+                idx = 30 if key == "lr" else (int(key[1:]) if key.startswith("x") else int(key))
+                val = int(str(v).strip(), 0)
+                ok = self.native_set_reg(idx, val)
+                self._log("> native_set_reg(x%d, 0x%x)->%s" % (idx, val, ok))
+                return ok
+            except Exception as e:
+                self._log("> Set Reg (ARM64) Fehler: %s" % e)
+                return False
+        if not self._jdb:
+            self._log("> kein Lauf aktiv"); return False
+        try:
+            idx = int(str(i).strip().lstrip("vV"), 0)
+        except Exception:
+            self._log("> Set Reg: Register-Index erwartet (z.B. 0)"); return False
+        val = self._parse_typed_dbg_value(v)
+        ok = self._jdb.set_register(idx, val)
+        self._log("> set_register(v%d, %r)->%s" % (idx, val, ok))
         self._refresh()
+        return ok
+
+    def set_field_live(self, obj_reg, field, v):
+        if not self._jdb:
+            return False
+        idx = int(str(obj_reg).strip().lstrip("vV"), 0)
+        val = self._parse_typed_dbg_value(v)
+        ok = self._jdb.set_field(idx, str(field).strip(), val)
+        self._log("> set_field(v%d.%s, %r)->%s" % (idx, field, val, ok))
+        self._refresh()
+        return ok
+
+    def force_return_live(self, v=""):
+        if not self._jdb:
+            return None
+        val = None if str(v).strip() == "" else self._parse_typed_dbg_value(v)
+        st = self._jdb.force_return(val)
+        self._log("> force_return(%r)->%s" % (val, st.get("mode") if isinstance(st, dict) else st))
+        self._refresh(st)
+        return st
+
+    def run_to_cursor(self, pc):
+        if not self._jdb:
+            return None
+        tgt = self._current_bp_target()
+        if not tgt:
+            self._log("> Run-to-Cursor: keine Zielmethode aktiv"); return None
+        st = self._jdb.run_to_cursor(tgt[0], tgt[1], tgt[2], int(pc))
+        self._refresh(st)
+        return st
+
+    def add_field_watchpoint(self, cls_pat, field_pat, access="rw"):
+        if not self._jdb:
+            return None
+        wp = self._jdb.add_field_watchpoint(cls_pat, field_pat, access=access)
+        self._log("> Feld-Watchpoint+ %s->%s (%s)" % (wp["cls"], wp["field"], wp["access"]))
+        return wp
 
     def studio_load(self):
         root = self._resolve_root()
@@ -2780,11 +3085,15 @@ class DebuggerController:
             parts.append("1x")
         return ", ".join(parts) if parts else "pc"
 
-    def add_bp_ex(self, pc, cond=None, hit=None, one_shot=False):
-        try:
-            pc = int(pc)
-        except Exception:
-            self._log("> BP: ungueltiger pc"); return
+    def add_bp_ex(self, pc, cond=None, hit=None, one_shot=False, log_msg="", on_exit=False):
+        raw_pc = str(pc if pc is not None else "").strip()
+        if raw_pc in ("", "*"):
+            pc_val = None
+        else:
+            try:
+                pc_val = int(raw_pc, 0)
+            except Exception:
+                self._log("> BP: ungueltiger pc"); return
         meta = {}
         if cond and str(cond).strip():
             meta["cond"] = str(cond).strip()
@@ -2795,22 +3104,37 @@ class DebuggerController:
                 pass
         if one_shot:
             meta["one_shot"] = True
-        if meta:
-            self.bp_meta[pc] = meta
-        else:
-            self.bp_meta.pop(pc, None)
-        self.bps = sorted(set(self.bps + [pc]))
+        if log_msg and str(log_msg).strip():
+            meta["log_msg"] = str(log_msg).strip()
+        if on_exit:
+            meta["on_exit"] = True
+        if pc_val is not None:
+            if meta:
+                self.bp_meta[pc_val] = meta
+            else:
+                self.bp_meta.pop(pc_val, None)
+            self.bps = sorted(set(self.bps + [pc_val]))
         tgt = self._current_bp_target()
         if tgt:
-            self.app_bps[(tgt[0], tgt[1], tgt[2], pc)] = dict(meta)
+            self.app_bps[(tgt[0], tgt[1], tgt[2], pc_val)] = dict(meta)
         self._resync_bps()
-        self._log("> BP+ pc=%d (%s)" % (pc, self._bp_label(pc)))
+        if self._jdb is not None and tgt:
+            self._jdb.add_breakpoint(
+                tgt[0], tgt[1], tgt[2], pc=pc_val,
+                cond=meta.get("cond"), hit=meta.get("hit"),
+                one_shot=bool(meta.get("one_shot")),
+                log_msg=meta.get("log_msg", ""),
+                on_exit=bool(meta.get("on_exit")),
+            )
+        lbl = self._bp_label(pc_val) if pc_val is not None else (meta.get("log_msg") or "entry")
+        self._log("> BP+ pc=%s (%s)" % (pc_val if pc_val is not None else "*", lbl))
         self._refresh()
 
     def object_roots(self):
-        """Objekt-Baum je Register am Haltepunkt (fuer den Objekt-Inspektor)."""
+        """Objekt-Baum je Register am Haltepunkt (respektiert ausgewaehlten Stack-Frame)."""
         try:
-            return self._jdb.objects() if self._jdb else []
+            fidx = int(getattr(self, "_active_stack_idx", 0) or 0)
+            return self._jdb.objects(frame_idx=fidx) if self._jdb else []
         except Exception:
             return []
 
@@ -2954,8 +3278,9 @@ class DebuggerController:
 
     def watch_values(self):
         out = []
+        fidx = int(getattr(self, "_active_stack_idx", 0) or 0)
         for e in self.watches:
-            v = self._jdb.eval_in_frame(e) if self._jdb else None
+            v = self._jdb.eval_in_frame(e, frame_idx=fidx) if self._jdb else None
             out.append((e, v))
         return out
 
@@ -3148,6 +3473,11 @@ class DebuggerController:
         entry = {"lib": bn, "vaddr": va, "name": name or f"0x{va:x}"}
         if not any(b.get("lib") == bn and int(b.get("vaddr", -1)) == va for b in self.native_bps):
             self.native_bps.append(entry)
+        if getattr(self, "_session", None) is not None and hasattr(self._session, "add_native_bp"):
+            try:
+                self._session.add_native_bp(lib=bn, vaddr=va, name=entry["name"])
+            except Exception:
+                pass
         self._log("> Native-BP+ %s@0x%x (%s)" % (bn or "?", va, entry["name"]))
         self._refresh()
         return entry
@@ -3221,11 +3551,12 @@ class DebuggerController:
         return self.open_in_libcarve(prepare_patch=True)
 
     def generate_befund_report(self):
-        """Erzeugt einen kompakten Markdown-Befundbericht nach secrets/probe/out/glass/befund.md."""
+        """Erzeugt einen kompakten Markdown-Befundbericht nach data/debug_sync/glass/befund.md."""
         import datetime as _dt
+        from core.util.redactor import sanitize_text_line
         jdb = self._jdb
         st = jdb.state() if jdb else {"mode": "idle"}
-        out_dir = os.path.join(self._base_dir(), "secrets", "probe", "out", "glass")
+        out_dir = os.path.join(self._base_dir(), "data", "debug_sync", "glass")
         os.makedirs(out_dir, exist_ok=True)
         path = os.path.join(out_dir, "befund.md")
         lines = [
@@ -3245,10 +3576,21 @@ class DebuggerController:
         if self.net_log is not None:
             for e in (self.net_log.entries or [])[-20:]:
                 r, rp = e["req"], e["resp"]
-                lines.append(f"  - `{r.method} {r.url}` -> `{rp.code}` ({len(rp.body)} B)")
+                lines.append(sanitize_text_line(f"  - `{r.method} {r.url}` -> `{rp.code}` ({len(rp.body)} B)"))
         lines += ["", "## Geladene Klassen", f"- Anzahl: `{len(self.loaded_classes())}`"]
+        vm = getattr(jdb, "vm", None) if jdb is not None else None
+        devs_obj = getattr(vm, "deviations", None) if vm is not None else None
+        dev_rows = (
+            devs_obj.to_list() if devs_obj is not None and hasattr(devs_obj, "to_list")
+            else list(getattr(self, "_last_deviations", None) or [])
+        )
+        lines += ["", "## Abweichungen", f"- Eindeutige Eintraege: `{len(dev_rows)}`"]
+        for d in dev_rows[:30]:
+            lines.append(sanitize_text_line(
+                f"  - `{d.get('kind')}` @ `{d.get('site')}` x{d.get('count', 1)} ({d.get('detail', '')})"
+            ))
         with open(path, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
+            fh.write("\n".join(sanitize_text_line(ln) for ln in lines) + "\n")
         self._log("> Befundbericht geschrieben: %s" % path)
         return path
 
@@ -3258,7 +3600,7 @@ class DebuggerController:
         return {"ok": True, "summary": "glass:%s step=%s" % (st.get("mode"), st.get("step"))}
 
     def dbg_load_session(self):
-        p = os.path.join(self._base_dir(), "secrets", "probe", "out", "glass", "live_state.json")
+        p = os.path.join(self._base_dir(), "data", "debug_sync", "glass", "live_state.json")
         if os.path.isfile(p):
             try:
                 with open(p, "r", encoding="utf-8") as fh:

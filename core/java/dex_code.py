@@ -51,6 +51,10 @@ _set(0x90, 0xaf, "23x")                          # binop
 _set(0xb0, 0xcf, "12x")                          # binop/2addr
 _set(0xd0, 0xd7, "22s")                          # binop/lit16
 _set(0xd8, 0xe2, "22b")                          # binop/lit8
+_FMT[0xfc] = "35c"                               # invoke-custom
+_FMT[0xfd] = "3rc"                               # invoke-custom/range
+_FMT[0xfe] = "21c"                               # const-method-handle
+_FMT[0xff] = "21c"                               # const-method-type
 
 _LEN = {"10x": 1, "12x": 1, "11n": 1, "11x": 1, "10t": 1,
         "20t": 2, "22x": 2, "21t": 2, "21s": 2, "21h": 2, "21c": 2, "23x": 2,
@@ -99,7 +103,8 @@ def _binop_name(rel):
 _INVOKE = {0x6e: "invoke-virtual", 0x6f: "invoke-super", 0x70: "invoke-direct",
            0x71: "invoke-static", 0x72: "invoke-interface",
            0x74: "invoke-virtual", 0x75: "invoke-super", 0x76: "invoke-direct",
-           0x77: "invoke-static", 0x78: "invoke-interface"}
+           0x77: "invoke-static", 0x78: "invoke-interface",
+           0xfc: "invoke-custom", 0xfd: "invoke-custom"}
 
 
 class DexUnsupported(Exception):
@@ -168,9 +173,27 @@ def decode_code(dex, ci, cls, name, sig, access):
         t = ir[ir_i]
         tgts = tuple(uoff_to_idx.get(u, len(ir)) for u in t[-1])
         ir[ir_i] = t[:-1] + (tgts,)
+    # Binary DEX try/catch Handler in DalvikVM-Format (start, end, exc_type, handler_pc) mappen
+    handlers = []
+    raw_tries = ci.get("tries") or ()
+    if raw_tries:
+        import bisect as _bisect
+        sorted_u = sorted(uoff_to_idx.keys())
+        def _u2i(u, ceil=False):
+            if u in uoff_to_idx:
+                return uoff_to_idx[u]
+            pos = _bisect.bisect_left(sorted_u, u)
+            if pos >= len(sorted_u):
+                return len(ir)
+            return uoff_to_idx[sorted_u[pos]]
+        for tr in raw_tries:
+            st_i = _u2i(int(tr.get("start", 0)))
+            en_i = _u2i(int(tr.get("end", 0)), ceil=True)
+            for exc_cls, h_uoff in tr.get("handlers", ()):
+                handlers.append((st_i, en_i, exc_cls, _u2i(int(h_uoff))))
     nregs = ci["registers_size"]
     nargs = ci["ins_size"]
-    return MethodDef(cls, name, sig, ir, nregs, nargs, bool(access & 0x8))
+    return MethodDef(cls, name, sig, ir, nregs, nargs, bool(access & 0x8), handlers=handlers)
 
 
 def _decode_one(dex, op, fmt, insns, idx):
@@ -276,9 +299,17 @@ def _decode_one(dex, op, fmt, insns, idx):
     if op in _SGET:
         c, f, _t = dex.field(insns[idx + 1])
         return (_SGET[op], AA, c, f), None
+    # const-method-handle / const-method-type (21c)
+    if op == 0xfe:
+        return ("const-method-handle", AA, f"handle#{insns[idx + 1]}"), None
+    if op == 0xff:
+        return ("const-method-type", AA, f"proto#{insns[idx + 1]}"), None
     # Invokes
     if op in _INVOKE:
-        cls, name, sig = dex.method(insns[idx + 1])
+        if op in (0xfc, 0xfd):
+            cls, name, sig = "Ljava/lang/invoke/LambdaMetafactory;", f"call_site_{insns[idx + 1]}", "()Ljava/lang/Object;"
+        else:
+            cls, name, sig = dex.method(insns[idx + 1])
         if fmt == "35c":
             cnt = (u0 >> 12) & 0xf
             G = (u0 >> 8) & 0xf

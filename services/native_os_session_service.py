@@ -5,7 +5,7 @@ Eine Wahrheit auf Platte fuer das OS-Substrat: das config-Delta (Policy/Replay/S
 VFS/Trace/...) + die letzte Summary. Leichtes JSON-Buendel mit seq/writer/Clobber-Schutz,
 exakt wie Debug-/Studio-Sitzung (G-OS-5). SOA: stateless.
 
-Ordner secrets/probe/out/os/:
+Ordner data/debug_sync/os/:
   os_session.json  — {config{...}, summary{...}, seq, writer(gui|ki|run), ts}
   history/seq_<n>_<writer>/  — Sicherung vor jedem Ueberschreiben (letzte 20)
 """

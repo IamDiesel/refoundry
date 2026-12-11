@@ -239,9 +239,20 @@ TOOL_CATALOG = [
     ToolSpec("libcarve.gui_focus",        "N", "LibCarve", "P", (), "GUI-LibCarve auf Lib/VAddr fokussieren + optional Entwurf stagen"),
     ToolSpec("libcarve.session_set",      "N", "LibCarve", "G", ("session_write",), "Geteilten LibCarve-KI-Sync-Zustand mit seq-Schutz schreiben"),
     ToolSpec("libcarve.compile",          "N", "LibCarve", "G", ("build",), "Gepatchte .so kompilieren nach data/libcarve/ (gated)"),
+
+    # -- Gruppe O: Hardware-Bus, BLE Studio, System-Events & Snapshots --
+    ToolSpec("hw.status",                 "O", "Hardware & Events", "O", (), "Zustand aller HW-Module, Modes, Regeln & Event-Counts abrufen"),
+    ToolSpec("hw.camera",                 "O", "Hardware & Events", "P", (), "Virtuelle/Host-Kameraquelle, QR-Text & Feed steuern sowie Frame pushen"),
+    ToolSpec("hw.wifi",                   "O", "Hardware & Events", "P", (), "Virtuelle WiFi-APs, Verbindung, Scan, NSD/mDNS & Host-WiFi steuern"),
+    ToolSpec("hw.location_sensors",       "O", "Hardware & Events", "P", (), "GPS-Preset/Koordinaten, GPX-Route, Sensoren & NFC-Tags injizieren"),
+    ToolSpec("hw.media",                  "O", "Hardware & Events", "P", (), "Mikrofon-Quelle (Sinus/WAV/Silent), Audio-RMS & CameraX/MediaCodec steuern"),
+    ToolSpec("hw.rules_replay",           "O", "Hardware & Events", "P", (), "HW-Modi, Event-Regeln (Hook/Modify) & Trace-Recorder/Replay steuern"),
+    ToolSpec("ble.studio",                "O", "Hardware & Events", "P", (), "BLE-Geraete/Presets, GATT-Chars, Notifications, Scan & Paket-Sniffer"),
+    ToolSpec("sys.events",                "O", "Hardware & Events", "P", (), "Permissions, Deeplinks, Broadcasts, FCM-Push & Play-Billing Szenarien"),
+    ToolSpec("snapshot.manage",           "O", "Hardware & Events", "P", (), "App-State Snapshots (Prefs, SQLite, Keystore, HW-Bus) speichern/laden"),
 ]
 
-GROUP_ORDER = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N"]
+GROUP_ORDER = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O"]
 GROUP_NAMES = {s.group: s.group_name for s in TOOL_CATALOG}
 CAP_KEYS = ["build", "flash", "app_start", "exec_run", "file_manager", "delete_ops", "dbg_write", "session_write", "os_write"]
 

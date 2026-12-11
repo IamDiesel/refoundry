@@ -13,12 +13,11 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
-from core.java.view_tree import demo_screen, widgets_demo, paint_commands, info_screen, swipe_pager
+from core.java.view_tree import ViewTree, demo_screen, widgets_demo, paint_commands, info_screen, swipe_pager
 from core.java.app_runtime import (
     detect_runtime,
     is_unrendered_surface_shell,
     inspect_engine_details,
-    mount_inphone_runtime_if_needed,
 )
 
 # Telefon-Geometrie (logische Pixel, Hochformat ~ 19.5:9)
@@ -34,7 +33,7 @@ class DisplayTab(ttk.Frame):
         super().__init__(parent)
         self.app = app
         self.embedded = bool(embedded)
-        self.tree = demo_screen()
+        self.tree = ViewTree()
         self._dl = None          # DisplayListSurface (immediate-mode) oder None
         self.vm = None                 # VM hinter dem Baum (fuer Listener-Dispatch)
         self._focus = None             # fokussierter EditText-Knoten
@@ -417,25 +416,7 @@ class DisplayTab(ttk.Frame):
             add_tooltip = lambda *_a, **_kw: None
 
         bar = ttk.Frame(self); bar.pack(side="top", fill="x")
-        demos_mb = ttk.Menubutton(bar, text="Demos \u25be")
-        demos_menu = tk.Menu(demos_mb, tearoff=0)
-        for lbl, cb in (
-            ("Demo-Screen", self._load_demo),
-            ("Widgets", self._load_widgets),
-            ("Beispiel-App", self._load_example),
-            ("Beispiel (XML)", self._load_xml_example),
-            ("Login-Demo", self._load_login),
-            ("Compose-Demo", self._load_compose),
-            ("RN-Demo", self._load_rn),
-            ("RN-JS-Demo", self._load_rn_js),
-            ("RN-Hermes-Demo", self._load_rn_hermes),
-            ("Flutter-Demo", self._load_skia),
-            ("Navigation", self._load_nav_example),
-        ):
-            demos_menu.add_command(label=lbl, command=cb)
-        demos_mb.configure(menu=demos_menu)
-        demos_mb.pack(side="left", padx=2, pady=3)
-        add_tooltip(demos_mb, "Lädt eingebaute UI-Demo-Szenen (Compose, RN/Hermes, Flutter/Skia, XML) zum Testen der Anzeige.")
+        # Schritt 2a: Demos-Menü abgeklemmt (echter Debugger statt statischer Demo-Screens)
         b_run = ttk.Button(bar, text="Aus App-Lauf", command=self._load_from_run)
         b_run.pack(side="left", padx=2)
         add_tooltip(b_run, "Startet einen schnellen App-Lifecycle direkt in der UI-Anzeige ohne vollständiges Debugger-Stepping.")
@@ -473,6 +454,14 @@ class DisplayTab(ttk.Frame):
             self._pw_btn.pack(side="left", padx=2, pady=(0, 2))
             self._ui_inspect_btn = ttk.Button(bar2, text="🎯 UI-Lupe", command=self.toggle_ui_inspect)
             self._ui_inspect_btn.pack(side="left", padx=2, pady=(0, 2))
+            self._frame_dump_btn = ttk.Button(bar2, text="📷 Frame", command=self.dump_active_frame)
+            self._frame_dump_btn.pack(side="left", padx=2, pady=(0, 2))
+            self._hw_jump_btn = ttk.Button(bar2, text="📡 HW", command=lambda: self._select_main_tab("device_panel_tab"))
+            self._hw_jump_btn.pack(side="left", padx=1, pady=(0, 2))
+            self._ble_jump_btn = ttk.Button(bar2, text="🔵 BLE", command=lambda: self._select_main_tab("bluetooth_studio_tab"))
+            self._ble_jump_btn.pack(side="left", padx=1, pady=(0, 2))
+            self._gfx_badge = ttk.Label(bar2, text="GFX: SoftFB")
+            self._gfx_badge.pack(side="left", padx=4, pady=(0, 2))
             self.status = ttk.Label(bar2, text="", anchor="w")
             self.status.pack(side="left", padx=4, pady=(0, 2))
         else:
@@ -487,8 +476,19 @@ class DisplayTab(ttk.Frame):
             self._pw_btn.pack(side="left", padx=2)
             self._ui_inspect_btn = ttk.Button(bar, text="🎯 UI-Lupe", command=self.toggle_ui_inspect)
             self._ui_inspect_btn.pack(side="left", padx=2)
+            self._frame_dump_btn = ttk.Button(bar, text="📷 Frame", command=self.dump_active_frame)
+            self._frame_dump_btn.pack(side="left", padx=2)
+            self._hw_jump_btn = ttk.Button(bar, text="📡 HW", command=lambda: self._select_main_tab("device_panel_tab"))
+            self._hw_jump_btn.pack(side="left", padx=1)
+            self._ble_jump_btn = ttk.Button(bar, text="🔵 BLE", command=lambda: self._select_main_tab("bluetooth_studio_tab"))
+            self._ble_jump_btn.pack(side="left", padx=1)
+            self._gfx_badge = ttk.Label(bar, text="GFX: SoftFB")
+            self._gfx_badge.pack(side="left", padx=4)
             self.status = ttk.Label(bar, text="", anchor="w")
             self.status.pack(side="left", padx=6)
+        add_tooltip(self._frame_dump_btn, "Exportiert das aktuelle virtuelle Bildschirmbild als PNG-Datei.")
+        add_tooltip(self._hw_jump_btn, "Springt direkt ins 📡 Geräte-Panel (Kamera, Wi-Fi, GPS, Sensoren, NFC, Regeln).")
+        add_tooltip(self._ble_jump_btn, "Springt direkt ins 🔵 Bluetooth Studio (virtuelles & echtes BLE-GATT-Debugging).")
         add_tooltip(self._web_btn, "Schaltet auf den eingebauten In-Phone-Browser / WebView um.")
         add_tooltip(self._inspect_btn, "Öffnet den DOM-/HTTP-WebView-Inspektor für geladene Seiten.")
         add_tooltip(self._pw_btn, "Maskiert bzw. zeigt Passwort-Eingabefelder in der Handy-Ansicht.")
@@ -526,6 +526,118 @@ class DisplayTab(ttk.Frame):
         self._paint_cache = None
         self.scroll_y = 0
         self.render()
+
+    def _select_main_tab(self, attr_name: str) -> None:
+        app = getattr(self, "app", None)
+        if app is None:
+            return
+        nb = getattr(app, "notebook", None)
+        tab = getattr(app, attr_name, None)
+        if nb is not None and tab is not None:
+            try:
+                nb.select(tab)
+            except Exception:
+                pass
+
+    def _detect_gfx_backend_label(self) -> str:
+        """Ermittelt eine kompakte Status-Anzeige fuer das aktive Grafik-/Canvas-Backend."""
+        t = self.tree
+        if t is None:
+            return "GFX: SoftFB"
+        draw_cnt = int(getattr(t, "_canvas_draw_count", 0) or 0)
+        has_gles_node = False
+        if draw_cnt == 0:
+            try:
+                for nd in t.nodes():
+                    props = getattr(nd, "props", None) or {}
+                    if getattr(nd, "custom_png", None) or getattr(nd, "bitmap_png", None) or props.get("_canvas_rec"):
+                        draw_cnt += 1
+                    if props.get("gles_frame_png"):
+                        has_gles_node = True
+            except Exception:
+                pass
+        if getattr(t, "_vulkan_last_png", None) or getattr(t, "_vulkan_backend", None):
+            bk = str(getattr(t, "_vulkan_backend", "") or "Vulkan")
+            base = f"GFX: {bk}"
+        elif getattr(t, "_gles_last_png", None) or getattr(t, "_gles_backend", None) or has_gles_node:
+            bk = str(getattr(t, "_gles_backend", "") or "GLES/SwiftShader")
+            base = f"GFX: {bk}"
+        elif getattr(t, "_gfx_backend", None):
+            base = f"GFX: {getattr(t, '_gfx_backend')}"
+        else:
+            base = "GFX: SoftFB"
+        return f"{base} · {draw_cnt} Draw" if draw_cnt > 0 else base
+
+    def _update_gfx_badge(self) -> None:
+        badge = getattr(self, "_gfx_badge", None)
+        if badge is not None:
+            try:
+                badge.config(text=self._detect_gfx_backend_label())
+            except Exception:
+                pass
+
+    def dump_active_frame(self, path=None):
+        """Exportiert das aktuelle virtuelle Frame als PNG (Vulkan/GLES-FB oder ViewTree-Snapshot)."""
+        import io
+        png_bytes = None
+        t = self.tree
+        if t is not None:
+            png_bytes = getattr(t, "_vulkan_last_png", None) or getattr(t, "_gles_last_png", None)
+        if not png_bytes:
+            from PIL import Image, ImageDraw
+            im = Image.new("RGBA", (380, 800), (245, 247, 250, 255))
+            dr = ImageDraw.Draw(im)
+            if t is not None and getattr(t, "root", None) is not None:
+                try:
+                    t.ensure_layout()
+                except Exception:
+                    pass
+                for nd in t.nodes():
+                    b = getattr(nd, "bounds", None)
+                    if not b or len(b) < 4:
+                        continue
+                    x, y, w, h = int(b[0]), int(b[1]), int(b[2]), int(b[3])
+                    if w <= 0 or h <= 0:
+                        continue
+                    props = getattr(nd, "props", None) or {}
+                    custom = getattr(nd, "custom_png", None) or getattr(nd, "bitmap_png", None) or props.get("gles_frame_png")
+                    if isinstance(custom, (bytes, bytearray)) and bytes(custom).startswith(b"\x89PNG"):
+                        try:
+                            sub = Image.open(io.BytesIO(bytes(custom))).convert("RGBA").resize((w, h))
+                            im.alpha_composite(sub, (max(0, x), max(0, y)))
+                            continue
+                        except Exception:
+                            pass
+                    bg = getattr(nd, "bg", None) or ""
+                    if isinstance(bg, str) and bg.startswith("#") and len(bg) in (4, 7, 9):
+                        try:
+                            dr.rectangle([x, y, x + w, y + h], fill=bg, outline="#cbd5e1")
+                        except Exception:
+                            dr.rectangle([x, y, x + w, y + h], outline="#cbd5e1")
+                    else:
+                        dr.rectangle([x, y, x + w, y + h], outline="#cbd5e1")
+                    txt = getattr(nd, "text", None) or ""
+                    if txt:
+                        dr.text((x + 4, y + 4), str(txt)[:64], fill="#1e293b")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+        target = str(path) if path is not None else ""
+        if not target:
+            try:
+                from tkinter import filedialog
+                target = filedialog.asksaveasfilename(
+                    title="Aktuelles Frame als PNG speichern",
+                    defaultextension=".png",
+                    filetypes=[("PNG-Bild", "*.png"), ("Alle Dateien", "*.*")],
+                )
+            except Exception:
+                target = ""
+        if not target:
+            return None
+        with open(target, "wb") as fh:
+            fh.write(bytes(png_bytes))
+        return target
 
     def set_surface(self, surface):
         """Nimmt eine SurfaceSource an (Entkopplung): SceneGraph -> bestehender Baum-Pfad;
@@ -775,6 +887,7 @@ class DisplayTab(ttk.Frame):
             else:
                 self.status.config(text="%dx%d · %d Zeichenbefehle · Zoom %d%%"
                                    % (SCREEN_W, SCREEN_H, len(cmds), int(round(s * 100))))
+            self._update_gfx_badge()
             self._sync_mcp_snapshot(dl=dl)
         except Exception as e:
             self._log("render(dl): %r" % e)
@@ -1009,60 +1122,14 @@ class DisplayTab(ttk.Frame):
             _apply()
 
     def _render_status_overlay(self, mode=None):
-        """AP1.4: Zeigt den echten App-Lauf-Zustand, wenn (noch) kein View-Baum vorliegt:
-        Phase/Modus, aktuelle Methode, Anzahl geladener Klassen, HTTP-Requests, erkanntes UI-Framework."""
+        """Ehrlicher Live-Status ohne Pseudo-Screens: loescht ggf. stale Tree, bewahrt glass-VM und rendert Karte."""
         if not self._alive():
             return
-        c = getattr(getattr(self.app, "debugger_tab", None), "ctrl", None)
-        lines = []
-        rt_label = ""
-        rt_why = ""
-        root = ""
-        try:
-            if c is not None:
-                cm = c.current_method()
-                lines.append("Methode: %s" % (cm or "-"))
-                lines.append("Geladene Klassen: %d" % len(c.loaded_classes()))
-                nl = getattr(c, "net_log", None)
-                nreq = len(getattr(nl, "entries", []) or []) if nl is not None else 0
-                lines.append("HTTP-Requests: %d" % nreq)
-                errs = [e for e in (getattr(c, "_clinit_errors", None) or [])]
-                if errs:
-                    lines.append("clinit-Fehler: %d" % len(errs))
-                try:
-                    root = c._resolve_root() or ""
-                    if root:
-                        rt_label, rt_why = detect_runtime(root)
-                except Exception:
-                    rt_label = ""
-            lines.append("Modus: %s" % (mode or self._glass_mode or "-"))
-        except Exception as e:
-            lines.append("Status-Fehler: %r" % e)
-        if not lines:
-            lines = ["(kein Lauf aktiv)"]
-        _m = (mode or self._glass_mode or "").lower()
-        if rt_label:
-            lines += ["", "UI-Framework: %s" % rt_label]
-            if rt_why:
-                lines.append(rt_why)
-            if rt_label == "Flutter":
-                lines.append("UI & Netzwerk (Dart/Skia/BoringSSL) laufen nativ in libapp.so/libflutter.so, nicht ueber android.view/OkHttp.")
-            else:
-                lines.append("Noch kein gerenderter View-Baum - live beobachtbar im Debugger-Reiter.")
-            lines.extend(inspect_engine_details(root))
-        elif _m == "done":
-            lines += ["", "App-Lifecycle abgeschlossen,",
-                      "aber kein android.view-Baum erzeugt.",
-                      "Details siehe Main Console / Call-Stack."]
-        else:
-            lines += ["", "Noch kein View-Baum aufgebaut -",
-                      "App startet / pausiert (Debugger-Reiter)."]
-        try:
-            badge = "RUNTIME-GRENZE" if rt_label else (mode or "LAUF").upper()[:10]
-            title = ("%s-App (%s)" % (rt_label, mode or "lauf")) if rt_label else "Live-App-Status"
-            self.set_tree(info_screen(title, lines, badge=badge), vm="glass" if self.vm == "glass" else None)
-        except Exception:
-            pass
+        self.vm = "glass" if getattr(self, "vm", None) == "glass" else None
+        self._glass_mode = mode
+        self.tree = None
+        if callable(getattr(self, "render", None)):
+            self.render()
 
     def _load_from_run(self):
         if self._busy:
@@ -1117,52 +1184,10 @@ class DisplayTab(ttk.Frame):
         def _w():
             try:
                 tree, vm = self._run_lifecycle(root, zone, entry)
-                label, why = detect_runtime(root)
                 if tree is None or tree.root is None or is_unrendered_surface_shell(tree):
-                    if tree is None:
-                        from core.java.view_tree import ViewTree
-                        tree = ViewTree()
-                    stubs = getattr(getattr(vm, "runtime", None), "stubs", None)
-                    try:
-                        mount_inphone_runtime_if_needed(
-                            tree, root, stubs=stubs, on_async_update=self._on_inphone_browser_async,
-                        )
-                    except Exception:
-                        pass
-                if tree is None or tree.root is None or (is_unrendered_surface_shell(tree) and label):
-                    if label:
-                        lines = [
-                            why,
-                            "",
-                            "Diese App nutzt %s fuer ihre" % label,
-                            "Oberflaeche zur Laufzeit - es",
-                            "liegt kein reiner statischer",
-                            "android.view-Baum vor.",
-                        ]
-                        lines.extend(inspect_engine_details(root))
-                        lines += [
-                            "",
-                            "Nutze 'Gläsern starten' fuer die",
-                            "vollstaendige Laufzeit-Bruecke.",
-                        ]
-                        self.app.after(0, lambda la=label: self.set_tree(
-                            info_screen(la + " erkannt", lines, badge="RUNTIME-GRENZE")))
-                        self._log("%s erkannt: %s" % (label, why))
-                    else:
-                        lines = [
-                            "Der Lauf hat keinen android.view-Baum",
-                            "erzeugt.",
-                            "",
-                            "Moeglich: UI erst zur Laufzeit gebaut,",
-                            "Lauf zu frueh abgebrochen, oder Entry/",
-                            "Zone unpassend.",
-                            "",
-                            "Pruefe Entry + Zone, oder nutze die",
-                            "Beispiel-Apps.",
-                        ]
-                        self.app.after(0, lambda: self.set_tree(
-                            info_screen("Kein View-Baum", lines, badge="HINWEIS")))
-                        self._log("Lauf lieferte keinen statischen View-Baum.")
+                    from core.java.view_tree import ViewTree
+                    self.app.after(0, lambda v_m=vm: self.set_tree(ViewTree(), v_m))
+                    self._log("Lauf abgeschlossen ohne gerenderten View-Baum (ehrlicher Halt im Debugger-Overlay).")
                 else:
                     self.app.after(0, lambda: self.set_tree(tree, vm))
                     self._log("View-Baum uebernommen (%d Views)." % len(tree.nodes()))
@@ -1223,7 +1248,7 @@ class DisplayTab(ttk.Frame):
                 pkg = str(cfg.config.get("APP_PACKAGE") or "")
                 base = str(cfg.config.get("BASE_DIR") or "").strip()
                 if base:
-                    out_dir = os.path.join(base, "secrets", "probe", "out", "glass")
+                    out_dir = os.path.join(base, "data", "debug_sync", "glass")
             snap = build_ui_snapshot_dict(
                 tree=tree,
                 dl=dl,
@@ -1237,6 +1262,73 @@ class DisplayTab(ttk.Frame):
             persist_live_ui_snapshot(snap, out_dir=out_dir)
         except Exception:
             pass
+
+    def _draw_status_overlay(self, c, ox, oy, view_h, s, dark):
+        """Ehrliche Stop-Diagnose auf dem virtuellen Display wenn kein App-ViewTree vorliegt."""
+        ctrl = getattr(getattr(self.app, "debugger_tab", None), "ctrl", None)
+        jdb = getattr(ctrl, "_jdb", None) if ctrl is not None else None
+        vm = getattr(jdb, "vm", None) if jdb is not None else self.vm
+        st = jdb.inspect() if (jdb is not None and hasattr(jdb, "inspect")) else {}
+        pkg = (ctrl._resolve_pkg() if (ctrl is not None and hasattr(ctrl, "_resolve_pkg")) else "") or "-"
+        mode = st.get("mode") or getattr(self, "_glass_mode", None) or "idle"
+        reason = st.get("reason") or ("Bereit — Start mit 'Gläsern starten'" if mode == "idle" else mode)
+        cls_nm = st.get("cls") or ""
+        meth_nm = st.get("name") or ""
+        pc_val = st.get("pc")
+        stop_site = f"{cls_nm}->{meth_nm} @{pc_val}" if cls_nm else "idle"
+        steps = int(st.get("step") or (getattr(vm, "steps", 0) if vm is not None else 0) or 0)
+        devs = []
+        if vm is not None and hasattr(vm, "deviations") and callable(getattr(vm.deviations, "to_list", None)):
+            try:
+                devs = vm.deviations.to_list()
+            except Exception:
+                devs = []
+
+        bg_card = "#1b1f27" if dark else "#ffffff"
+        bd_card = "#334155" if dark else "#cbd5e1"
+        fg_main = "#e2e8f0" if dark else "#0f172a"
+        fg_mut = "#94a3b8" if dark else "#475569"
+        f_title = ("Segoe UI", -max(10, int(round(13 * s))), "bold")
+        f_body = ("Segoe UI", -max(8, int(round(11 * s))))
+        f_mono = ("Consolas", -max(8, int(round(10 * s))))
+
+        pad = 14
+        c.create_rectangle(
+            (ox + pad) * s, (oy + 18) * s,
+            (ox + SCREEN_W - pad) * s, (oy + min(view_h - 18, 520)) * s,
+            fill=bg_card, outline=bd_card, width=max(1, int(round(1.5 * s))),
+        )
+        y = oy + 38
+        c.create_text((ox + pad + 12) * s, y * s,
+                      text="Kein ausgeführter View-Baum (render_source = none)",
+                      anchor="w", font=f_title, fill="#f59e0b" if dark else "#b45309",
+                      width=(SCREEN_W - 2 * pad - 24) * s)
+        y += 32
+        for lbl, val in (
+            ("App:", pkg),
+            ("Status / Stop-Grund:", f"{mode} ({reason})"),
+            ("Stop-Ort:", stop_site),
+            ("Dalvik-Schritte:", f"{steps:,}"),
+        ):
+            c.create_text((ox + pad + 12) * s, y * s, text=lbl, anchor="w", font=f_body, fill=fg_mut)
+            y += 16
+            c.create_text((ox + pad + 16) * s, y * s, text=str(val), anchor="w", font=f_mono,
+                          fill=fg_main, width=(SCREEN_W - 2 * pad - 28) * s)
+            y += 24
+        y += 8
+        c.create_text((ox + pad + 12) * s, y * s,
+                      text=f"Jüngste Abweichungen ({len(devs)}, siehe Reiter 'Abweichungen'):",
+                      anchor="w", font=f_body, fill=fg_mut)
+        y += 18
+        if not devs:
+            c.create_text((ox + pad + 16) * s, y * s, text="— keine Einträge —",
+                          anchor="w", font=f_mono, fill=fg_mut)
+        else:
+            for item in devs[-5:]:
+                txt_d = f"[{item.get('kind', '?')}] {item.get('site', '')}"
+                c.create_text((ox + pad + 16) * s, y * s, text=txt_d[:90], anchor="w",
+                              font=f_mono, fill=fg_main, width=(SCREEN_W - 2 * pad - 28) * s)
+                y += 26
 
     # ---- Rendering (Telefonrahmen) ---------------------------------------
     def render(self):
@@ -1354,6 +1446,7 @@ class DisplayTab(ttk.Frame):
                                        outline="#f9a825", width=max(1, int(2 * s)))
             else:
                 self._max_scroll = 0
+                self._draw_status_overlay(c, ox, oy, view_h, s, dark)
             # Gehaeuse-Kappen oben/unten als Maske fuer mehrzeilige Scroll-Texte am Rand
             c.create_rectangle(3 * s, 3 * s, out_w * s, BEZEL * s, fill="#0c0e12", outline="")
             c.create_rectangle(3 * s, (BEZEL + SCREEN_H + NAV_H) * s, out_w * s, (out_h + 24) * s,
@@ -1370,11 +1463,6 @@ class DisplayTab(ttk.Frame):
             )
             c.create_text((BEZEL + 8) * s, (BEZEL + STATUS_H / 2) * s, text=_clk_txt, anchor="w",
                           font=f_sm, fill=st_col)
-            _is_reconstructed = t is not None and getattr(t, "render_source", "executed") == "reconstructed"
-            if _is_reconstructed:
-                c.create_text((BEZEL + SCREEN_W / 2) * s, (BEZEL + STATUS_H / 2) * s,
-                              text="[Rekonstruiert]", anchor="c", font=f_sm,
-                              fill="#fbbf24" if dark else "#b45309")
             c.create_text((BEZEL + SCREEN_W - 8) * s, (BEZEL + STATUS_H / 2) * s, text="100%",
                           anchor="e", font=f_sm, fill=st_col)
             # Scroll-Indikator
@@ -1457,18 +1545,18 @@ class DisplayTab(ttk.Frame):
                                        fill="#0f172a", outline="#00e5ff", width=max(1, int(s)))
                     c.create_text((px0 + 8) * s, (py0 + 10) * s, text=msg,
                                   anchor="w", fill="#e0f2fe", font=f_sm)
-            n = len(t.nodes()) if t else 0
+            n = len(t.nodes()) if (t is not None and t.root is not None) else 0
             _gm = (" · ⏸ %s" % self._glass_mode) if getattr(self, "_glass_mode", None) in ("paused",) else ""
-            _rs = " · [Rekonstruiert]" if _is_reconstructed else ""
+            _rs = " · (keine Ausfuehrung)" if n == 0 else ""
             if getattr(self, "_ui_inspect_mode", False):
                 if hl is not None:
                     self.status.config(text=self._format_inspect_node(hl))
                 else:
                     self.status.config(text="🟢 UI-Lupe aktiv — Maus über App-Element bewegen (Klick = Fokus, kein App-Tap)")
             else:
-                self.status.config(text="%dx%d · %d Views · %d%%%s%s%s"
-                                   % (SCREEN_W, SCREEN_H, n, int(round(s * 100)),
-                                      " (Demo)" if self.vm is None else "", _gm, _rs))
+                self.status.config(text="%dx%d · %d Views · %d%%%s%s"
+                                   % (SCREEN_W, SCREEN_H, n, int(round(s * 100)), _gm, _rs))
+            self._update_gfx_badge()
             if t is not None and t.root is not None:
                 self._sync_mcp_snapshot(tree=t, status_clock=_clk_txt, foc=foc)
         except Exception as e:

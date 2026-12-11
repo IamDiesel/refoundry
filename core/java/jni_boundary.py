@@ -221,7 +221,7 @@ class JniBoundaryHook:
         if dbg is None or not hasattr(dbg, "markers"):
             return
         try:
-            step = len(getattr(dbg, "timeline", []))
+            step = int(getattr(dbg, "step_count", len(getattr(dbg, "timeline", []))) or 0)
             lbl = "fn@0x%x a=%s -> %s" % (int(fnptr) & _M64, list(args_eff), ret_eff)
             dbg.markers.append({"step": step, "kind": "jni", "label": lbl})
         except Exception:

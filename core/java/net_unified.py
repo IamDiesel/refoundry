@@ -25,7 +25,7 @@ def normalize_java(net_log):
     for e in entries:
         req = e.get("req") if isinstance(e, dict) else getattr(e, "req", None)
         resp = e.get("resp") if isinstance(e, dict) else getattr(e, "resp", None)
-        req_d = req.to_dict() if hasattr(req, "to_dict") else (dict(req) if isinstance(req, dict) else {})
+        req_d = req.to_dict(include_body=True) if hasattr(req, "to_dict") else (dict(req) if isinstance(req, dict) else {})
         resp_d = resp.to_dict() if hasattr(resp, "to_dict") else (dict(resp) if isinstance(resp, dict) else {})
         if hasattr(req, "body") and isinstance(getattr(req, "body", None), (bytes, bytearray)):
             req_d.setdefault("body_raw", bytes(req.body[:65536]))
@@ -86,6 +86,11 @@ def normalize_native(os_net):
                     row["req_headers"] = parsed["headers"]
                     row["req_body"] = parsed["body"].decode("utf-8", "replace")
             rows.append(row)
+        elif kind == "tls_encrypted":
+            summary = rec[1] if len(rec) > 1 else "TLS (verschlüsselt)"
+            n = _b(rec[2] if len(rec) > 2 else 0)
+            rows.append({"source": "native", "kind": "tls_encrypted",
+                         "label": str(summary), "bytes": n, "raw": raw_rec})
         elif kind == "curl_send":
             url = rec[1] if len(rec) > 1 else ""
             payload = rec[2] if len(rec) > 2 else b""

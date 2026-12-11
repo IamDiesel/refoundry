@@ -323,7 +323,14 @@ def parse_method(text, cls="Lsmali/Adhoc;"):
     for lno, s in cleaned:
         insns.append(_emit(s, param_base, labels, lno, payloads))
     handlers = _build_handlers(catches, labels)
-    return MethodDef(cls, name, sig, insns, nregs, nargs, static, handlers=handlers)
+    anns, param_anns, gen_sig = _parse_method_annotations(body, sig, static)
+    return MethodDef(
+        cls, name, sig, insns, nregs, nargs, static,
+        handlers=handlers,
+        annotations=anns,
+        param_annotations=param_anns,
+        generic_signature=gen_sig,
+    )
 
 
 def _arrval(tok):
@@ -355,6 +362,9 @@ def _emit(s, param_base, labels, lno, payloads=None):
     if op == "const-class":
         dst, t = _split_top(rest)
         return ("const-class", _reg(dst, param_base), t)
+    if op in ("const-method-handle", "const-method-type"):
+        dst, ref = rest.split(",", 1)
+        return (op, _reg(dst.strip(), param_base), ref.strip())
     if op in ("const", "const/4", "const/16", "const/high16", "const-wide", "const-wide/16",
               "const-wide/32", "const-wide/high16"):
         dst, lit = _split_top(rest)
@@ -411,6 +421,38 @@ def _emit(s, param_base, labels, lno, payloads=None):
         dst, fref = _split_top(rest)
         cls, field = _parse_fieldref(fref)
         return (op, _reg(dst, param_base), cls, field)
+
+    if op in ("invoke-custom", "invoke-custom/range"):
+        regs, ref = _parse_reglist(rest, param_base)
+        import re as _re
+        meta = {}
+        cls, name, sig = "Ljava/lang/invoke/LambdaMetafactory;", "call", "()Ljava/lang/Object;"
+        # Baksmali call_site("sam", (args)Ret, ...target..., ...)@BSM
+        at_idx = ref.find("@L")
+        head = ref[:at_idx] if at_idx >= 0 else ref
+        bsm = ref[at_idx + 1:] if at_idx >= 0 else ""
+        if bsm and "->" in bsm and "(" in bsm:
+            b_cls, b_name, b_sig = _parse_methodref(bsm)
+            meta["bsm"] = (b_cls, b_name, b_sig)
+            cls, name, sig = b_cls, b_name, b_sig
+        m_sam = _re.search(r'\(\s*"([^"]+)"\s*,\s*(\([^)]*\)[^\s,]+)', head)
+        if m_sam:
+            meta["sam_name"] = m_sam.group(1)
+            meta["sam_sig"] = m_sam.group(2)
+            sig = m_sam.group(2)
+        m_tgt = _re.search(r'(L[^;]+;->[^\s,(]+\([^)]*\)[^\s,)]+)', head)
+        if m_tgt:
+            meta["target"] = _parse_methodref(m_tgt.group(1))
+        m_rec = _re.search(r'StringConcat[^)]*\).*?"([^"]*)"', ref)
+        if m_rec:
+            meta["recipe"] = _unquote('"' + m_rec.group(1) + '"')
+        elif "makeConcatWithConstants" in ref:
+            q_strs = _re.findall(r'"((?:\\.|[^"\\])*)"', head)
+            if len(q_strs) >= 2:
+                meta["recipe"] = _unquote('"' + q_strs[-1] + '"')
+        if "->" in ref and "(" in ref and not meta:
+            cls, name, sig = _parse_methodref(ref)
+        return ("invoke-custom", tuple(regs), cls, name, sig, meta)
 
     if op.startswith("invoke-"):
         regs, ref = _parse_reglist(rest, param_base)
@@ -515,6 +557,290 @@ _FIELD_RE = _re_fd.compile(r"^\s*\.field\b(?P<flags>[^\n]*?)\s+(?P<name>[^\s:]+)
 
 _SUPER_RE = _re_fd.compile(r"^\s*\.super\s+(?P<sup>L[^\s;]+;)\s*$", _re_fd.MULTILINE)
 _IMPLEMENTS_RE = _re_fd.compile(r"^\s*\.implements\s+(?P<iface>L[^\s;]+;)\s*$", _re_fd.MULTILINE)
+
+
+def _sig_param_slots(sig, static):
+    """Liefert (n_logical_params, {slot_idx: logical_idx}) ab erstem Parameter-Slot (ohne this)."""
+    if "(" not in sig or ")" not in sig:
+        return 0, {}
+    inner = sig[sig.index("(") + 1 : sig.index(")")]
+    slots = {}
+    lidx = 0
+    slot = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        c = inner[i]
+        if c == "[":
+            while i < n and inner[i] == "[":
+                i += 1
+            if i < n and inner[i] == "L":
+                semi = inner.find(";", i)
+                i = (semi + 1) if semi >= 0 else n
+            else:
+                i += 1
+            slots[slot] = lidx
+            slot += 1
+        elif c == "L":
+            semi = inner.find(";", i)
+            i = (semi + 1) if semi >= 0 else n
+            slots[slot] = lidx
+            slot += 1
+        elif c in ("J", "D"):
+            slots[slot] = lidx
+            slot += 2
+            i += 1
+        else:
+            slots[slot] = lidx
+            slot += 1
+            i += 1
+        lidx += 1
+    return lidx, slots
+
+
+def _parse_ann_scalar(raw_tok):
+    """Parst ein Smali-Annotation-Einzelwert-Token (String/Enum/Class/Bool/Num/Null)."""
+    t = _strip_comment(raw_tok).strip().rstrip(",").strip()
+    if not t:
+        return None
+    if t.startswith('"') and len(t) >= 2:
+        try:
+            endq = t.rindex('"')
+            return _unquote(t[1:endq])
+        except ValueError:
+            return t.strip('"')
+    if t == "true":
+        return True
+    if t == "false":
+        return False
+    if t == "null":
+        return None
+    if t.startswith(".enum "):
+        rest = t[6:].strip()
+        if "->" in rest:
+            ec, right = rest.split("->", 1)
+            en = right.split(":", 1)[0]
+            return (".enum", ec.strip(), en.strip())
+    if t.startswith("L") and t.endswith(";"):
+        return (".class", t)
+    if t.startswith("'") and t.endswith("'") and len(t) >= 3:
+        inner = _unquote(t[1:-1])
+        return ord(inner[0]) if inner else 0
+    return _lit(t)
+
+
+def _parse_ann_value(lines, idx, rhs):
+    """Parst einen Annotations-Wert ab `rhs` (unterstuetzt `{...}` und `.subannotation`).
+    Rueckgabe: (value, next_idx).
+    """
+    r = _strip_comment(rhs).strip()
+    if r.startswith(".subannotation "):
+        sub_type = r[len(".subannotation "):].strip()
+        vals = {}
+        cur_i = idx + 1
+        n = len(lines)
+        while cur_i < n:
+            st = lines[cur_i].strip()
+            if st.startswith(".end subannotation"):
+                return {"$ann_type": sub_type, "values": vals}, cur_i + 1
+            if "=" in st and not st.startswith("#"):
+                k, _, v = st.partition("=")
+                parsed_v, cur_i = _parse_ann_value(lines, cur_i, v)
+                vals[k.strip()] = parsed_v
+                continue
+            cur_i += 1
+        return {"$ann_type": sub_type, "values": vals}, cur_i
+    if r.startswith("{"):
+        items = []
+        # Einzeilig `{ ... }` pruefen (ausserhalb von Strings)
+        after = r[1:].strip()
+        if "}" in after:
+            # Suche schliessendes `}` ausserhalb von Quotes
+            in_q = False
+            esc = False
+            close_pos = -1
+            for j, ch in enumerate(after):
+                if esc:
+                    esc = False; continue
+                if ch == "\\":
+                    esc = True; continue
+                if ch == '"':
+                    in_q = not in_q; continue
+                if ch == "}" and not in_q:
+                    close_pos = j; break
+            if close_pos >= 0:
+                inner = after[:close_pos].strip()
+                if inner:
+                    # Top-level comma split outside quotes
+                    cur_tok = []; in_q2 = False; esc2 = False
+                    for ch in inner:
+                        if esc2:
+                            cur_tok.append(ch); esc2 = False; continue
+                        if ch == "\\":
+                            cur_tok.append(ch); esc2 = True; continue
+                        if ch == '"':
+                            cur_tok.append(ch); in_q2 = not in_q2; continue
+                        if ch == "," and not in_q2:
+                            tok = "".join(cur_tok).strip()
+                            if tok:
+                                items.append(_parse_ann_scalar(tok))
+                            cur_tok = []
+                            continue
+                        cur_tok.append(ch)
+                    tok = "".join(cur_tok).strip()
+                    if tok:
+                        items.append(_parse_ann_scalar(tok))
+                return items, idx + 1
+        cur_i = idx + 1
+        n = len(lines)
+        while cur_i < n:
+            st = _strip_comment(lines[cur_i]).strip()
+            if not st or st.startswith("#"):
+                cur_i += 1
+                continue
+            if st.startswith("}"):
+                return items, cur_i + 1
+            if st.startswith(".subannotation "):
+                sub_v, cur_i = _parse_ann_value(lines, cur_i, st)
+                items.append(sub_v)
+                continue
+            tok = st.rstrip(",").strip()
+            if tok:
+                items.append(_parse_ann_scalar(tok))
+            cur_i += 1
+        return items, cur_i
+    return _parse_ann_scalar(r), idx + 1
+
+
+def _parse_annotation_block(lines, start_idx):
+    """Parst ein `.annotation <vis> <LType;> ... .end annotation`.
+    Rueckgabe: (ann_dict, next_idx).
+    """
+    hdr = lines[start_idx].strip().split()
+    vis = hdr[1] if len(hdr) > 1 else "runtime"
+    atype = hdr[2] if len(hdr) > 2 else ""
+    vals = {}
+    cur_i = start_idx + 1
+    n = len(lines)
+    while cur_i < n:
+        st = lines[cur_i].strip()
+        if st.startswith(".end annotation"):
+            return {"vis": vis, "type": atype, "values": vals}, cur_i + 1
+        if not st or st.startswith("#"):
+            cur_i += 1
+            continue
+        if "=" in st:
+            k, _, v = st.partition("=")
+            parsed_v, cur_i = _parse_ann_value(lines, cur_i, v)
+            vals[k.strip()] = parsed_v
+            continue
+        cur_i += 1
+    return {"vis": vis, "type": atype, "values": vals}, cur_i
+
+
+def _sig_ann_text(ann_dict):
+    val = (ann_dict.get("values") or {}).get("value")
+    if isinstance(val, list):
+        return "".join(str(x) for x in val if isinstance(x, str))
+    if isinstance(val, str):
+        return val
+    return None
+
+
+def _parse_method_annotations(body, sig, static):
+    """Extrahiert Runtime-Annotationen, `.param`-Annotationen und `@Signature` einer Methode."""
+    nparams, slot_map = _sig_param_slots(sig, static)
+    anns = []
+    param_anns = [[] for _ in range(nparams)]
+    gen_sig = None
+    cur_param_idx = None
+    in_payload = False
+    i = 0
+    n = len(body)
+    while i < n:
+        st = body[i].strip()
+        if in_payload:
+            if st.startswith((".end array-data", ".end packed-switch", ".end sparse-switch")):
+                in_payload = False
+            i += 1
+            continue
+        if st.startswith((".array-data", ".packed-switch", ".sparse-switch")):
+            in_payload = True
+            cur_param_idx = None
+            i += 1
+            continue
+        if st.startswith(".param "):
+            toks = st[len(".param "):].replace(",", " ").split()
+            cur_param_idx = None
+            if toks and toks[0].startswith("p"):
+                try:
+                    slot = int(toks[0][1:]) - (0 if static else 1)
+                    if slot in slot_map:
+                        cur_param_idx = slot_map[slot]
+                except ValueError:
+                    cur_param_idx = None
+            i += 1
+            continue
+        if st.startswith(".end param"):
+            cur_param_idx = None
+            i += 1
+            continue
+        if st.startswith(".annotation "):
+            ann, i = _parse_annotation_block(body, i)
+            vis = ann.get("vis", "")
+            atype = ann.get("type", "")
+            if atype == "Ldalvik/annotation/Signature;" and cur_param_idx is None:
+                gs = _sig_ann_text(ann)
+                if gs:
+                    gen_sig = gs
+            elif vis == "runtime":
+                if cur_param_idx is not None and 0 <= cur_param_idx < nparams:
+                    param_anns[cur_param_idx].append(ann)
+                else:
+                    anns.append(ann)
+            continue
+        if st.startswith((".registers", ".locals", ".prologue", ".line", ".local", ".catch")):
+            cur_param_idx = None
+        if st and not st.startswith((".", "#")):
+            # Erste Instruktion / Label beendet Header-.param-Bereich
+            cur_param_idx = None
+        i += 1
+    return anns, param_anns, gen_sig
+
+
+def parse_class_annotations(text):
+    """Parst Klassen-Runtime-Annotationen, `@Signature` und `@AnnotationDefault` aus Smali."""
+    lines = (text or "").splitlines()
+    anns = []
+    gen_sig = None
+    ann_defaults = {}
+    i = 0
+    n = len(lines)
+    while i < n:
+        st = lines[i].strip()
+        if st.startswith((".field ", ".method ")):
+            break
+        if st.startswith(".annotation "):
+            ann, i = _parse_annotation_block(lines, i)
+            vis = ann.get("vis", "")
+            atype = ann.get("type", "")
+            if atype == "Ldalvik/annotation/Signature;":
+                gs = _sig_ann_text(ann)
+                if gs:
+                    gen_sig = gs
+            elif atype == "Ldalvik/annotation/AnnotationDefault;":
+                sub = (ann.get("values") or {}).get("value")
+                if isinstance(sub, dict) and isinstance(sub.get("values"), dict):
+                    ann_defaults.update(sub["values"])
+            elif vis == "runtime":
+                anns.append(ann)
+            continue
+        i += 1
+    return {
+        "annotations": anns,
+        "generic_signature": gen_sig,
+        "annotation_defaults": ann_defaults,
+    }
 
 def parse_super(text):
     """Superklassen-Deskriptor aus `.super`. None wenn keiner (nur Ljava/lang/Object;)."""

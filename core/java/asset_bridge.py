@@ -49,12 +49,18 @@ def install_asset_stubs(stubs, eng=None):
         seen_set = set()
         fs = _get_fs()
         if fs is not None:
+            has_vdir = False
             for root in ("/data/app/assets", "/assets"):
                 vdir = f"{root}/{clean}" if clean else root
+                ino = fs.lookup(vdir)
+                if ino is not None and getattr(ino, "kind", None) == "dir":
+                    has_vdir = True
                 for name, _kind in fs.listdir(vdir):
                     if name not in seen_set:
                         seen_set.add(name)
                         seen.append(name)
+            if seen or has_vdir:
+                return seen
         for name in vfs.list(prefix):
             if name not in seen_set:
                 seen_set.add(name)
@@ -79,6 +85,8 @@ def install_asset_stubs(stubs, eng=None):
         return JObject("Ljava/io/InputStream;",
                        {"$data": bytearray(data if data is not None else b""), "$pos": 0})
     stubs.register_by_name("open", "(Ljava/lang/String;)Ljava/io/InputStream;", _open)
+    stubs.register_by_name("open", "(Ljava/lang/String;I)Ljava/io/InputStream;", _open)
+    stubs.register("Landroid/content/res/AssetManager;", "open", "(Ljava/lang/String;I)Ljava/io/InputStream;", _open)
 
     def _list(a):
         prefix = _s(a[1]) if len(a) > 1 else ""

@@ -325,5 +325,5 @@ class AppManagerTab(ttk.Frame):
                 "package_name": pkg,
                 "workspace_path": target_folder,
                 "architecture": detected_arch,
-                "target_lib": "libflutter.so"
+                "target_lib": ""
             })

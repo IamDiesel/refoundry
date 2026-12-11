@@ -211,6 +211,90 @@ def _start_service_internal(stubs: Any, vm: Any, intent: Any, foreground: bool =
     return JObject("Landroid/content/ComponentName;", {"pkg": getattr(getattr(stubs, "profile", None), "package", ""), "cls": scls})
 
 
+def _bind_service_internal(stubs: Any, vm: Any, intent: Any, conn: Any, flags: int = 0) -> int:
+    if stubs is None:
+        return 0
+    if isinstance(intent, JObject):
+        pkg = _txt(intent.fields.get("$package") or intent.fields.get("package")) or ""
+        if not pkg:
+            comp_i = intent.fields.get("component") or intent.fields.get("$component")
+            if isinstance(comp_i, JObject):
+                pkg = _txt(comp_i.fields.get("pkg") or comp_i.fields.get("package")) or ""
+        cur_pkg = getattr(getattr(stubs, "profile", None), "package", None) or "com.example.app"
+        if pkg and pkg != cur_pkg:
+            return 0
+    scls = str(intent.fields.get("$target") or "") if isinstance(intent, JObject) else ""
+    if not scls:
+        return 1 if isinstance(intent, JObject) else 0
+    if not (scls.startswith("L") and scls.endswith(";")):
+        scls = "L" + scls.replace(".", "/") + ";"
+    svc_map = stubs.__dict__.setdefault("_active_services", {})
+    svc = svc_map.get(scls)
+    created = svc is None
+    if svc is None:
+        svc = JObject(scls, {})
+        svc_map[scls] = svc
+    binder = None
+    if vm is not None:
+        try:
+            if hasattr(vm, "_lazy_class"):
+                vm._lazy_class(scls)
+            if created:
+                if (scls, "<init>", "()V") in vm.registry:
+                    vm.invoke(scls, "<init>", "()V", (svc,))
+                vm.invoke_virtual(svc, "onCreate", "()V", (svc,))
+            res_b = vm.invoke_virtual(svc, "onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;", (svc, intent))
+            if isinstance(res_b, JObject):
+                binder = res_b
+        except Exception:
+            pass
+    if binder is None:
+        binder = JObject("Landroid/os/Binder;", {"_service": svc})
+    comp = JObject("Landroid/content/ComponentName;", {"pkg": getattr(getattr(stubs, "profile", None), "package", ""), "cls": scls})
+    stubs.__dict__.setdefault("_bound_services", []).append({
+        "conn": conn, "cls": scls, "svc": svc, "intent": intent, "comp": comp, "binder": binder,
+    })
+    if vm is not None and isinstance(conn, JObject):
+        try:
+            vm.invoke_virtual(
+                conn,
+                "onServiceConnected",
+                "(Landroid/content/ComponentName;Landroid/os/IBinder;)V",
+                (conn, comp, binder),
+            )
+        except Exception:
+            pass
+    stubs.__dict__.setdefault("_ipc_log", []).append({"kind": "bind_service", "cls": scls})
+    return 1
+
+
+def _unbind_service_internal(stubs: Any, vm: Any, conn: Any) -> None:
+    if stubs is None or conn is None:
+        return
+    bound = stubs.__dict__.setdefault("_bound_services", [])
+    kept = []
+    removed = []
+    for entry in bound:
+        if entry.get("conn") is conn:
+            removed.append(entry)
+        else:
+            kept.append(entry)
+    bound[:] = kept
+    if vm is not None:
+        for entry in removed:
+            svc = entry.get("svc")
+            if isinstance(svc, JObject):
+                try:
+                    vm.invoke_virtual(svc, "onUnbind", "(Landroid/content/Intent;)Z", (svc, entry.get("intent")))
+                except Exception:
+                    pass
+            if isinstance(conn, JObject):
+                try:
+                    vm.invoke_virtual(conn, "onServiceDisconnected", "(Landroid/content/ComponentName;)V", (conn, entry.get("comp")))
+                except Exception:
+                    pass
+
+
 def fire_pending_intent(stubs: Any, vm: Any, runner: Any, pi_or_idx: Any = 0) -> bool:
     """Loest ein geplantes Alarm-/PendingIntent (Activity/Broadcast/Service) sofort aus."""
     if stubs is None:
@@ -396,15 +480,97 @@ def install_g10_stubs(stubs: Any) -> None:
     _add(IFLT, "<init>", "(Ljava/lang/String;)V", lambda a: a[0].fields.setdefault("_actions", [_txt(a[1])]) if len(a) > 1 and isinstance(a[0], JObject) else None)
     _add(IFLT, "addAction", "(Ljava/lang/String;)V", lambda a: a[0].fields.setdefault("_actions", []).append(_txt(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
 
-    for _ctx_c in ("Landroid/content/Context;", "Landroid/content/ContextWrapper;", "Landroid/app/Activity;", "Landroidx/appcompat/app/AppCompatActivity;", "Landroidx/fragment/app/FragmentActivity;"):
+    for _ctx_c in ("Landroid/content/Context;", "Landroid/content/ContextWrapper;", "Landroid/app/Activity;", "Landroid/app/Application;", "Landroidx/appcompat/app/AppCompatActivity;", "Landroidx/fragment/app/FragmentActivity;"):
         _add(_ctx_c, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;", lambda a: (_reg_rec(a), None)[1])
         _add(_ctx_c, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)Landroid/content/Intent;", lambda a: (_reg_rec(a), None)[1])
+        _add(_ctx_c, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;)Landroid/content/Intent;", lambda a: (_reg_rec(a), None)[1])
+        _add(_ctx_c, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;I)Landroid/content/Intent;", lambda a: (_reg_rec(a), None)[1])
         _add(_ctx_c, "unregisterReceiver", "(Landroid/content/BroadcastReceiver;)V",
              lambda a: [stubs._broadcast_receivers.remove(r) for r in list(stubs._broadcast_receivers) if len(a) > 1 and r.get("receiver") is a[1]])
         _add(_ctx_c, "sendBroadcast", "(Landroid/content/Intent;)V", lambda a: (_send_bcast(a), None)[1])
+        _add(_ctx_c, "sendBroadcast", "(Landroid/content/Intent;Ljava/lang/String;)V", lambda a: (_send_bcast(a), None)[1])
         _add(_ctx_c, "startService", "(Landroid/content/Intent;)Landroid/content/ComponentName;",
              lambda a: _start_service_internal(stubs, getattr(stubs, "vm", None), a[1] if len(a) > 1 else None, foreground=False))
         _add(_ctx_c, "startForegroundService", "(Landroid/content/Intent;)Landroid/content/ComponentName;",
              lambda a: _start_service_internal(stubs, getattr(stubs, "vm", None), a[1] if len(a) > 1 else None, foreground=True))
         _add(_ctx_c, "stopService", "(Landroid/content/Intent;)Z",
              lambda a: 1 if stubs._active_services.pop(a[1].fields.get("$target", "") if len(a) > 1 and isinstance(a[1], JObject) else "", None) is not None else 0)
+        stubs.register(_ctx_c, "bindService", "(Landroid/content/Intent;Landroid/content/ServiceConnection;I)Z",
+                       lambda a: _bind_service_internal(stubs, getattr(stubs, "vm", None), a[1] if len(a) > 1 else None, a[2] if len(a) > 2 else None, int(a[3]) if len(a) > 3 else 0))
+        stubs.register(_ctx_c, "bindService", "(Landroid/content/Intent;ILjava/util/concurrent/Executor;Landroid/content/ServiceConnection;)Z",
+                       lambda a: _bind_service_internal(stubs, getattr(stubs, "vm", None), a[1] if len(a) > 1 else None, a[4] if len(a) > 4 else None, int(a[2]) if len(a) > 2 else 0))
+        stubs.register(_ctx_c, "unbindService", "(Landroid/content/ServiceConnection;)V",
+                       lambda a: _unbind_service_internal(stubs, getattr(stubs, "vm", None), a[1] if len(a) > 1 else None))
+
+    # WorkManager -> Worker.doWork() Dispatch
+    WM = "Landroidx/work/WorkManager;"
+    WREQ = "Landroidx/work/WorkRequest;"
+    OTWR = "Landroidx/work/OneTimeWorkRequest;"
+    OTWRB = "Landroidx/work/OneTimeWorkRequest$Builder;"
+    PWR = "Landroidx/work/PeriodicWorkRequest;"
+    PWRB = "Landroidx/work/PeriodicWorkRequest$Builder;"
+    LWR = "Landroidx/work/ListenableWorker$Result;"
+    WRK_PARAMS = "Landroidx/work/WorkerParameters;"
+
+    _wm_inst = JObject(WM, {})
+    _add(WM, "getInstance", f"(Landroid/content/Context;){WM}", lambda a: _wm_inst)
+    _add(WM, "getInstance", f"(){WM}", lambda a: _wm_inst)
+
+    def _wm_run_req(req: Any):
+        if not isinstance(req, JObject):
+            return
+        wcls = req.fields.get("_worker_cls")
+        vm = getattr(stubs, "vm", None)
+        if not wcls or vm is None:
+            return
+        ctx = getattr(stubs, "application", None) or getattr(stubs, "_current_activity", None)
+        wp = JObject(WRK_PARAMS, {"_input": req.fields.get("_input")})
+        wobj = JObject(wcls, {"_ctx": ctx, "_params": wp})
+        old_b = getattr(vm, "step_budget", None)
+        cur_s = int(getattr(vm, "steps", 0) or 0)
+        if isinstance(old_b, int) and old_b > 0:
+            vm.step_budget = max(old_b, cur_s + 100_000)
+        try:
+            init_md = vm._resolve_method(wcls, wcls, "<init>", f"(Landroid/content/Context;{WRK_PARAMS})V")
+            if init_md is not None:
+                vm._run_mdef(init_md, [wobj, ctx, wp])
+            dw_md = vm._resolve_method(wcls, wcls, "doWork", f"(){LWR}")
+            if dw_md is not None:
+                res = vm._run_mdef(dw_md, [wobj])
+                req.fields["_result"] = res
+                stubs.__dict__.setdefault("_work_history", []).append({"worker": wcls, "result": res})
+        except Exception:
+            pass
+        finally:
+            vm.step_budget = old_b
+
+    def _wm_enqueue(a):
+        item = a[1] if len(a) > 1 else None
+        reqs = list(item.fields.get("__items") or ()) if (isinstance(item, JObject) and "__items" in item.fields) else ([item] if item is not None else [])
+        for r in reqs[:8]:
+            _wm_run_req(r)
+        return JObject("Landroidx/work/Operation;", {})
+
+    _add(WM, "enqueue", f"({WREQ})Landroidx/work/Operation;", _wm_enqueue)
+    _add(WM, "enqueue", "(Ljava/util/List;)Landroidx/work/Operation;", _wm_enqueue)
+    _add(WM, "enqueueUniqueWork", f"(Ljava/lang/String;Landroidx/work/ExistingWorkPolicy;{OTWR})Landroidx/work/Operation;",
+         lambda a: _wm_enqueue([a[0], a[3] if len(a) > 3 else None]))
+
+    def _wb_init(a):
+        if a and isinstance(a[0], JObject):
+            c = a[1] if len(a) > 1 else None
+            cnm = str(c.fields.get("name", "") or "") if isinstance(c, JObject) else _txt(c)
+            desc = cnm if cnm.startswith("L") and cnm.endswith(";") else ("L" + cnm.replace(".", "/") + ";")
+            a[0].fields["_worker_cls"] = desc
+        return a[0] if a else None
+
+    for _bcls, _rcls in ((OTWRB, OTWR), (PWRB, PWR)):
+        _add(_bcls, "<init>", "(Ljava/lang/Class;)V", _wb_init)
+        _add(_bcls, "<init>", "(Ljava/lang/Class;JLjava/util/concurrent/TimeUnit;)V", _wb_init)
+        _add(_bcls, "setInputData", f"(Landroidx/work/Data;){_bcls}", lambda a: (a[0].fields.__setitem__("_input", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None, a[0] if a else None)[1])
+        _add(_bcls, "build", f"(){_rcls}", lambda a, _rc=_rcls: JObject(_rc, {"_worker_cls": a[0].fields.get("_worker_cls"), "_input": a[0].fields.get("_input")}) if a and isinstance(a[0], JObject) else JObject(_rc, {}))
+
+    _add(LWR, "success", f"(){LWR}", lambda a: JObject(LWR, {"_status": "success"}))
+    _add(LWR, "success", f"(Landroidx/work/Data;){LWR}", lambda a: JObject(LWR, {"_status": "success", "_data": a[0] if a else None}))
+    _add(LWR, "failure", f"(){LWR}", lambda a: JObject(LWR, {"_status": "failure"}))
+    _add(LWR, "retry", f"(){LWR}", lambda a: JObject(LWR, {"_status": "retry"}))

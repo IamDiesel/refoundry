@@ -128,11 +128,11 @@ def apply_manifest_patches(engine_context: Any) -> bool:
                 f.write(nsc_content)
             engine_context.log(f"[+] Existierende NSC '{existing_nsc_name}.xml' mit User-Cert-Trust überschrieben!")
         else:
-            nsc_path = os.path.join(xml_dir, "kippy_nsc.xml")
+            nsc_path = os.path.join(xml_dir, "framework_nsc.xml")
             with open(nsc_path, "w", encoding="utf-8") as f:
                 f.write(nsc_content)
-            manifest_data = manifest_data.replace("<application ", '<application android:networkSecurityConfig="@xml/kippy_nsc" ')
-            engine_context.log("[+] Manifest erfolgreich gepatcht (kippy_nsc hinzugefügt)!")
+            manifest_data = manifest_data.replace("<application ", '<application android:networkSecurityConfig="@xml/framework_nsc" ')
+            engine_context.log("[+] Manifest erfolgreich gepatcht (framework_nsc hinzugefügt)!")
             manifest_changed = True
 
     # --- 2. Debuggable Patch ---

@@ -55,15 +55,16 @@ _UNARY = {ast.USub: _op.neg, ast.UAdd: _op.pos, ast.Invert: _op.invert, ast.Not:
 
 def safe_eval(expr, names):
     """Sicherer Ausdruck-Evaluator fuer Breakpoint-Bedingungen / Watch-Ausdruecke.
-    Erlaubt nur Namen (aus `names`), Literale, Vergleiche, Bool-/Arithmetik-/Bitoperatoren.
-    Keine Calls/Attribute/Subscripts/Comprehensions -> kein Codepfad in beliebige Objekte."""
+    Erlaubt Namen, Literale, Vergleiche, Bool-/Arithmetik-/Bitoperatoren sowie sicheres
+    lesendes Attribut- (`v0.field`, `.length`) & Index-Lookup (`v1[0]`, `map['k']`).
+    Keine Funktionscalls/Comprehensions -> kein Codepfad in beliebige Methoden."""
     if not isinstance(expr, str):
         expr = str(expr)
     if len(expr) > 512:
         raise ValueError("Ausdruck zu lang (>512)")
     tree = ast.parse(expr, mode="eval")
-    if sum(1 for _ in ast.walk(tree)) > 64:
-        raise ValueError("Ausdruck zu komplex (>64 AST-Knoten)")
+    if sum(1 for _ in ast.walk(tree)) > 128:
+        raise ValueError("Ausdruck zu komplex (>128 AST-Knoten)")
     node = tree.body
 
     def ev(n):
@@ -109,6 +110,57 @@ def safe_eval(expr, names):
                 ok = ok and _CMP[type(opnode)](left, right)
                 left = right
             return ok
+        if isinstance(n, ast.Attribute):
+            attr = str(n.attr or "")
+            if attr.startswith("__"):
+                raise ValueError("Dunder-Attribut nicht erlaubt: %s" % attr)
+            base = ev(n.value)
+            if isinstance(base, JObject):
+                if attr in base.fields:
+                    val = base.fields[attr]
+                    return val.text if isinstance(val, JString) else val
+                if attr == "cls":
+                    return base.cls
+                raise ValueError("Feld '%s' nicht auf %s" % (attr, base.cls))
+            if isinstance(base, JString):
+                if attr == "text":
+                    return base.text
+                if attr == "length":
+                    return len(base.text or "")
+                raise ValueError("Attribut '%s' nicht auf String" % attr)
+            if isinstance(base, JArray):
+                if attr == "length":
+                    return len(base.data)
+                raise ValueError("Attribut '%s' nicht auf Array" % attr)
+            if isinstance(base, dict):
+                if attr in base:
+                    val = base[attr]
+                    return val.text if isinstance(val, JString) else val
+                raise ValueError("Key '%s' nicht im Dict" % attr)
+            if isinstance(base, (str, list, tuple)) and attr == "length":
+                return len(base)
+            raise ValueError("Attributzugriff nicht erlaubt auf %s" % type(base).__name__)
+        if isinstance(n, ast.Subscript):
+            base = ev(n.value)
+            if isinstance(n.slice, ast.Slice):
+                lo = ev(n.slice.lower) if n.slice.lower is not None else None
+                hi = ev(n.slice.upper) if n.slice.upper is not None else None
+                st = ev(n.slice.step) if n.slice.step is not None else None
+                idx = slice(lo, hi, st)
+            else:
+                idx = ev(n.slice)
+            if isinstance(base, JArray):
+                val = base.data[idx]
+                return val.text if isinstance(val, JString) else val
+            if isinstance(base, JString):
+                return (base.text or "")[idx]
+            if isinstance(base, JObject):
+                val = base.fields[idx]
+                return val.text if isinstance(val, JString) else val
+            if isinstance(base, (list, tuple, dict, str, bytes, bytearray)):
+                val = base[idx]
+                return val.text if isinstance(val, JString) else val
+            raise ValueError("Indexzugriff nicht erlaubt auf %s" % type(base).__name__)
         if isinstance(n, ast.Name):
             if n.id in names:
                 return names[n.id]
@@ -159,6 +211,37 @@ def build_object_node(label, value, max_depth=4, _depth=0, _seen=None):
         seen2 = _seen | {oid}
         for k, x in value.fields.items():
             node["children"].append(build_object_node(str(k), x, max_depth, _depth + 1, seen2))
+        return node
+    if isinstance(value, dict):
+        n = len(value)
+        node = {"label": label, "type": "dict[%d]" % n, "preview": "{%d Eintraege}" % n, "children": []}
+        oid = id(value)
+        if oid in _seen:
+            node["preview"] = "<cycle>"; return node
+        if _depth >= max_depth:
+            node["truncated"] = True; return node
+        seen2 = _seen | {oid}
+        for k, x in list(value.items())[:_OBJ_CHILD_CAP]:
+            k_lbl = k.text if isinstance(k, JString) else str(k)
+            node["children"].append(build_object_node("[%s]" % _preview(k_lbl, 32), x, max_depth, _depth + 1, seen2))
+        if n > _OBJ_CHILD_CAP:
+            node["children"].append({"label": "\u2026", "type": "", "preview": "+%d weitere" % (n - _OBJ_CHILD_CAP), "children": []})
+        return node
+    if isinstance(value, (list, tuple, set)):
+        seq = list(value)
+        n = len(seq)
+        tname = type(value).__name__
+        node = {"label": label, "type": "%s[%d]" % (tname, n), "preview": "len=%d" % n, "children": []}
+        oid = id(value)
+        if oid in _seen:
+            node["preview"] = "<cycle>"; return node
+        if _depth >= max_depth:
+            node["truncated"] = True; return node
+        seen2 = _seen | {oid}
+        for i, el in enumerate(seq[:_OBJ_CHILD_CAP]):
+            node["children"].append(build_object_node("[%d]" % i, el, max_depth, _depth + 1, seen2))
+        if n > _OBJ_CHILD_CAP:
+            node["children"].append({"label": "\u2026", "type": "", "preview": "+%d weitere" % (n - _OBJ_CHILD_CAP), "children": []})
         return node
     if value is None:
         return {"label": label, "type": "null", "preview": "null", "children": []}
@@ -292,6 +375,11 @@ class JavaDebugger:
         self._pause_requested = False
         self.stop_on_exception = False
         self.exception_unhandled_only = True
+        self.exception_filter = ""
+        self.field_watchpoints = []        # [{"cls": pat, "field": pat, "access": "rw"|"r"|"w"}]
+        self._has_field_wp = False
+        self._force_return = None          # (True, val) -> beendet aktiven Frame sofort
+        self.logpoint_history = []
         self.last_exception = None
         self.last_bp_error = None
         self._bp_error_pause = False
@@ -358,9 +446,10 @@ class JavaDebugger:
         self.pause_on_budget = bool(pause_on_budget)
 
     # ---- Breakpoints -------------------------------------------------------
-    def add_breakpoint(self, cls, name, sig, pc=None, cond=None, hit=None, one_shot=False):
+    def add_breakpoint(self, cls, name, sig, pc=None, cond=None, hit=None, one_shot=False,
+                       log_msg="", on_exit=False):
         """BP setzen. cond=Ausdruck (Register vN/pN), hit=Hit-Count (ab N-tem Treffer),
-        one_shot=nach erstem Feuern entfernen."""
+        one_shot=nach erstem Feuern entfernen, log_msg=Logpoint (kein Halt), on_exit=auf return*."""
         cond_s = self._validate_cond_syntax(cond)
         key = (cls, name, sig, pc)
         with self._lock:
@@ -376,11 +465,72 @@ class JavaDebugger:
                     pass
             if one_shot:
                 meta["one_shot"] = True
+            if log_msg:
+                meta["log_msg"] = str(log_msg)
+            if on_exit:
+                meta["on_exit"] = True
             if meta:
                 meta["hits"] = 0
                 self._bp_meta[key] = meta
             else:
                 self._bp_meta.pop(key, None)
+
+    def add_field_watchpoint(self, cls_pat, field_pat, access="rw"):
+        """Feld-Read/Write-Watchpoint setzen (access: 'r', 'w', 'rw')."""
+        acc = str(access or "rw").lower()
+        if acc not in ("r", "w", "rw"):
+            acc = "rw"
+        entry = {"cls": str(cls_pat or "*"), "field": str(field_pat or "*"), "access": acc}
+        with self._lock:
+            for old in self.field_watchpoints:
+                if old["cls"] == entry["cls"] and old["field"] == entry["field"]:
+                    old["access"] = acc
+                    self._has_field_wp = True
+                    return entry
+            self.field_watchpoints.append(entry)
+            self._has_field_wp = True
+        return entry
+
+    def remove_field_watchpoint(self, cls_pat, field_pat):
+        with self._lock:
+            before = len(self.field_watchpoints)
+            self.field_watchpoints = [
+                w for w in self.field_watchpoints
+                if not (w["cls"] == str(cls_pat or "*") and w["field"] == str(field_pat or "*"))
+            ]
+            self._has_field_wp = bool(self.field_watchpoints)
+            return len(self.field_watchpoints) < before
+
+    def clear_field_watchpoints(self):
+        with self._lock:
+            self.field_watchpoints.clear()
+            self._has_field_wp = False
+
+    def on_field_access(self, access_kind, cls, field, obj, val, fr, insns, ins, op, idx):
+        if not self._has_field_wp:
+            return
+        import fnmatch
+        with self._lock:
+            wps = list(self.field_watchpoints)
+        cls_s = str(cls or "")
+        fld_s = str(field or "")
+        for wp in wps:
+            if access_kind not in wp.get("access", "rw"):
+                continue
+            cp = wp.get("cls", "*")
+            fp = wp.get("field", "*")
+            if cp not in ("*", "") and not fnmatch.fnmatchcase(cls_s, cp):
+                continue
+            if fp not in ("*", "") and not fnmatch.fnmatchcase(fld_s, fp):
+                continue
+            self._append_marker({
+                "step": self.step_count,
+                "kind": "field_watchpoint",
+                "label": f"{access_kind.upper()} {cls_s}->{fld_s} = {_fmt(val)}",
+            })
+            self.pause_reason = "field_watchpoint"
+            self._pause(fr, insns, ins, op, idx)
+            return
 
     def remove_breakpoint(self, cls, name, sig, pc=None):
         key = (cls, name, sig, pc)
@@ -563,7 +713,7 @@ class JavaDebugger:
         if (self.mode == "run" and not self.breakpoints and not self.action_points
                 and self.pause_at_step is None and not self.record_timeline
                 and not self._pause_requested and not self.flight_recorder_enabled
-                and not budget_hit):
+                and not budget_hit and not self._force_return):
             self.step_count = sc + 1
             return
         if self.record_timeline and self.timeline_cap > 0:
@@ -576,7 +726,7 @@ class JavaDebugger:
             self.flight_log("step", {"cls": cls, "name": name, "pc": idx, "op": op})
         self.cur_depth = cur_d
         self._bp_error_pause = False
-        hit = self._bp_hit(cls, name, sig, idx, fr)
+        hit = self._bp_hit(cls, name, sig, idx, fr, op=op)
         ap_pause = self._apply_action_points(cls, name, sig, idx, fr) if self.action_points else False
         bp_err = self._bp_error_pause
         self._bp_error_pause = False
@@ -628,8 +778,8 @@ class JavaDebugger:
             self._pause(fr, insns, ins, op, idx)    # blockiert; state["step"] == sc (aktueller Index)
         self.step_count = sc + 1                     # nach (evtl.) Pause: naechster Index
 
-    def _bp_hit(self, cls, name, sig, idx, fr):
-        """Prueft alle passenden Breakpoints inkl. Bedingung / Hit-Count / One-Shot."""
+    def _bp_hit(self, cls, name, sig, idx, fr, op=""):
+        """Prueft alle passenden Breakpoints inkl. Bedingung / Hit-Count / One-Shot / Logpoint / Exit."""
         with self._lock:
             bucket = self._bp_by_m.get((cls, name, sig))
             if not bucket and not self._bp_wild:
@@ -648,6 +798,8 @@ class JavaDebugger:
             if not meta:
                 fired = True
                 continue
+            if meta.get("on_exit") and not str(op or "").startswith("return"):
+                continue
             cond = meta.get("cond")
             if cond:
                 if names is None:
@@ -663,6 +815,25 @@ class JavaDebugger:
             meta["hits"] = meta.get("hits", 0) + 1
             ht = meta.get("hit")
             if ht and meta["hits"] < int(ht):
+                continue
+            log_tpl = meta.get("log_msg")
+            if log_tpl:
+                if names is None:
+                    names = self._frame_names(fr)
+                fmt_ctx = {"step": self.step_count, "cls": cls, "name": name, "pc": idx}
+                for k, v in names.items():
+                    fmt_ctx[k] = _fmt(v)
+                try:
+                    msg = str(log_tpl).format_map(fmt_ctx)
+                except Exception:
+                    msg = str(log_tpl)
+                entry = {"step": self.step_count, "kind": "logpoint", "label": msg, "cls": cls, "name": name, "pc": idx}
+                self._append_marker({"step": self.step_count, "kind": "logpoint", "label": msg})
+                self.logpoint_history.append(entry)
+                if len(self.logpoint_history) > 2000:
+                    del self.logpoint_history[:-2000]
+                if meta.get("one_shot"):
+                    remove.append(b)
                 continue
             fired = True
             if meta.get("one_shot"):
@@ -696,13 +867,26 @@ class JavaDebugger:
             pass
         return names
 
-    def eval_in_frame(self, expr):
-        """Ausdruck im aktuellen Haltepunkt-Frame auswerten (Watch). Fehler -> Fehlerstring."""
+    def _frame_at(self, frame_idx=0):
+        idx = int(frame_idx or 0)
+        if idx > 0:
+            frames = list(getattr(self.vm, "_frames", []) or [])
+            if 0 <= idx < len(frames):
+                return frames[-(1 + idx)]
+            raw = list(self._last_raw_frames or [])
+            if 0 <= idx < len(raw):
+                return raw[-(1 + idx)][0]
         cur = self.current
-        if not (self.mode == "paused" and cur and cur.get("fr")):
+        fr = cur.get("fr") if cur else None
+        return fr if fr is not None else self._last_fr
+
+    def eval_in_frame(self, expr, frame_idx=0):
+        """Ausdruck im angegebenen Callstack-Frame (0=oben) auswerten (Watch). Fehler -> Fehlerstring."""
+        fr = self._frame_at(frame_idx)
+        if fr is None or self.mode == "idle":
             return None
         try:
-            return safe_eval(str(expr), self._frame_names(cur["fr"]))
+            return safe_eval(str(expr), self._frame_names(fr))
         except Exception as e:
             return "<%s>" % e
 
@@ -762,6 +946,9 @@ class JavaDebugger:
         self.last_exception = info
         if self.flight_recorder_enabled:
             self.flight_log("exception", info)
+        flt = str(self.exception_filter or "").strip()
+        if flt and (flt not in exc_cls and flt not in str(exc_obj)):
+            return
         if self.stop_on_exception and (not self.exception_unhandled_only or not handled):
             ins = insns[idx] if insns and 0 <= idx < len(insns) else None
             self.pause_reason = "exception"
@@ -797,12 +984,13 @@ class JavaDebugger:
                         os.makedirs(d, exist_ok=True)
                     self._flight_fh = open(target, "a", encoding="utf-8", buffering=1)
                     self._flight_fh_path = target
-                rec = {
+                from core.util.redactor import redact_obj
+                rec = redact_obj({
                     "ts": round(time.time(), 4),
                     "step": int(self.step_count),
                     "event": str(event_type),
                     "data": payload or {},
-                }
+                })
                 self._flight_fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
             except Exception:
                 pass
@@ -960,7 +1148,11 @@ class JavaDebugger:
             self._pause_requested = False
             self._resume.clear()
             self._paused.clear()
+            self.last_watchpoint = None
             self.vm._dbg = self
+            devs = getattr(self.vm, "deviations", None)
+            if devs is not None and hasattr(devs, "on_watchpoint"):
+                devs.on_watchpoint = self._on_deviation_watchpoint
             for _m in self._bp_meta.values():
                 _m["hits"] = 0
             for _ap in self.action_points:
@@ -990,6 +1182,9 @@ class JavaDebugger:
                     with self._lock:
                         if self._run_gen == my_gen:
                             if self.vm is not None:
+                                devs_fin = getattr(self.vm, "deviations", None)
+                                if devs_fin is not None and getattr(devs_fin, "on_watchpoint", None) == self._on_deviation_watchpoint:
+                                    devs_fin.on_watchpoint = None
                                 self.vm._dbg = None
                             self.close_flight_log()
                             self._paused.set()
@@ -999,6 +1194,32 @@ class JavaDebugger:
         th.start()
         self._paused.wait(wait_timeout)
         return self.state()
+
+    def _on_deviation_watchpoint(self, entry):
+        """Wird von DeviationJournal gerufen, wenn `kind` in `watchpoint_kinds` aktiviert ist."""
+        kind = str((entry or {}).get("kind") or "unknown")
+        in_worker = (
+            self.mode in ("run", "step", "over", "out")
+            and self._active_gen == self._run_gen
+            and getattr(self._tls, "gen", None) == self._run_gen
+        )
+        frames = getattr(self.vm, "_frames", None) if self.vm is not None else None
+        if in_worker and frames:
+            fr = frames[-1]
+            md = getattr(fr, "md", None)
+            insns = list(getattr(md, "insns", ()) or ()) if md is not None else []
+            idx = int(getattr(fr, "cur", 0) or 0)
+            ins = insns[idx] if (0 <= idx < len(insns)) else ("watchpoint",)
+            op = ins[0] if isinstance(ins, tuple) and ins else "watchpoint"
+            self.last_watchpoint = dict(entry or {})
+            self.pause_reason = f"watchpoint:{kind}"
+            self._pause(fr, insns, ins, op, idx)
+            return
+        exc = DebugStop(f"watchpoint:{kind}")
+        exc.reason = f"watchpoint:{kind}"
+        exc.site = str((entry or {}).get("site") or "")
+        exc.detail = str((entry or {}).get("detail") or "")
+        raise exc
 
     def _resume_and_wait_locked(self, wait_timeout=15.0):
         if self.pause_on_budget and (self.pause_reason == "budget" or self.step_count >= self._budget_limit):
@@ -1065,6 +1286,25 @@ class JavaDebugger:
             self._step_ref_frame = None
             self._step_guard_limit = None
             self.mode = "run"
+            self._resume_and_wait_locked(wait_timeout=wait_timeout)
+        self._paused.wait(wait_timeout)
+        return self.state()
+
+    def run_to_cursor(self, cls, name, sig, pc, wait_timeout=15.0):
+        """Laeuft gezielt bis (cls, name, sig, pc) mittels temporaeren 1x-Breakpoints."""
+        self.add_breakpoint(cls, name, sig, pc=int(pc), one_shot=True)
+        return self.cont(wait_timeout=wait_timeout)
+
+    def force_return(self, value=None, pause_caller=True, wait_timeout=15.0):
+        """Beendet die pausierte Methode sofort mit erzwungenem Rueckgabewert."""
+        with self._lock:
+            if self.mode != "paused":
+                return self.state()
+            self._force_return = (True, value)
+            self._step_ref_depth = None
+            self._step_ref_frame = None
+            self._step_guard_limit = None
+            self.mode = "step" if pause_caller else "run"
             self._resume_and_wait_locked(wait_timeout=wait_timeout)
         self._paused.wait(wait_timeout)
         return self.state()
@@ -1150,6 +1390,7 @@ class JavaDebugger:
                     "depth": self.vm._depth if cur else lf.get("depth", 0),
                     "result": _fmt(self.result), "error": self.error,
                     "reason": self.pause_reason, "exception": self.last_exception,
+                    "watchpoint": getattr(self, "last_watchpoint", None),
                     "bp_error": self.last_bp_error}
 
     def registers(self):
@@ -1186,14 +1427,11 @@ class JavaDebugger:
         st["timeline_len"] = len(self.timeline)
         return st
 
-    def objects(self, max_depth=4):
-        """Objekt-Baum je Register (live am Haltepunkt oder vom letzten aktiven Frame nach Ende)."""
+    def objects(self, max_depth=4, frame_idx=0):
+        """Objekt-Baum je Register (live am Haltepunkt oder fuer gewaehlten Stack-Frame)."""
         if self.mode == "idle":
             return []
-        cur = self.current
-        fr = cur.get("fr") if cur else None
-        if fr is None:
-            fr = self._last_fr
+        fr = self._frame_at(frame_idx)
         if fr is None:
             return []
         roots = []

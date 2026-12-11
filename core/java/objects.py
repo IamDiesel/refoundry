@@ -27,11 +27,12 @@ class JString:
 
 class JObject:
     """Instanz einer Klasse: Klassenname + Feld-Dictionary (name -> Wert)."""
-    __slots__ = ("cls", "fields")
+    __slots__ = ("cls", "fields", "_ident_hash")
 
     def __init__(self, cls, fields=None):
         self.cls = cls
         self.fields = dict(fields or {})
+        self._ident_hash = None
 
     def __repr__(self):
         return "JObject(%s)" % self.cls
@@ -39,11 +40,12 @@ class JObject:
 
 class JArray:
     """Array mit Elementtyp (z. B. 'I', '[B', 'Ljava/lang/Object;') und Python-Liste als Speicher."""
-    __slots__ = ("eltype", "data")
+    __slots__ = ("eltype", "data", "_ident_hash")
 
     def __init__(self, eltype, data):
         self.eltype = eltype
         self.data = list(data)
+        self._ident_hash = None
 
     def __len__(self):
         return len(self.data)

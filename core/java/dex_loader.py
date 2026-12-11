@@ -201,6 +201,7 @@ class AndroidStubs:
         self.missing = []
         self._missing_idx = {}
         self._stubs = {}
+        self._stub_classes = set()
         self._overridden_stubs = []
         self._q_seq = 0
         self.activity_callbacks = []   # registrierte Application$ActivityLifecycleCallbacks
@@ -251,6 +252,7 @@ class AndroidStubs:
             ("core.java.virtual_clock", "install_virtual_clock_stubs"),
             ("core.java.sdk_breadth_g15", "install_g15_stubs"),
             ("core.java.view_breadth_g16", "install_g16_stubs"),
+            ("core.java.opengl_java_bridge", "install_opengl_java_stubs"),
         ):
             try:
                 _m = __import__(_mod_name, fromlist=[_fn_name])
@@ -278,6 +280,8 @@ class AndroidStubs:
         if key in self._stubs:
             self._overridden_stubs.append(key)
         self._stubs[key] = fn
+        if isinstance(cls, str):
+            self._stub_classes.add(cls)
 
     def register_by_name(self, name, sig, fn):
         """Framework-Methode vererbungs-tolerant (unabhaengig von der deklarierenden Klasse)."""
@@ -546,6 +550,22 @@ class AndroidStubs:
         self.register("Ljava/lang/Byte;", "valueOf", "(B)Ljava/lang/Byte;",
                       lambda a: JObject("Ljava/lang/Byte;", {"value": int(a[0]) if a else 0}))
         self.register("Ljava/lang/Byte;", "byteValue", "()B", self._unbox)
+        def _parse_byte(a):
+            s = self._txt(a[0]) if a else None
+            radix = int(a[1]) if len(a) > 1 and a[1] is not None else 10
+            try:
+                val = int(str(s or "").strip(), radix)
+            except Exception:
+                val = None
+            if val is None or val < -128 or val > 127:
+                from core.java.dalvik import DalvikException
+                raise DalvikException(
+                    f"java.lang.NumberFormatException: For input string: {s!r}",
+                    payload=JObject("Ljava/lang/NumberFormatException;", {"detailMessage": JString(str(s or ""))}),
+                )
+            return val
+        self.register("Ljava/lang/Byte;", "parseByte", "(Ljava/lang/String;)B", _parse_byte)
+        self.register("Ljava/lang/Byte;", "parseByte", "(Ljava/lang/String;I)B", _parse_byte)
         self.register("Ljava/lang/Short;", "valueOf", "(S)Ljava/lang/Short;",
                       lambda a: JObject("Ljava/lang/Short;", {"value": int(a[0]) if a else 0}))
         self.register("Ljava/lang/Short;", "shortValue", "()S", self._unbox)
@@ -555,6 +575,10 @@ class AndroidStubs:
         self.register("Ljava/lang/Double;", "valueOf", "(D)Ljava/lang/Double;",
                       lambda a: JObject("Ljava/lang/Double;", {"value": _as_py_f64(a[0]) if a else 0.0}))
         self.register("Ljava/lang/Double;", "doubleValue", "()D", self._unbox)
+        self.register("Ljava/lang/Double;", "isNaN", "()Z",
+                      lambda a: 1 if _math.isnan(_as_py_f64(self._unbox(a))) else 0)
+        self.register("Ljava/lang/Double;", "isNaN", "(D)Z",
+                      lambda a: 1 if _math.isnan(_as_py_f64(a[0]) if a else 0.0) else 0)
 
         def _f32_bits(val, norm_nan=False):
             if isinstance(val, JObject):
@@ -755,14 +779,29 @@ class AndroidStubs:
         self.register("Ljava/lang/Runtime;", "loadLibrary0", "(Ljava/lang/ClassLoader;Ljava/lang/String;)V", self._fusion_name_load)
         self.register("Ljava/lang/Runtime;", "loadLibrary0", "(Ljava/lang/Class;Ljava/lang/String;)V", self._fusion_name_load)
         # --- ClassLoader & Array & Exception-Konstruktoren ---
-        self.register("Ljava/lang/ClassLoader;", "findLibrary", "(Ljava/lang/String;)Ljava/lang/String;", self._cl_find_library)
-        self.register("Ldalvik/system/BaseDexClassLoader;", "findLibrary", "(Ljava/lang/String;)Ljava/lang/String;", self._cl_find_library)
+        for _cl_f in (
+            "Ljava/lang/ClassLoader;",
+            "Ljava/lang/BootClassLoader;",
+            "Ldalvik/system/BaseDexClassLoader;",
+            "Ldalvik/system/PathClassLoader;",
+            "Ldalvik/system/DexClassLoader;",
+            "Ldalvik/system/InMemoryDexClassLoader;",
+        ):
+            self.register(_cl_f, "findLibrary", "(Ljava/lang/String;)Ljava/lang/String;", self._cl_find_library)
+        self.register_by_name("findLibrary", "(Ljava/lang/String;)Ljava/lang/String;", self._cl_find_library)
+
         def _cl_get_parent(a):
             if a and isinstance(a[0], JObject):
                 p = a[0].fields.get("_parent")
                 if isinstance(p, JObject) and p is not a[0]:
                     return p
-            return None
+                if a[0].fields.get("_is_boot_loader"):
+                    return None
+                if a[0].fields.get("_is_app_loader"):
+                    return self._get_boot_classloader()
+                return self._get_app_classloader()
+            return self._get_app_classloader()
+
         self.register("Ljava/lang/ClassLoader;", "getParent", "()Ljava/lang/ClassLoader;", _cl_get_parent)
         self.register_by_name("getParent", "()Ljava/lang/ClassLoader;", _cl_get_parent)
         self.register("Ljava/lang/ClassLoader;", "getResource", "(Ljava/lang/String;)Ljava/net/URL;", lambda a: None)
@@ -776,6 +815,22 @@ class AndroidStubs:
         self.register("Ljava/lang/reflect/Array;", "get", "(Ljava/lang/Object;I)Ljava/lang/Object;",
                       lambda a: (a[0].data[int(a[1])] if a and isinstance(a[0], JArray) and 0 <= int(a[1]) < len(a[0].data) else None))
         self.register("Ljava/lang/reflect/Array;", "set", "(Ljava/lang/Object;ILjava/lang/Object;)V", self._reflect_array_set)
+        def _arr_set_int(a, mask=None, signed=False):
+            if len(a) >= 3 and isinstance(a[0], JArray):
+                idx = int(a[1])
+                if 0 <= idx < len(a[0].data):
+                    v = int(a[2] or 0)
+                    if mask is not None:
+                        v &= mask
+                        if signed and (v & ((mask + 1) >> 1)):
+                            v -= (mask + 1)
+                    a[0].data[idx] = v
+            return None
+        self.register("Ljava/lang/reflect/Array;", "setByte", "(Ljava/lang/Object;IB)V", lambda a: _arr_set_int(a, 0xFF, True))
+        self.register("Ljava/lang/reflect/Array;", "setInt", "(Ljava/lang/Object;II)V", lambda a: _arr_set_int(a, 0xFFFFFFFF, True))
+        self.register("Ljava/lang/reflect/Array;", "setShort", "(Ljava/lang/Object;IS)V", lambda a: _arr_set_int(a, 0xFFFF, True))
+        self.register("Ljava/lang/reflect/Array;", "setLong", "(Ljava/lang/Object;IJ)V", lambda a: _arr_set_int(a))
+        self.register("Ljava/lang/reflect/Array;", "setBoolean", "(Ljava/lang/Object;IZ)V", lambda a: _arr_set_int(a, 0x1, False))
         for _ex in ("Ljava/lang/Throwable;", "Ljava/lang/Exception;",
                     "Ljava/lang/RuntimeException;", "Ljava/io/IOException;"):
             self.register(_ex, "<init>", "()V", lambda a: None)
@@ -1071,6 +1126,14 @@ class AndroidStubs:
             return b.decode("utf-16-le", errors="replace")
 
         def _stream_bytes(inp):
+            fn = inp.fields.get("_read_all_fn") if isinstance(inp, JObject) else None
+            if callable(fn):
+                try:
+                    res = fn()
+                    if res is not None:
+                        return bytes(res)
+                except Exception:
+                    pass
             for k in ("_mem", "buf", "$data"):
                 raw = inp.fields.get(k)
                 if raw is not None:
@@ -1079,10 +1142,22 @@ class AndroidStubs:
                     if isinstance(raw, JArray):
                         return bytes(int(x) & 0xFF for x in raw.data)
             p = inp.fields.get("path")
-            if p and self.vfs is not None:
-                data = self.vfs.files.get(str(p))
-                if isinstance(data, (bytes, bytearray)):
-                    return bytes(data)
+            if p:
+                fs = getattr(self, "_shared_fs", None)
+                if fs is not None:
+                    try:
+                        ino = fs.lookup(str(p))
+                        if ino is not None:
+                            return bytes(fs.read(ino))
+                    except Exception:
+                        pass
+                    ret = getattr(fs, "_retained_files", None) or {}
+                    if str(p) in ret:
+                        return bytes(ret[str(p)])
+                if self.vfs is not None:
+                    data = self.vfs.files.get(str(p))
+                    if isinstance(data, (bytes, bytearray)):
+                        return bytes(data)
             return b""
 
         def _resolve_reader(obj):
@@ -1244,6 +1319,7 @@ class AndroidStubs:
             "Ljava/io/StringReader;",
             "Ljava/io/CharArrayReader;",
             "Ljava/io/InputStreamReader;",
+            "Ljava/io/FileReader;",
             "Ljava/io/BufferedReader;",
         ):
             R(_rcls, "read", "()I", _r_read1)
@@ -1369,17 +1445,45 @@ class AndroidStubs:
             "nativeLibraryPathElements": JArray("[Ldalvik/system/DexPathList$Element;", []),
         })
 
-    @staticmethod
-    def _obj_class_obj(obj):
+    def _obj_class_obj(self, obj):
         if isinstance(obj, JObject):
             c = obj.cls or "Ljava/lang/Object;"
-            nm = c[1:-1].replace("/", ".") if (c.startswith("L") and c.endswith(";")) else c
-            return JObject("Ljava/lang/Class;", {"name": nm})
+            return self._intern_or_cls(c)
         if isinstance(obj, JArray):
-            return JObject("Ljava/lang/Class;", {"name": obj.eltype or "[Ljava/lang/Object;"})
+            return self._intern_or_cls(obj.eltype or "[Ljava/lang/Object;")
         if isinstance(obj, JString):
-            return JObject("Ljava/lang/Class;", {"name": "java.lang.String"})
-        return JObject("Ljava/lang/Class;", {"name": "java.lang.Object"})
+            return self._intern_or_cls("Ljava/lang/String;")
+        return self._intern_or_cls("Ljava/lang/Object;")
+
+    def _get_boot_classloader(self):
+        bcl = getattr(self, "_boot_classloader_obj", None)
+        if bcl is None:
+            bcl = JObject("Ljava/lang/BootClassLoader;", {"_is_boot_loader": True})
+            self._boot_classloader_obj = bcl
+        return bcl
+
+    def _get_app_classloader(self):
+        acl = getattr(self, "_app_classloader_obj", None)
+        if acl is None:
+            acl = JObject("Ldalvik/system/PathClassLoader;", {
+                "pathList": self._make_dex_path_list(),
+                "_parent": self._get_boot_classloader(),
+                "_is_app_loader": True,
+            })
+            self._app_classloader_obj = acl
+        return acl
+
+    def _cls_get_classloader(self, a):
+        cls_obj = a[0] if a else None
+        desc = self._desc_from_class_obj(cls_obj) if isinstance(cls_obj, JObject) else None
+        vm = getattr(self, "vm", None)
+        if desc and vm is not None:
+            defs = getattr(vm, "_defining_loaders", None)
+            if isinstance(defs, dict) and desc in defs:
+                return defs[desc]
+        if desc and is_framework(desc):
+            return self._get_boot_classloader()
+        return self._get_app_classloader()
 
     def _install_android_objects(self):
         bn = self.register_by_name
@@ -1394,10 +1498,8 @@ class AndroidStubs:
            lambda a: JObject("Landroid/content/ContentResolver;", {}))
         bn("getPackageManager", "()Landroid/content/pm/PackageManager;",
            lambda a: JObject("Landroid/content/pm/PackageManager;", {}))
-        bn("getClassLoader", "()Ljava/lang/ClassLoader;",
-           lambda a: JObject("Ldalvik/system/PathClassLoader;", {"pathList": self._make_dex_path_list()}))
-        self.register("Ljava/lang/Class;", "getClassLoader", "()Ljava/lang/ClassLoader;",
-                      lambda a: JObject("Ldalvik/system/PathClassLoader;", {"pathList": self._make_dex_path_list()}))
+        bn("getClassLoader", "()Ljava/lang/ClassLoader;", lambda a: self._get_app_classloader())
+        self.register("Ljava/lang/Class;", "getClassLoader", "()Ljava/lang/ClassLoader;", self._cls_get_classloader)
         bn("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
            lambda a: JObject("Landroid/os/SystemService;",
                              {"name": a[1].text if len(a) > 1 and isinstance(a[1], JString) else ""}))
@@ -1418,7 +1520,7 @@ class AndroidStubs:
            lambda a: JString(str(a[0].fields["__ename"]))
            if a and isinstance(a[0], JObject) and "__ename" in a[0].fields
            else (JString(a[0].cls) if a and isinstance(a[0], JObject) else JString("")))
-        bn("hashCode", "()I", lambda a: (id(a[0]) & 0x7fffffff) if a else 0)
+        bn("hashCode", "()I", lambda a: self._identity_hash(a[0]) if a else 0)
         bn("equals", "(Ljava/lang/Object;)Z", lambda a: 1 if len(a) > 1 and a[0] is a[1] else 0)
         bn("getClass", "()Ljava/lang/Class;", lambda a: self._obj_class_obj(a[0] if a else None))
         self.register("Ljava/lang/Object;", "getClass", "()Ljava/lang/Class;",
@@ -1490,8 +1592,15 @@ class AndroidStubs:
             except Exception:
                 return float(default)
 
+        def _b_as_jstr_nullable(v):
+            if v is None:
+                return None
+            return v if isinstance(v, JString) else JString(str(v))
+
         self.register("Landroid/os/Bundle;", "getString",
-                      "(Ljava/lang/String;)Ljava/lang/String;", lambda a: _b_as_jstr(self._bundle_get(a)))
+                      "(Ljava/lang/String;)Ljava/lang/String;", lambda a: _b_as_jstr_nullable(self._bundle_get(a)))
+        self.register("Landroid/os/BaseBundle;", "getString",
+                      "(Ljava/lang/String;)Ljava/lang/String;", lambda a: _b_as_jstr_nullable(self._bundle_get(a)))
         self.register("Landroid/os/Bundle;", "getString",
                       "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                       lambda a: (lambda v: (v if isinstance(v, JString) else JString(str(v))) if v is not None else (a[2] if len(a) > 2 else JString("")))(_bundle_get_def(a, None)))
@@ -2075,6 +2184,7 @@ class AndroidStubs:
             R(cls, "<init>", "(%s)V" % gsig, self._atomic_init)
             R(cls, "get", "()%s" % gsig, self._atomic_get)
             R(cls, "set", "(%s)V" % gsig, self._atomic_set)
+            R(cls, "lazySet", "(%s)V" % gsig, self._atomic_set)
             R(cls, "compareAndSet", "(%s%s)Z" % (gsig, gsig), self._atomic_cas)
             R(cls, "getAndSet", "(%s)%s" % (gsig, gsig), self._atomic_getset)
             if gsig in ("I", "J"):
@@ -2265,10 +2375,37 @@ class AndroidStubs:
         R("Landroid/app/Activity;", "finishAfterTransition", "()V", self._finish_act)
         R("Landroid/app/Activity;", "finishAffinity", "()V", self._finish_act)
         R("Landroid/app/Activity;", "finishAndRemoveTask", "()V", self._finish_act)
+        def _act_set_result(a):
+            if a and isinstance(a[0], JObject):
+                a[0].fields["_result_code"] = int(a[1] or 0) if len(a) > 1 else 0
+                a[0].fields["_result_data"] = a[2] if len(a) > 2 else None
+            return None
+        def _act_start_for_res(a):
+            caller = a[0] if a and isinstance(a[0], JObject) else getattr(self, "_current_activity", None)
+            intent = a[1] if len(a) > 1 else None
+            req_code = int(a[2] or 0) if len(a) > 2 else 0
+            stk = getattr(self, "_pending_act_req_stack", None)
+            if not isinstance(stk, list):
+                stk = []
+                self._pending_act_req_stack = stk
+            if isinstance(caller, JObject):
+                stk.append((caller, req_code))
+            sa_fn = self._stubs.get(("Landroid/app/Activity;", "startActivity", "(Landroid/content/Intent;)V")) or self._by_name.get(("startActivity", "(Landroid/content/Intent;)V"))
+            if callable(sa_fn):
+                sa_fn((caller, intent))
+            return None
+        R("Landroid/app/Activity;", "setResult", "(I)V", _act_set_result)
+        R("Landroid/app/Activity;", "setResult", "(ILandroid/content/Intent;)V", _act_set_result)
+        R("Landroid/app/Activity;", "startActivityForResult", "(Landroid/content/Intent;I)V", _act_start_for_res)
+        R("Landroid/app/Activity;", "startActivityForResult", "(Landroid/content/Intent;ILandroid/os/Bundle;)V", _act_start_for_res)
         R("Landroid/app/Activity;", "onBackPressed", "()V", _act_on_back)
         RB("finish", "()V", self._finish_act)
         RB("finishAfterTransition", "()V", self._finish_act)
         RB("finishAffinity", "()V", self._finish_act)
+        RB("setResult", "(I)V", _act_set_result)
+        RB("setResult", "(ILandroid/content/Intent;)V", _act_set_result)
+        RB("startActivityForResult", "(Landroid/content/Intent;I)V", _act_start_for_res)
+        RB("startActivityForResult", "(Landroid/content/Intent;ILandroid/os/Bundle;)V", _act_start_for_res)
         RB("onBackPressed", "()V", _act_on_back)
         R("Landroid/os/AsyncTask;", "<init>", "()V", lambda a: None)
         R("Landroid/os/AsyncTask;", "execute", "(Ljava/lang/Runnable;)V",
@@ -2312,20 +2449,39 @@ class AndroidStubs:
         """SoLoader/NativeLoader.loadLibrary-Override. Im Fusions-Modus (vm._fusion_load_library
         gesetzt) wird die ECHTE lib<name>.so in die native Engine geladen (JNI_OnLoad + RegisterNatives)
         -- der Override verschluckt das Laden also NICHT. Ohne Fusion bleibt es ein reiner
-        No-Op-Erfolg (1), damit die SoLoader-Recovery (NoBaseApkException) den App-Start nicht reisst.
-        Rueckgabe immer Z=1 (loadLibrary erfolgreich)."""
+        No-Op-Erfolg (1), damit die SoLoader-Recovery (NoBaseApkException) den App-Start nicht reisst."""
+        from core.java.dalvik import DalvikException, VmBudgetExceeded
+        from core.java.deviation_journal import DebugStop
+        from core.java.native_link import _is_valid_native_load_arg, _site_for_vm
+        name = None
+        first_txt = None
+        for x in (args or []):
+            t = self._txt(x)
+            if t is not None and first_txt is None:
+                first_txt = t
+            if t:
+                name = t
+        if not name or not _is_valid_native_load_arg(name, is_path=False):
+            devs = getattr(self.vm, "deviations", None) if self.vm is not None else None
+            if devs is not None:
+                devs.record(
+                    "invalid_native_load",
+                    _site_for_vm(self.vm, "Lcom/facebook/soloader/SoLoader;->loadLibrary"),
+                    detail=repr(first_txt if first_txt is not None else name),
+                    step=int(getattr(self.vm, "steps", 0) or 0),
+                )
+            self._throw_ule(f"invalid library name: {first_txt if first_txt is not None else name!r}")
         hook = getattr(self.vm, "_fusion_load_library", None) if self.vm is not None else None
         if callable(hook):
-            # letztes String-Argument = Lib-Name (statische Methode: args[0]); defensiv ueber alle args
-            name = None
-            for x in (args or []):
-                t = self._txt(x)
-                if t:
-                    name = t
             try:
-                hook(name)
+                ok = hook(name)
+            except (DalvikException, DebugStop, VmBudgetExceeded):
+                raise
             except Exception:
-                pass
+                ok = True
+            if ok is False:
+                err = getattr(getattr(hook, "__self__", None), "_last_error", None) or f"dlopen failed: {name}"
+                self._throw_ule(err)
         return 1
 
     def _sb_push(self, o, text):
@@ -2424,7 +2580,7 @@ class AndroidStubs:
             return a[1] if len(a) > 1 else None
 
         R("Ljava/lang/System;", "identityHashCode", "(Ljava/lang/Object;)I",
-          lambda a: (id(a[0]) & 0x7fffffff) if a and a[0] is not None else 0)
+          lambda a: self._identity_hash(a[0]) if a and a[0] is not None else 0)
         R("Ljava/lang/System;", "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
           _sys_get_prop)
         R("Ljava/lang/System;", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;",
@@ -2760,6 +2916,10 @@ class AndroidStubs:
         R("Ljava/lang/Runtime;", "maxMemory", "()J", lambda a: 268435456)
         R("Ljava/lang/Runtime;", "totalMemory", "()J", lambda a: 67108864)
         R("Ljava/lang/Runtime;", "freeMemory", "()J", lambda a: 33554432)
+        R("Ljava/lang/Runtime;", "addShutdownHook", "(Ljava/lang/Thread;)V",
+          lambda a: a[0].fields.setdefault("_shutdown_hooks", []).append(a[1]) if (len(a) > 1 and isinstance(a[0], JObject) and a[1] is not None) else None)
+        R("Ljava/lang/Runtime;", "removeShutdownHook", "(Ljava/lang/Thread;)Z",
+          lambda a: (a[0].fields.get("_shutdown_hooks", []).remove(a[1]), 1)[1] if (len(a) > 1 and isinstance(a[0], JObject) and a[1] in a[0].fields.get("_shutdown_hooks", [])) else 0)
 
         R("Landroid/text/TextUtils;", "equals", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Z",
           lambda a: 1 if ((None if not a or a[0] is None else self._txt(a[0])) == (None if len(a) < 2 or a[1] is None else self._txt(a[1]))) else 0)
@@ -3129,7 +3289,7 @@ class AndroidStubs:
           lambda a: ((int(a[0]) & 0x7FFFFFFF) << 32) if a else 0)
         R("Landroid/media/AudioTrack;", "getMaxVolume", "()F", lambda a: 1.0)
         R("Landroid/media/AudioTrack;", "getMinVolume", "()F", lambda a: 0.0)
-        R("Landroid/view/KeyEvent;", "getModifierMetaStateMask", "()I", lambda a: 0x77)
+        R("Landroid/view/KeyEvent;", "getModifierMetaStateMask", "()I", lambda a: 0x770ff)
         # --- StackTraceElement + Thread/Throwable.getStackTrace (spec-treu aus vm._frames) ---
         STE = "Ljava/lang/StackTraceElement;"
         R(STE, "getClassName", "()Ljava/lang/String;",
@@ -3212,7 +3372,9 @@ class AndroidStubs:
           lambda a: (self._txt(a[0]) or "")[:((int(a[2]) + 1) if len(a) > 2 else None)].rfind(chr(int(a[1]) & 0xFFFF)) if len(a) > 1 else -1)
         R("Landroid/os/Process;", "getElapsedCpuTime", "()J", lambda a: 1)
         R("Landroid/os/Process;", "getStartUptimeMillis", "()J", lambda a: 9000)
-        R("Ljava/lang/ClassLoader;", "<init>", "()V", lambda a: None)
+        R("Ljava/lang/ClassLoader;", "<init>", "()V",
+          lambda a: a[0].fields.__setitem__("_parent", self._get_app_classloader())
+          if a and isinstance(a[0], JObject) and "_parent" not in a[0].fields else None)
         R("Ljava/lang/ClassLoader;", "<init>", "(Ljava/lang/ClassLoader;)V",
           lambda a: a[0].fields.__setitem__("_parent", a[1]) if len(a) > 1 and isinstance(a[0], JObject) else None)
         R("Ljava/nio/ByteOrder;", "nativeOrder", "()Ljava/nio/ByteOrder;",
@@ -3451,8 +3613,13 @@ class AndroidStubs:
           lambda a: float(_math.sqrt(max(0.0, _as_f64(a[0])))) if a else 0.0)
 
         def _next_rand_int(bound=None):
-            self._rng_seq = (getattr(self, "_rng_seq", 0) + 1) & 0x7FFFFFFF
-            val = ((self._rng_seq * 1103515245 + 12345) >> 1) & 0x7FFFFFFF
+            seed_val = getattr(self.vm, "_deterministic_seed", None) if getattr(self, "vm", None) is not None else None
+            seq = getattr(self, "_rng_seq", None)
+            if seq is None:
+                seq = int(seed_val or 0) & 0x7FFFFFFF
+            seq = (seq + 1) & 0x7FFFFFFF
+            self._rng_seq = seq
+            val = ((seq * 1103515245 + 12345 + (int(seed_val or 0) & 0xFFFF)) >> 1) & 0x7FFFFFFF
             if bound is not None:
                 b = int(bound)
                 return (val % b) if b > 0 else 0
@@ -3485,7 +3652,9 @@ class AndroidStubs:
         self._uuid_ctr = 0
         def _uuid_random(a):
             self._uuid_ctr += 1
-            return JObject("Ljava/util/UUID;", {"text": "00000000-0000-4000-8000-%012x" % self._uuid_ctr})
+            dseed = getattr(self.vm, "_deterministic_seed", None) if getattr(self, "vm", None) is not None else None
+            tail = (self._uuid_ctr ^ (int(dseed) & 0xFFFFFFFF)) if dseed is not None else self._uuid_ctr
+            return JObject("Ljava/util/UUID;", {"text": "00000000-0000-4000-8000-%012x" % (tail & 0xFFFFFFFFFFFF)})
         R("Ljava/util/UUID;", "randomUUID", "()Ljava/util/UUID;", _uuid_random)
         R("Ljava/util/UUID;", "toString", "()Ljava/lang/String;",
           lambda a: JString(a[0].fields.get("text", "00000000-0000-4000-8000-000000000001")) if (a and isinstance(a[0], JObject)) else JString(""))
@@ -3540,15 +3709,77 @@ class AndroidStubs:
             self._cached_apk_version = (ar, det_name, det_code)
             return (str(v_name) if v_name is not None else det_name), (int(v_code) if v_code is not None else det_code)
 
+        def _apk_sdk_info():
+            prof = getattr(self, "profile", None)
+            p_tgt = prof.get("target_sdk") if hasattr(prof, "get") else getattr(prof, "target_sdk", None)
+            p_min = prof.get("min_sdk") if hasattr(prof, "get") else getattr(prof, "min_sdk", None)
+            if p_tgt is not None and p_min is not None:
+                return int(p_tgt), int(p_min)
+            ar = getattr(self, "_app_root", None) or ""
+            cached = getattr(self, "_cached_apk_sdk", None)
+            if cached and cached[0] == ar:
+                return (
+                    int(p_tgt) if p_tgt is not None else int(cached[1]),
+                    int(p_min) if p_min is not None else int(cached[2]),
+                )
+            det_tgt, det_min = 34, 24
+            if ar:
+                import os as _os
+                import re as _re
+                yml_p = _os.path.join(ar, "apktool.yml")
+                found_t, found_m = None, None
+                if _os.path.isfile(yml_p):
+                    try:
+                        with open(yml_p, encoding="utf-8", errors="ignore") as _yf:
+                            ytxt = _yf.read(8192)
+                        mt = _re.search(r"^\s*targetSdkVersion:\s*['\"]?(\d+)", ytxt, _re.M)
+                        mm = _re.search(r"^\s*minSdkVersion:\s*['\"]?(\d+)", ytxt, _re.M)
+                        if mt:
+                            found_t = int(mt.group(1))
+                        if mm:
+                            found_m = int(mm.group(1))
+                    except Exception:
+                        pass
+                if found_t is None or found_m is None:
+                    man_p = _os.path.join(ar, "AndroidManifest.xml")
+                    if _os.path.isfile(man_p):
+                        try:
+                            with open(man_p, encoding="utf-8", errors="ignore") as _mf:
+                                mtxt = _mf.read(8192)
+                            mt2 = _re.search(r'targetSdkVersion\s*=\s*"(\d+)"', mtxt)
+                            mm2 = _re.search(r'minSdkVersion\s*=\s*"(\d+)"', mtxt)
+                            if found_t is None and mt2:
+                                found_t = int(mt2.group(1))
+                            if found_m is None and mm2:
+                                found_m = int(mm2.group(1))
+                        except Exception:
+                            pass
+                if found_t is not None:
+                    det_tgt = found_t
+                if found_m is not None:
+                    det_min = found_m
+            self._cached_apk_sdk = (ar, det_tgt, det_min)
+            return (
+                int(p_tgt) if p_tgt is not None else det_tgt,
+                int(p_min) if p_min is not None else det_min,
+            )
+
+        self._apk_sdk_info = _apk_sdk_info
+
         def _make_pkg_info(pkg_name: str):
             raw_cert = _default_cert_bytes()
             sig_obj = JObject("Landroid/content/pm/Signature;", {"_bytes": raw_cert})
             sig_arr = JArray("[Landroid/content/pm/Signature;", [sig_obj])
             sinfo = JObject("Landroid/content/pm/SigningInfo;", {"_signers": sig_arr})
+            tgt_sdk, min_sdk = _apk_sdk_info()
             app_info = (
                 self._mk_appinfo()
                 if callable(getattr(self, "_mk_appinfo", None))
-                else JObject("Landroid/content/pm/ApplicationInfo;", {"packageName": JString(pkg_name)})
+                else JObject("Landroid/content/pm/ApplicationInfo;", {
+                    "packageName": JString(pkg_name),
+                    "targetSdkVersion": int(tgt_sdk),
+                    "minSdkVersion": int(min_sdk),
+                })
             )
             vn_str, vc_int = _resolve_apk_version()
             return JObject("Landroid/content/pm/PackageInfo;", {
@@ -4247,9 +4478,17 @@ class AndroidStubs:
         self._looper_main = JObject("Landroid/os/Looper;", {})
         self._looper_thread = JObject("Ljava/lang/Thread;", {"name": "main"})
         self._looper_main.fields["thread"] = self._looper_thread
+        self._main_msg_queue = JObject("Landroid/os/MessageQueue;", {"idle_handlers": []})
         R("Landroid/os/Looper;", "getMainLooper", "()Landroid/os/Looper;", lambda a: self._looper_main)
         R("Landroid/os/Looper;", "myLooper", "()Landroid/os/Looper;", lambda a: self._looper_main)
         R("Landroid/os/Looper;", "getThread", "()Ljava/lang/Thread;", lambda a: self._looper_thread)
+        R("Landroid/os/Looper;", "getQueue", "()Landroid/os/MessageQueue;", lambda a: self._main_msg_queue)
+        R("Landroid/os/Looper;", "myQueue", "()Landroid/os/MessageQueue;", lambda a: self._main_msg_queue)
+        R("Landroid/os/MessageQueue;", "addIdleHandler", "(Landroid/os/MessageQueue$IdleHandler;)V",
+          lambda a: a[0].fields.setdefault("idle_handlers", []).append(a[1]) if a and isinstance(a[0], JObject) and len(a) > 1 else None)
+        R("Landroid/os/MessageQueue;", "removeIdleHandler", "(Landroid/os/MessageQueue$IdleHandler;)V",
+          lambda a: (a[0].fields.get("idle_handlers", []).remove(a[1]) if a and isinstance(a[0], JObject) and len(a) > 1 and a[1] in a[0].fields.get("idle_handlers", []) else None))
+        R("Landroid/os/MessageQueue;", "isIdle", "()Z", lambda a: 1)
         R("Ljava/lang/Thread;", "currentThread", "()Ljava/lang/Thread;", lambda a: self._looper_thread)
         R("Ljava/lang/Thread;", "getName", "()Ljava/lang/String;",
           lambda a: JString(a[0].fields.get("name", "main")) if a and isinstance(a[0], JObject) else JString("main"))
@@ -4276,16 +4515,21 @@ class AndroidStubs:
                               lambda a: self._queue_runnable(a[1] if len(a) > 1 else None, 0))
         self.register_by_name("postDelayed", "(Ljava/lang/Runnable;J)Z",
                               lambda a: self._queue_runnable(a[1] if len(a) > 1 else None, a[2] if len(a) > 2 else 0))
+        def _queue_bg(runnable, delay_ms=0):
+            if isinstance(runnable, JObject):
+                runnable.fields["_bg_thread"] = True
+            return self._queue_runnable(runnable, delay_ms)
+
         for _ex_cls in ("Ljava/util/concurrent/Executor;", "Ljava/util/concurrent/ExecutorService;",
                         "Ljava/util/concurrent/ThreadPoolExecutor;",
                         "Ljava/util/concurrent/ScheduledThreadPoolExecutor;"):
             R(_ex_cls, "execute", "(Ljava/lang/Runnable;)V",
-              lambda a: (self._queue_runnable(a[1] if len(a) > 1 else None, 0), None)[1])
+              lambda a: (_queue_bg(a[1] if len(a) > 1 else None, 0), None)[1])
             R(_ex_cls, "submit", "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;",
-              lambda a: (self._queue_runnable(a[1] if len(a) > 1 else None, 0),
+              lambda a: (_queue_bg(a[1] if len(a) > 1 else None, 0),
                          JObject("Ljava/util/concurrent/Future;", {}))[1])
         self.register_by_name("execute", "(Ljava/lang/Runnable;)V",
-                              lambda a: (self._queue_runnable(a[1] if len(a) > 1 else None, 0), None)[1])
+                              lambda a: (_queue_bg(a[1] if len(a) > 1 else None, 0), None)[1])
         def _remove_callbacks(a):
             r = a[1] if len(a) > 1 else None
             tok = a[2] if len(a) > 2 else None
@@ -4331,23 +4575,41 @@ class AndroidStubs:
         RQ = "Ljava/lang/ref/ReferenceQueue;"
         R(RQ, "<init>", "()V", lambda a: None)
         R(RQ, "poll", "()Ljava/lang/ref/Reference;", lambda a: None)
-        def _rq_remove(a):
-            cnt = 3
+
+        def _rq_next_poll(a) -> int:
             if a and isinstance(a[0], JObject):
                 cnt = int(a[0].fields.get("_polls", 0)) + 1
                 a[0].fields["_polls"] = cnt
-                if cnt <= 1:
-                    return None
+                return cnt
+            return 2
+
+        def _rq_raise_for_poll(cnt: int, interrupted_at: int) -> None:
             from core.java.dalvik import DalvikException
-            if cnt == 2:
-                raise DalvikException("java.lang.InterruptedException",
-                                      payload=JObject("Ljava/lang/InterruptedException;", {"message": "interrupted"}))
-            # Nach einmaligem InterruptedException: viele Daemon-Schleifen (z.B. Glide ActiveResources)
-            # fangen InterruptedException in `while (!isShutdown)` ab. ThreadDeath beendet sie deterministisch.
-            raise DalvikException("java.lang.ThreadDeath",
-                                  payload=JObject("Ljava/lang/ThreadDeath;", {"message": "daemon queue parked"}))
-        R(RQ, "remove", "()Ljava/lang/ref/Reference;", _rq_remove)
-        R(RQ, "remove", "(J)Ljava/lang/ref/Reference;", _rq_remove)
+            if cnt == interrupted_at:
+                raise DalvikException(
+                    "java.lang.InterruptedException",
+                    payload=JObject("Ljava/lang/InterruptedException;", {"message": "interrupted"}),
+                )
+            # Viele Daemon-Schleifen fangen InterruptedException ab; ThreadDeath beendet sie deterministisch.
+            raise DalvikException(
+                "java.lang.ThreadDeath",
+                payload=JObject("Ljava/lang/ThreadDeath;", {"message": "daemon queue parked"}),
+            )
+
+        def _rq_remove_blocking(a):
+            # Per JDK-Vertrag kehrt remove() / remove(0) niemals mit null zurueck.
+            _rq_raise_for_poll(_rq_next_poll(a), interrupted_at=1)
+
+        def _rq_remove_timed(a):
+            if len(a) > 1 and int(a[1] or 0) == 0:
+                return _rq_remove_blocking(a)
+            cnt = _rq_next_poll(a)
+            if cnt <= 1:
+                return None
+            _rq_raise_for_poll(cnt, interrupted_at=2)
+
+        R(RQ, "remove", "()Ljava/lang/ref/Reference;", _rq_remove_blocking)
+        R(RQ, "remove", "(J)Ljava/lang/ref/Reference;", _rq_remove_timed)
 
         # --- SpannableString / SpannableStringBuilder ---
         def _sp_init(a):
@@ -4540,11 +4802,28 @@ class AndroidStubs:
         R(EX, "defaultThreadFactory", "()Ljava/util/concurrent/ThreadFactory;",
           lambda a: JObject("Ljava/util/concurrent/ThreadFactory;", {}))
         R("Ljava/util/concurrent/ThreadPoolExecutor;", "allowCoreThreadTimeOut", "(Z)V", lambda a: None)
+        R("Ljava/lang/ClassLoader;", "getSystemClassLoader", "()Ljava/lang/ClassLoader;",
+          lambda a: self._get_app_classloader())
+        R("Ljava/security/AccessController;", "doPrivileged",
+          "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;",
+          lambda a: (self.vm.invoke_virtual(a[0], "run", "()Ljava/lang/Object;", [a[0]])
+                     if (a and isinstance(a[0], JObject) and self.vm is not None) else None))
+        R("Ljava/security/AccessController;", "doPrivileged",
+          "(Ljava/security/PrivilegedExceptionAction;)Ljava/lang/Object;",
+          lambda a: (self.vm.invoke_virtual(a[0], "run", "()Ljava/lang/Object;", [a[0]])
+                     if (a and isinstance(a[0], JObject) and self.vm is not None) else None))
         for _tpe_sig in (
             "(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;)V",
             "(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;)V",
+            "(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/RejectedExecutionHandler;)V",
+            "(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;Ljava/util/concurrent/RejectedExecutionHandler;)V",
         ):
             R("Ljava/util/concurrent/ThreadPoolExecutor;", "<init>", _tpe_sig, lambda a: None)
+        R("Ljava/util/concurrent/ThreadPoolExecutor;", "setRejectedExecutionHandler",
+          "(Ljava/util/concurrent/RejectedExecutionHandler;)V", lambda a: None)
+        R("Ljava/util/concurrent/ScheduledThreadPoolExecutor;", "<init>", "(I)V", lambda a: None)
+        R("Ljava/util/concurrent/ScheduledThreadPoolExecutor;", "<init>",
+          "(ILjava/util/concurrent/ThreadFactory;)V", lambda a: None)
 
         TL = "Ljava/lang/ThreadLocal;"
         R(TL, "<init>", "()V", lambda a: None)
@@ -4577,17 +4856,87 @@ class AndroidStubs:
         R(TL, "withInitial", "(Ljava/util/function/Supplier;)Ljava/lang/ThreadLocal;",
           lambda a: JObject(TL, {"_supplier": a[0] if a else None}))
 
-        # --- dalvik.system.DexFile (z.B. fuer Router-/Plugin-Klassen-Scans) ---
+        # --- dalvik.system.DexFile (z.B. fuer Router-/Plugin-Klassen-Scans + dynamische DEXe) ---
         DXF = "Ldalvik/system/DexFile;"
-        R(DXF, "<init>", "(Ljava/lang/String;)V",
-          lambda a: a[0].fields.__setitem__("_path", self._txt(a[1]) if len(a) > 1 else "") if a and isinstance(a[0], JObject) else None)
-        R(DXF, "<init>", "(Ljava/io/File;)V",
-          lambda a: a[0].fields.__setitem__("_path", (a[1].fields.get("path", "") if len(a) > 1 and isinstance(a[1], JObject) else "")) if a and isinstance(a[0], JObject) else None)
-        R(DXF, "loadDex", "(Ljava/lang/String;Ljava/lang/String;I)Ldalvik/system/DexFile;",
-          lambda a: JObject(DXF, {"_path": self._txt(a[0]) if a else ""}))
+
+        def _dxf_bind_path(obj, path_str):
+            if not isinstance(obj, JObject):
+                return
+            p = str(path_str or "")
+            obj.fields["_path"] = p
+            src_dir = str((getattr(self, "_app_info", None) or {}).get("sourceDir") or "")
+            vm = getattr(self, "vm", None)
+            if (p == src_dir or p.endswith("/base.apk")) and vm is not None and getattr(vm, "class_provider", None) is not None:
+                return
+            fn_dp = getattr(self, "_dex_from_path", None)
+            fn_reg = getattr(self, "_register_dcls", None)
+            if p and callable(fn_dp):
+                try:
+                    dcls = fn_dp(p)
+                    if dcls:
+                        if callable(fn_reg):
+                            fn_reg(obj, dcls)
+                        else:
+                            obj.fields["_dcls"] = dcls
+                except Exception:
+                    pass
+
+        def _dxf_init_str(a):
+            if a and isinstance(a[0], JObject):
+                _dxf_bind_path(a[0], self._txt(a[1]) if len(a) > 1 else "")
+            return None
+
+        def _dxf_init_file(a):
+            if a and isinstance(a[0], JObject):
+                p = a[1].fields.get("path", "") if len(a) > 1 and isinstance(a[1], JObject) else ""
+                _dxf_bind_path(a[0], p)
+            return None
+
+        def _dxf_loaddex(a):
+            obj = JObject(DXF, {})
+            _dxf_bind_path(obj, self._txt(a[0]) if a else "")
+            return obj
+
+        def _dxf_loadclass(a):
+            obj = a[0] if a else None
+            nm = self._txt(a[1]) if len(a) > 1 else None
+            if not nm:
+                return None
+            dotted = nm[1:-1].replace("/", ".") if (nm.startswith("L") and nm.endswith(";")) else nm.replace("/", ".")
+            desc = nm if nm.startswith("[") else ("L" + dotted.replace(".", "/") + ";")
+            vm = getattr(self, "vm", None)
+            dcls = obj.fields.get("_dcls") if isinstance(obj, JObject) else None
+            if dcls:
+                for dcl in dcls:
+                    try:
+                        if dcl.has_class(desc):
+                            if vm is not None:
+                                dcl.register_class(vm, desc, run_clinit=False)
+                                cl_arg = a[2] if len(a) > 2 and isinstance(a[2], JObject) else None
+                                if cl_arg is not None:
+                                    vm.__dict__.setdefault("_defining_loaders", {})[desc] = cl_arg
+                                return vm.intern_class(dotted)
+                            return JObject("Ljava/lang/Class;", {"name": dotted})
+                    except Exception:
+                        continue
+                return None
+            p = str(obj.fields.get("_path", "") if isinstance(obj, JObject) else "")
+            src_dir = str((getattr(self, "_app_info", None) or {}).get("sourceDir") or "")
+            if (p == src_dir or p.endswith("/base.apk")) and vm is not None and getattr(vm, "class_provider", None) is not None:
+                try:
+                    if vm.class_provider.has_class(desc):
+                        self._lazy_load(desc)
+                        return vm.intern_class(dotted)
+                except Exception:
+                    pass
+            return None
+
+        R(DXF, "<init>", "(Ljava/lang/String;)V", _dxf_init_str)
+        R(DXF, "<init>", "(Ljava/io/File;)V", _dxf_init_file)
+        R(DXF, "loadDex", "(Ljava/lang/String;Ljava/lang/String;I)Ldalvik/system/DexFile;", _dxf_loaddex)
         R(DXF, "close", "()V", lambda a: None)
-        R(DXF, "loadClass", "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/Class;",
-          lambda a: self._cls_forname([a[1] if len(a) > 1 else None]))
+        R(DXF, "loadClass", "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/Class;", _dxf_loadclass)
+        R(DXF, "loadClassBinaryName", "(Ljava/lang/String;Ljava/lang/ClassLoader;Ljava/util/List;)Ljava/lang/Class;", _dxf_loadclass)
 
         def _dxf_entries(a):
             vm = getattr(self, "vm", None)
@@ -4765,7 +5114,28 @@ class AndroidStubs:
                     attrs = resv(a, getattr(self, "vm", None)) or {}
                 except Exception:
                     attrs = {}
-            return JObject(TA, {"_attrs": attrs})
+            typed = attrs.pop("__typed__", {}) if isinstance(attrs, dict) else {}
+            if not isinstance(typed, dict):
+                typed = {}
+            styleable = []
+            attr_set = None
+            for _arg in a[1:]:
+                if attr_set is None and isinstance(_arg, JObject) and (
+                    "$xml_attrs" in _arg.fields or "AttributeSet" in (_arg.cls or "")
+                ):
+                    attr_set = _arg
+                elif not styleable and isinstance(_arg, JArray) and _arg.eltype == "[I":
+                    styleable = [int(x) for x in (_arg.data or ())]
+            is_theme_q = (len(a) >= 2 and isinstance(a[1], JArray)) or (
+                len(a) >= 3 and isinstance(a[1], int) and isinstance(a[2], JArray)
+            )
+            return JObject(TA, {
+                "_attrs": attrs,
+                "_typed": typed,
+                "_styleable": styleable,
+                "_is_theme_query": bool(is_theme_q),
+                "_attr_set": attr_set,
+            })
 
         for _osig in (
             "([I)Landroid/content/res/TypedArray;",
@@ -4774,41 +5144,201 @@ class AndroidStubs:
             "(I[I)Landroid/content/res/TypedArray;",
         ):
             RB("obtainStyledAttributes", _osig, _obtain_ta)
-        _ta_def = lambda a: a[2] if len(a) > 2 else 0
+
+        _STD_ANDROID_ATTRS = {
+            0x01010031: "colorBackground",
+            0x01010036: "textColorPrimary",
+            0x01010056: "windowNoTitle",
+            0x01010057: "windowIsFloating",
+            0x01010433: "colorPrimary",
+            0x01010434: "colorPrimaryDark",
+            0x01010435: "colorAccent",
+        }
+        _THEME_HAS_NAMES = {
+            "windowActionBar", "windowNoTitle", "windowIsFloating",
+            "colorPrimary", "colorPrimaryDark", "colorAccent",
+            "colorPrimaryVariant", "colorOnPrimary",
+            "colorSecondary", "colorSecondaryVariant", "colorOnSecondary",
+            "colorSurface", "colorOnSurface", "colorBackground", "colorOnBackground",
+            "colorError", "colorOnError", "isMaterialTheme", "isMaterial3Theme",
+        }
+
+        def _ta_attr_name(ta, idx):
+            if not isinstance(ta, JObject):
+                return None, 0
+            st = ta.fields.get("_styleable") or ()
+            if not (0 <= idx < len(st)):
+                return None, 0
+            aid = int(st[idx])
+            if aid in _STD_ANDROID_ATTRS:
+                return _STD_ANDROID_ATTRS[aid], aid
+            amap = getattr(self, "_attr_idmap", None) or {}
+            return amap.get(aid), aid
+
+        def _ta_entry(ta, idx):
+            if not isinstance(ta, JObject):
+                return None
+            tmap = ta.fields.get("_typed")
+            if isinstance(tmap, dict) and idx in tmap:
+                return tmap[idx]
+            return None
+
+        def _ta_int(a, prefer_key="int"):
+            ta = a[0] if a and isinstance(a[0], JObject) else None
+            idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+            defv = a[2] if len(a) > 2 else 0
+            if ta is None:
+                return defv
+            ent = _ta_entry(ta, idx)
+            if isinstance(ent, dict):
+                if prefer_key in ent:
+                    return int(ent[prefer_key])
+                if "int" in ent:
+                    return int(ent["int"])
+            amap = ta.fields.get("_attrs")
+            if isinstance(amap, dict) and idx in amap:
+                return int(amap[idx])
+            return defv
+
+        def _ta_float(a):
+            ta = a[0] if a and isinstance(a[0], JObject) else None
+            idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+            defv = float(a[2]) if len(a) > 2 else 0.0
+            if ta is None:
+                return defv
+            ent = _ta_entry(ta, idx)
+            if isinstance(ent, dict):
+                if "float" in ent:
+                    return float(ent["float"])
+                if "int" in ent:
+                    return float(ent["int"])
+            return defv
+
+        def _ta_get_bool(a):
+            ta = a[0] if a and isinstance(a[0], JObject) else None
+            idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+            defv = a[2] if len(a) > 2 else 0
+            if ta is None:
+                return defv
+            ent = _ta_entry(ta, idx)
+            if isinstance(ent, dict):
+                if "bool" in ent:
+                    return 1 if ent["bool"] else 0
+                if "int" in ent:
+                    return 1 if ent["int"] else 0
+            amap = ta.fields.get("_attrs")
+            if isinstance(amap, dict) and idx in amap:
+                return 1 if amap[idx] else 0
+            if ta.fields.get("_is_theme_query"):
+                aname, aid = _ta_attr_name(ta, idx)
+                if aname in ("windowNoTitle", "isMaterialTheme", "isMaterial3Theme") or aid == 0x01010056:
+                    return 1
+                if aname in ("windowActionBar", "windowIsFloating", "windowActionBarOverlay", "windowActionModeOverlay"):
+                    return 0
+                st = ta.fields.get("_styleable") or ()
+                if len(st) >= 80 and idx == 0x7E:
+                    return 1
+            return defv
+
+        def _ta_has_value(a):
+            ta = a[0] if a and isinstance(a[0], JObject) else None
+            idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+            if ta is None:
+                return 0
+            tmap = ta.fields.get("_typed")
+            if isinstance(tmap, dict) and idx in tmap:
+                return 1
+            amap = ta.fields.get("_attrs")
+            if isinstance(amap, dict) and idx in amap:
+                return 1
+            if ta.fields.get("_is_theme_query"):
+                aname, aid = _ta_attr_name(ta, idx)
+                if aname in _THEME_HAS_NAMES or aid in _STD_ANDROID_ATTRS:
+                    return 1
+                st = ta.fields.get("_styleable") or ()
+                if len(st) >= 80 and idx in (0x75, 0x76, 0x77, 0x7E):
+                    return 1
+            return 0
 
         def _ta_res_id(a):
             ta = a[0] if a else None
-            idx = a[1] if len(a) > 1 else 0
+            idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
             defv = a[2] if len(a) > 2 else 0
             if isinstance(ta, JObject):
+                ent = _ta_entry(ta, idx)
+                if isinstance(ent, dict):
+                    if "res_id" in ent:
+                        return int(ent["res_id"])
+                    if "int" in ent:
+                        return int(ent["int"])
                 amap = ta.fields.get("_attrs")
                 if isinstance(amap, dict) and idx in amap:
                     return amap[idx]
             return defv
 
+        def _ta_str(a):
+            ta = a[0] if a and isinstance(a[0], JObject) else None
+            idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+            ent = _ta_entry(ta, idx)
+            if isinstance(ent, dict):
+                s = ent.get("str") or ent.get("raw")
+                if s is not None:
+                    return JString(str(s))
+            return None
+
+        def _ta_drawable(a):
+            ta = a[0] if a and isinstance(a[0], JObject) else None
+            idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+            ent = _ta_entry(ta, idx)
+            if isinstance(ent, dict):
+                rid = ent.get("res_id")
+                if isinstance(rid, int) and rid:
+                    return JObject("Landroid/graphics/drawable/BitmapDrawable;", {"res_id": rid})
+                if "color" in ent:
+                    return JObject("Landroid/graphics/drawable/ColorDrawable;", {"color": ent["color"]})
+            return None
+
+        def _ta_csl(a):
+            ta = a[0] if a and isinstance(a[0], JObject) else None
+            idx = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else -1
+            ent = _ta_entry(ta, idx)
+            if isinstance(ent, dict) and "color" in ent:
+                return JObject("Landroid/content/res/ColorStateList;", {"color": int(ent["color"])})
+            return JObject("Landroid/content/res/ColorStateList;", {"color": 0xFF2F6DF0})
+
+        def _ta_indices(ta):
+            if not isinstance(ta, JObject):
+                return []
+            keys = set((ta.fields.get("_typed") or {}).keys()) | set((ta.fields.get("_attrs") or {}).keys())
+            return sorted(int(k) for k in keys if isinstance(k, int))
+
+        def _ta_get_index(a):
+            idxs = _ta_indices(a[0] if a else None)
+            pos = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0
+            return idxs[pos] if 0 <= pos < len(idxs) else 0
+
         R(TA, "getResourceId", "(II)I", _ta_res_id)
+        R(TA, "getColor", "(II)I", lambda a: _ta_int(a, "color"))
         for _tm, _ts in (
             ("getInt", "(II)I"),
             ("getInteger", "(II)I"),
             ("getDimensionPixelSize", "(II)I"),
             ("getDimensionPixelOffset", "(II)I"),
             ("getLayoutDimension", "(II)I"),
-            ("getColor", "(II)I"),
-            ("getBoolean", "(IZ)Z"),
-            ("getFloat", "(IF)F"),
-            ("getDimension", "(IF)F"),
         ):
-            R(TA, _tm, _ts, _ta_def)
-        for _tm, _ts in (
-            ("getDrawable", "(I)Landroid/graphics/drawable/Drawable;"),
-            ("getString", "(I)Ljava/lang/String;"),
-            ("getText", "(I)Ljava/lang/CharSequence;"),
-        ):
-            R(TA, _tm, _ts, lambda a: None)
-        R(TA, "getColorStateList", "(I)Landroid/content/res/ColorStateList;",
-          lambda a: JObject("Landroid/content/res/ColorStateList;", {"color": 0xFF2F6DF0}))
-        for _tm, _ts in (("hasValue", "(I)Z"), ("length", "()I"), ("getIndexCount", "()I")):
-            R(TA, _tm, _ts, lambda a: 0)
+            R(TA, _tm, _ts, _ta_int)
+        for _tm, _ts in (("getFloat", "(IF)F"), ("getDimension", "(IF)F")):
+            R(TA, _tm, _ts, _ta_float)
+        R(TA, "getBoolean", "(IZ)Z", _ta_get_bool)
+        R(TA, "getDrawable", "(I)Landroid/graphics/drawable/Drawable;", _ta_drawable)
+        R(TA, "getString", "(I)Ljava/lang/String;", _ta_str)
+        R(TA, "getText", "(I)Ljava/lang/CharSequence;", _ta_str)
+        R(TA, "getColorStateList", "(I)Landroid/content/res/ColorStateList;", _ta_csl)
+        R(TA, "hasValue", "(I)Z", _ta_has_value)
+        R(TA, "length", "()I",
+          lambda a: len(a[0].fields.get("_styleable") or a[0].fields.get("_attrs") or ()) if a and isinstance(a[0], JObject) else 0)
+        R(TA, "getIndexCount", "()I", lambda a: len(_ta_indices(a[0] if a else None)))
+        R(TA, "getIndex", "(I)I", _ta_get_index)
         for _tm, _ts in (("recycle", "()V"), ("close", "()V")):
             R(TA, _tm, _ts, lambda a: None)
 
@@ -4913,19 +5443,37 @@ class AndroidStubs:
         self.register("Ljava/lang/reflect/Field;", "getLong", "(Ljava/lang/Object;)J",
                       lambda a: self._field_get(a, "J"))
         self.register("Ljava/lang/reflect/Field;", "getShort", "(Ljava/lang/Object;)S",
-                      lambda a: self._field_get(a, "I"))
+                      lambda a: self._field_get(a, "S"))
         self.register("Ljava/lang/reflect/Field;", "getByte", "(Ljava/lang/Object;)B",
-                      lambda a: self._field_get(a, "I"))
+                      lambda a: self._field_get(a, "B"))
+        self.register("Ljava/lang/reflect/Field;", "getChar", "(Ljava/lang/Object;)C",
+                      lambda a: self._field_get(a, "C"))
         self.register("Ljava/lang/reflect/Field;", "getBoolean", "(Ljava/lang/Object;)Z",
-                      lambda a: self._field_get(a, "I"))
+                      lambda a: self._field_get(a, "Z"))
+        self.register("Ljava/lang/reflect/Field;", "getFloat", "(Ljava/lang/Object;)F",
+                      lambda a: self._field_get(a, "F"))
+        self.register("Ljava/lang/reflect/Field;", "getDouble", "(Ljava/lang/Object;)D",
+                      lambda a: self._field_get(a, "D"))
         self.register("Ljava/lang/reflect/Field;", "get",
                       "(Ljava/lang/Object;)Ljava/lang/Object;", lambda a: self._field_get(a, "L"))
         self.register("Ljava/lang/reflect/Field;", "setInt", "(Ljava/lang/Object;I)V",
-                      lambda a: self._field_set(a))
+                      lambda a: self._field_set(a, "I"))
         self.register("Ljava/lang/reflect/Field;", "setLong", "(Ljava/lang/Object;J)V",
-                      lambda a: self._field_set(a))
+                      lambda a: self._field_set(a, "J"))
+        self.register("Ljava/lang/reflect/Field;", "setShort", "(Ljava/lang/Object;S)V",
+                      lambda a: self._field_set(a, "S"))
+        self.register("Ljava/lang/reflect/Field;", "setByte", "(Ljava/lang/Object;B)V",
+                      lambda a: self._field_set(a, "B"))
+        self.register("Ljava/lang/reflect/Field;", "setChar", "(Ljava/lang/Object;C)V",
+                      lambda a: self._field_set(a, "C"))
+        self.register("Ljava/lang/reflect/Field;", "setBoolean", "(Ljava/lang/Object;Z)V",
+                      lambda a: self._field_set(a, "Z"))
+        self.register("Ljava/lang/reflect/Field;", "setFloat", "(Ljava/lang/Object;F)V",
+                      lambda a: self._field_set(a, "F"))
+        self.register("Ljava/lang/reflect/Field;", "setDouble", "(Ljava/lang/Object;D)V",
+                      lambda a: self._field_set(a, "D"))
         self.register("Ljava/lang/reflect/Field;", "set",
-                      "(Ljava/lang/Object;Ljava/lang/Object;)V", lambda a: self._field_set(a))
+                      "(Ljava/lang/Object;Ljava/lang/Object;)V", lambda a: self._field_set(a, "L"))
         # --- Konstruktoren reflektiv (faithful: baut Objekt + laeuft <init>) ---
         self.register("Ljava/lang/Class;", "getDeclaredConstructor",
                       "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", self._cls_getctor)
@@ -4934,26 +5482,73 @@ class AndroidStubs:
         self.register("Ljava/lang/reflect/Constructor;", "setAccessible", "(Z)V", lambda a: None)
         self.register("Ljava/lang/reflect/Constructor;", "newInstance",
                       "([Ljava/lang/Object;)Ljava/lang/Object;", self._ctor_newinstance)
-        # --- ClassesInfoCache-Naht: Class/Method-Reflection (AndroidX Lifecycle) ---
-        # getDeclaredMethods/getMethods MUESSEN ein leeres Method[]-JArray liefern (nie 0/None),
-        # sonst NPE/IllegalArgumentException im Array-Loop von ClassesInfoCache.createInfo.
+        # --- Class/Method/Annotation/Generic Reflection ---
         self.register("Ljava/lang/Class;", "getDeclaredMethods",
                       "()[Ljava/lang/reflect/Method;", self._cls_getdeclaredmethods)
         self.register("Ljava/lang/Class;", "getMethods",
-                      "()[Ljava/lang/reflect/Method;", self._cls_getdeclaredmethods)
+                      "()[Ljava/lang/reflect/Method;", self._cls_getmethods)
         self.register("Ljava/lang/Class;", "getSuperclass",
                       "()Ljava/lang/Class;", self._cls_getsuperclass)
         self.register("Ljava/lang/Class;", "getInterfaces",
                       "()[Ljava/lang/Class;", self._cls_getinterfaces)
-        # Annotationen: kein Parser (nur veraltete @OnLifecycleEvent-Suche) -> None/0.
-        self.register("Ljava/lang/reflect/Method;", "getAnnotation",
-                      "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", lambda a: None)
+        self.register("Ljava/lang/Class;", "getAnnotations",
+                      "()[Ljava/lang/annotation/Annotation;", self._cls_getannotations)
+        self.register("Ljava/lang/Class;", "getDeclaredAnnotations",
+                      "()[Ljava/lang/annotation/Annotation;", self._cls_getannotations)
         self.register("Ljava/lang/Class;", "getAnnotation",
-                      "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", lambda a: None)
-        self.register("Ljava/lang/reflect/Method;", "isAnnotationPresent",
-                      "(Ljava/lang/Class;)Z", lambda a: 0)
+                      "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", self._cls_getannotation)
         self.register("Ljava/lang/Class;", "isAnnotationPresent",
-                      "(Ljava/lang/Class;)Z", lambda a: 0)
+                      "(Ljava/lang/Class;)Z", self._cls_isannotationpresent)
+        self.register("Ljava/lang/Class;", "getGenericSuperclass",
+                      "()Ljava/lang/reflect/Type;", self._cls_get_generic_superclass)
+        self.register("Ljava/lang/Class;", "getGenericInterfaces",
+                      "()[Ljava/lang/reflect/Type;", self._cls_get_generic_interfaces)
+        self.register("Ljava/lang/Class;", "getTypeParameters",
+                      "()[Ljava/lang/reflect/TypeVariable;", self._cls_get_type_parameters)
+
+        self.register("Ljava/lang/reflect/Method;", "getAnnotations",
+                      "()[Ljava/lang/annotation/Annotation;", self._method_getannotations)
+        self.register("Ljava/lang/reflect/Method;", "getDeclaredAnnotations",
+                      "()[Ljava/lang/annotation/Annotation;", self._method_getannotations)
+        self.register("Ljava/lang/reflect/Method;", "getAnnotation",
+                      "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", self._method_getannotation)
+        self.register("Ljava/lang/reflect/Method;", "isAnnotationPresent",
+                      "(Ljava/lang/Class;)Z", self._method_isannotationpresent)
+        self.register("Ljava/lang/reflect/Method;", "getParameterAnnotations",
+                      "()[[Ljava/lang/annotation/Annotation;", self._method_getparamannotations)
+        self.register("Ljava/lang/reflect/Method;", "getGenericReturnType",
+                      "()Ljava/lang/reflect/Type;", self._method_getgenericreturntype)
+        self.register("Ljava/lang/reflect/Method;", "getGenericParameterTypes",
+                      "()[Ljava/lang/reflect/Type;", self._method_getgenericparamtypes)
+        self.register("Ljava/lang/reflect/Method;", "getTypeParameters",
+                      "()[Ljava/lang/reflect/TypeVariable;", self._method_gettypeparameters)
+        self.register("Ljava/lang/reflect/Method;", "getDefaultValue",
+                      "()Ljava/lang/Object;", self._method_getdefaultvalue)
+        self.register("Ljava/lang/reflect/Method;", "equals", "(Ljava/lang/Object;)Z", self._method_equals)
+        self.register("Ljava/lang/reflect/Method;", "hashCode", "()I", self._method_hashcode)
+        self.register("Ljava/lang/reflect/Method;", "toString", "()Ljava/lang/String;", self._method_tostring)
+
+        for _acls in ("Ljava/lang/reflect/Constructor;", "Ljava/lang/reflect/Field;"):
+            self.register(_acls, "getAnnotations", "()[Ljava/lang/annotation/Annotation;",
+                          lambda a: JArray("[Ljava/lang/annotation/Annotation;", []))
+            self.register(_acls, "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;",
+                          lambda a: JArray("[Ljava/lang/annotation/Annotation;", []))
+            self.register(_acls, "getAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", lambda a: None)
+            self.register(_acls, "isAnnotationPresent", "(Ljava/lang/Class;)Z", lambda a: 0)
+        self.register("Ljava/lang/reflect/Constructor;", "getParameterAnnotations",
+                      "()[[Ljava/lang/annotation/Annotation;",
+                      lambda a: JArray("[[Ljava/lang/annotation/Annotation;",
+                                       [JArray("[Ljava/lang/annotation/Annotation;", [])
+                                        for _ in ((a[0].fields.get("ptypes") or []) if a and isinstance(a[0], JObject) else ())]))
+        self.register("Ljava/lang/reflect/Constructor;", "getGenericParameterTypes",
+                      "()[Ljava/lang/reflect/Type;",
+                      lambda a: JArray("[Ljava/lang/reflect/Type;",
+                                       [self.vm.intern_class(p) if self.vm else JObject("Ljava/lang/Class;", {"name": self._to_dotted_name(p)})
+                                        for p in ((a[0].fields.get("ptypes") or []) if a and isinstance(a[0], JObject) else ())]))
+        self.register("Ljava/lang/annotation/Annotation;", "annotationType", "()Ljava/lang/Class;",
+                      lambda a: (self.vm.intern_class(a[0].fields.get("$ann_type") or a[0].cls)
+                                 if (self.vm is not None and a and isinstance(a[0], JObject))
+                                 else None))
         # --- Class-Modifier / Kind & java.lang.reflect.Modifier (FragmentTransaction u. a.) ---
         def _cls_name_str(a):
             return self._to_dotted_name(a[0].fields.get("name", "")) if (a and isinstance(a[0], JObject)) else ""
@@ -4996,8 +5591,19 @@ class AndroidStubs:
         self.register("Ljava/lang/Class;", "getDeclaringClass", "()Ljava/lang/Class;", _cls_enclosing)
         self.register("Ljava/lang/Class;", "getEnclosingClass", "()Ljava/lang/Class;", _cls_enclosing)
         self.register("Ljava/lang/Class;", "newInstance", "()Ljava/lang/Object;", _cls_newinstance)
+        def _member_mods(a):
+            o = a[0] if a and isinstance(a[0], JObject) else None
+            if o is None:
+                return 0x0001
+            m = 0x0001
+            if o.fields.get("static"):
+                m |= 0x0008
+            if o.fields.get("abstract"):
+                m |= 0x0400
+            return m
+
         for _mcls in ("Ljava/lang/reflect/Method;", "Ljava/lang/reflect/Field;", "Ljava/lang/reflect/Constructor;"):
-            self.register(_mcls, "getModifiers", "()I", lambda a: 0x0001)
+            self.register(_mcls, "getModifiers", "()I", _member_mods)
         _MOD_BITS = {
             "isPublic": 0x0001, "isPrivate": 0x0002, "isProtected": 0x0004,
             "isStatic": 0x0008, "isFinal": 0x0010, "isSynchronized": 0x0020,
@@ -5067,30 +5673,47 @@ class AndroidStubs:
         if not name or name.startswith("/data/"):
             return None
         fs = getattr(self, "_shared_fs", None)
-        if fs is None:
-            return None
-        if fs.lookup(name) is not None:
-            return ("vfs", name, None)
-        apk_path = (getattr(self, "_app_info", None) or {}).get("sourceDir") or "/data/app/base.apk"
-        z = getattr(self, "_cached_apk_zip", None)
-        if z is None:
-            ino = fs.lookup(apk_path)
-            if ino is not None:
+        if fs is not None:
+            if fs.lookup(name) is not None:
+                return ("vfs", name, None)
+            apk_path = (getattr(self, "_app_info", None) or {}).get("sourceDir") or "/data/app/base.apk"
+            z = getattr(self, "_cached_apk_zip", None)
+            if z is None:
+                ino = fs.lookup(apk_path)
+                if ino is not None:
+                    try:
+                        import io as _io, zipfile as _zf
+                        z = self._cached_apk_zip = _zf.ZipFile(_io.BytesIO(bytes(fs.read(ino))))
+                    except Exception:
+                        z = None
+            if z is not None:
+                clean = name.lstrip("/")
                 try:
-                    import io as _io, zipfile as _zf
-                    z = self._cached_apk_zip = _zf.ZipFile(_io.BytesIO(bytes(fs.read(ino))))
+                    names = getattr(self, "_cached_apk_names", None)
+                    if names is None:
+                        names = self._cached_apk_names = set(z.namelist())
+                    if clean in names:
+                        return ("apk", f"file:{apk_path}!/{clean}", z.read(clean))
                 except Exception:
-                    z = None
-        if z is not None:
-            clean = name.lstrip("/")
-            try:
-                names = getattr(self, "_cached_apk_names", None)
-                if names is None:
-                    names = self._cached_apk_names = set(z.namelist())
-                if clean in names:
-                    return ("apk", f"file:{apk_path}!/{clean}", z.read(clean))
-            except Exception:
-                pass
+                    pass
+        cp = getattr(getattr(self, "vm", None), "class_provider", None)
+        app_root = (
+            getattr(getattr(self, "_active_runner", None), "app_root", None)
+            or getattr(self, "app_root", None)
+            or getattr(cp, "root", None)
+            or getattr(cp, "app_root", None)
+        )
+        if app_root:
+            import os as _os
+            clean = name.lstrip("/").replace("/", _os.sep)
+            for sub in ("unknown", "assets", "resources"):
+                cand = _os.path.join(str(app_root), sub, clean)
+                if _os.path.isfile(cand):
+                    try:
+                        with open(cand, "rb") as _rf:
+                            return ("apk", f"file://{cand}", _rf.read())
+                    except Exception:
+                        pass
         return None
 
     def _cls_getresource(self, a):
@@ -5113,20 +5736,98 @@ class AndroidStubs:
             return JObject("Ljava/io/FileInputStream;", {"path": path_or_url, "pos": 0})
         return JObject("Ljava/io/FileInputStream;", {"path": "", "pos": 0, "_mem": bytes(data or b"")})
 
+    _AOSP_CLS_PREFIXES = (
+        "Landroid/", "Ljava/", "Ljavax/", "Ldalvik/", "Lsun/",
+        "Lorg/json/", "Lorg/xml/", "Lorg/w3c/", "Lorg/xmlpull/",
+        "Lorg/apache/http/", "Llibcore/", "Lcom/android/",
+    )
+
+    @staticmethod
+    def _throw_cnfe(name_str):
+        from core.java.dalvik import DalvikException
+        msg = str(name_str or "")
+        payload = JObject("Ljava/lang/ClassNotFoundException;", {"detailMessage": JString(msg), "msg": msg})
+        raise DalvikException(f"java.lang.ClassNotFoundException: {msg}", payload=payload)
+
+    @staticmethod
+    def _throw_ule(detail_str):
+        from core.java.dalvik import DalvikException
+        msg = str(detail_str or "")
+        payload = JObject("Ljava/lang/UnsatisfiedLinkError;", {"detailMessage": JString(msg), "msg": msg})
+        raise DalvikException(f"java.lang.UnsatisfiedLinkError: {msg}", payload=payload)
+
+    def _class_exists_for_forname(self, elem_desc: str) -> bool:
+        if elem_desc in ("Z", "B", "C", "S", "I", "J", "F", "D"):
+            return True
+        if not (isinstance(elem_desc, str) and elem_desc.startswith("L") and elem_desc.endswith(";")):
+            return False
+        if elem_desc in getattr(self, "_stub_classes", ()):
+            return True
+        if elem_desc.startswith(self._AOSP_CLS_PREFIXES):
+            return True
+        vm = self.vm
+        if vm is not None:
+            if elem_desc in getattr(vm, "_registered_classes", ()) or elem_desc in getattr(vm, "statics", {}):
+                return True
+            if any(k[0] == elem_desc for k in vm.registry):
+                return True
+            prov = getattr(vm, "class_provider", None)
+            if prov is not None:
+                try:
+                    if hasattr(prov, "has_class") and prov.has_class(elem_desc):
+                        return True
+                    if prov.get_class(elem_desc):
+                        return True
+                except Exception:
+                    pass
+        for dcl in getattr(self, "_dynamic_dcls", ()):
+            try:
+                if dcl.has_class(elem_desc):
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _cls_forname(self, a):
         nm = a[0] if a else None
         dotted = self._txt(nm)
+        from core.java.dalvik import is_valid_class_identifier
+        if not is_valid_class_identifier(dotted):
+            if self.vm is not None and getattr(self.vm, "deviations", None) is not None:
+                site = self.vm._current_site_str() if hasattr(self.vm, "_current_site_str") else "Ljava/lang/Class;->forName"
+                self.vm.deviations.record(
+                    "invalid_class_identifier",
+                    site,
+                    detail=repr(dotted),
+                    step=int(getattr(self.vm, "steps", 0) or 0),
+                )
+            self._throw_cnfe(dotted)
         desc = self._desc_from_dotted(dotted)
+        elem_desc = desc.lstrip("[") if isinstance(desc, str) else ""
         cl = a[2] if len(a) > 2 else None
-        if desc and isinstance(cl, JObject) and cl.fields.get("_dcls") and self.vm is not None:
+        init_cls = True if len(a) < 2 else bool(a[1])
+        if desc and isinstance(cl, JObject) and self.vm is not None:
+            if cl.fields.get("_dcls") or self.vm._is_apk_class(cl.cls):
+                res = self.vm.invoke_virtual(cl, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [cl, a[0]])
+                if isinstance(res, JObject):
+                    if init_cls:
+                        self.vm._ensure_class_init(desc)
+                    return res
+                self._throw_cnfe(dotted)
             for dcl in cl.fields.get("_dcls") or ():
                 try:
-                    if dcl.has_class(desc):
-                        dcl.register_class(self.vm, desc)
+                    if dcl.has_class(elem_desc):
+                        dcl.register_class(self.vm, elem_desc, run_clinit=init_cls)
+                        self.vm.__dict__.setdefault("_defining_loaders", {})[elem_desc] = cl
                         break
                 except Exception:
                     pass
-        self._lazy_load(desc)
+        if not elem_desc or not self._class_exists_for_forname(elem_desc):
+            self._throw_cnfe(dotted)
+        if init_cls:
+            self._lazy_load(elem_desc)
+            if self.vm is not None and elem_desc.startswith("L"):
+                self.vm._ensure_class_init(elem_desc)
         if self.vm is not None and hasattr(self.vm, "intern_class"):
             return self.vm.intern_class(dotted)
         return JObject("Ljava/lang/Class;", {"name": dotted})
@@ -5151,14 +5852,500 @@ class AndroidStubs:
         s = self._to_dotted_name(nm)
         return JString(s.rsplit(".", 1)[-1].rsplit("$", 1)[-1])
 
+    def _intern_or_cls(self, desc):
+        if self.vm is not None and hasattr(self.vm, "intern_class"):
+            return self.vm.intern_class(desc)
+        return JObject("Ljava/lang/Class;", {"name": self._to_dotted_name(desc)})
+
+    def _find_method_def(self, owner_desc, mname, plist=None, include_abstract=True):
+        """Findet passenden `MethodDef` (inkl. abstrakte Interface-Methoden) in Klasse/Kette."""
+        if not owner_desc or not mname or self.vm is None:
+            return None
+        chain = [owner_desc]
+        seen = {owner_desc}
+        i = 0
+        while i < len(chain) and len(chain) < 64:
+            cur = chain[i]
+            i += 1
+            self._lazy_load(cur)
+            sup = self.vm._superclass(cur)
+            if sup and sup not in seen:
+                seen.add(sup)
+                chain.append(sup)
+            for ifc in self.vm._interfaces(cur):
+                if ifc and ifc not in seen:
+                    seen.add(ifc)
+                    chain.append(ifc)
+        for cur in chain:
+            cands = [md for (k, md) in self.vm.registry.items()
+                     if k[0] == cur and k[1] == mname and (include_abstract or md.insns)]
+            if not cands:
+                continue
+            if plist is not None:
+                for md in cands:
+                    if self._split_sig(md.sig)[0] == plist:
+                        return md
+            else:
+                return cands[0]
+        return None
+
+    def _method_to_jobj(self, md, owner_cls_obj=None):
+        ptypes, rtype = self._split_sig(md.sig)
+        owner = owner_cls_obj or self._intern_or_cls(md.cls)
+        return JObject("Ljava/lang/reflect/Method;", {
+            "owner": owner,
+            "name": md.name,
+            "sig": md.sig,
+            "nparams": len(ptypes),
+            "ptypes": ptypes,
+            "rtype": rtype,
+            "static": bool(md.static),
+            "abstract": (not md.insns and not md.is_native),
+            "generic_sig": getattr(md, "generic_signature", None),
+            "_md": md,
+        })
+
+    def _convert_ann_value(self, val):
+        """Konvertiert geparste Smali-Annotationswerte zu echten Dalvik-Objekten."""
+        if isinstance(val, str):
+            return JString(val)
+        if isinstance(val, bool):
+            return 1 if val else 0
+        if isinstance(val, (int, float)):
+            return val
+        if isinstance(val, tuple):
+            if len(val) == 2 and val[0] == ".class":
+                return self._intern_or_cls(val[1])
+            if len(val) == 3 and val[0] == ".enum":
+                edesc, ename = val[1], val[2]
+                if self.vm is not None:
+                    self._lazy_load(edesc)
+                    self.vm._ensure_class_init(edesc)
+                    ev = (self.vm.statics.get(edesc) or {}).get(ename)
+                    if isinstance(ev, JObject):
+                        return ev
+                return JObject(edesc, {"name": JString(ename), "ordinal": 0})
+        if isinstance(val, dict) and "$ann_type" in val:
+            return self._make_annotation_obj({"type": val["$ann_type"], "values": val.get("values") or {}})
+        if isinstance(val, list):
+            items = [self._convert_ann_value(x) for x in val]
+            el = "[Ljava/lang/Object;"
+            if all(isinstance(x, JString) for x in items):
+                el = "[Ljava/lang/String;"
+            elif items and all(isinstance(x, JObject) and x.cls == "Ljava/lang/Class;" for x in items):
+                el = "[Ljava/lang/Class;"
+            elif items and all(isinstance(x, int) for x in items):
+                el = "[I"
+            return JArray(el, items)
+        return val
+
+    def _make_annotation_obj(self, ann_dict):
+        atype = str(ann_dict.get("type") or "Ljava/lang/annotation/Annotation;")
+        raw_vals = dict(ann_dict.get("values") or {})
+        conv = {}
+        if self.vm is not None and hasattr(self.vm, "_class_annotations"):
+            defs = (self.vm._class_annotations(atype) or {}).get("annotation_defaults") or {}
+            for dk, dv in defs.items():
+                if dk not in raw_vals:
+                    raw_vals[dk] = dv
+        for k, v in raw_vals.items():
+            conv[k] = self._convert_ann_value(v)
+        return JObject(atype, {"$ann_type": atype, "$ann_values": conv})
+
+    def _parse_generic_type_at(self, sig_str, pos, owner_cls_desc=None):
+        """Parst einen JVM Generic Type ab `pos`; liefert `(TypeObj, next_pos)`."""
+        n = len(sig_str)
+        if pos >= n:
+            return self._intern_or_cls("Ljava/lang/Object;"), n
+        c = sig_str[pos]
+        if c in ("Z", "B", "C", "S", "I", "J", "F", "D", "V"):
+            pmap = {"Z": ("boolean", "Z"), "B": ("byte", "B"), "C": ("char", "C"),
+                    "S": ("short", "S"), "I": ("int", "I"), "J": ("long", "J"),
+                    "F": ("float", "F"), "D": ("double", "D"), "V": ("void", "V")}
+            pn, pd = pmap[c]
+            cls_o = self._intern_or_cls(pn)
+            if isinstance(cls_o, JObject):
+                cls_o.fields.setdefault("primitive", pd)
+            return cls_o, pos + 1
+        if c == "[":
+            elem_t, nxt = self._parse_generic_type_at(sig_str, pos + 1, owner_cls_desc)
+            if isinstance(elem_t, JObject) and elem_t.cls == "Ljava/lang/Class;":
+                ed = self._desc_from_class_obj(elem_t) or "Ljava/lang/Object;"
+                return self._intern_or_cls("[" + ed), nxt
+            return JObject("Ljava/lang/reflect/GenericArrayType;", {"$comp_type": elem_t}), nxt
+        if c == "T":
+            semi = sig_str.find(";", pos + 1)
+            if semi < 0:
+                return self._intern_or_cls("Ljava/lang/Object;"), n
+            tname = sig_str[pos + 1:semi]
+            decl = self._intern_or_cls(owner_cls_desc or "Ljava/lang/Object;")
+            return JObject("Ljava/lang/reflect/TypeVariable;", {"$name": tname, "$decl": decl}), semi + 1
+        if c == "*":
+            return JObject("Ljava/lang/reflect/WildcardType;", {
+                "$lower": [],
+                "$upper": [self._intern_or_cls("Ljava/lang/Object;")],
+            }), pos + 1
+        if c in ("+", "-"):
+            bound_t, nxt = self._parse_generic_type_at(sig_str, pos + 1, owner_cls_desc)
+            if c == "+":
+                return JObject("Ljava/lang/reflect/WildcardType;", {"$lower": [], "$upper": [bound_t]}), nxt
+            return JObject("Ljava/lang/reflect/WildcardType;", {
+                "$lower": [bound_t],
+                "$upper": [self._intern_or_cls("Ljava/lang/Object;")],
+            }), nxt
+        if c == "L":
+            p = pos + 1
+            seg_end = p
+            while seg_end < n and sig_str[seg_end] not in ("<", ";", "."):
+                seg_end += 1
+            cls_path = sig_str[p:seg_end]
+            full_desc = "L" + cls_path + ";"
+            raw_cls = self._intern_or_cls(full_desc)
+            cur_type = raw_cls
+            owner_type = None
+            p = seg_end
+            while p < n and sig_str[p] in ("<", "."):
+                if sig_str[p] == "<":
+                    p += 1
+                    targs = []
+                    while p < n and sig_str[p] != ">":
+                        targ, p = self._parse_generic_type_at(sig_str, p, owner_cls_desc)
+                        targs.append(targ)
+                    if p < n and sig_str[p] == ">":
+                        p += 1
+                    cur_type = JObject("Ljava/lang/reflect/ParameterizedType;", {
+                        "$raw_type": raw_cls,
+                        "$type_args": targs,
+                        "$owner_type": owner_type,
+                    })
+                elif sig_str[p] == ".":
+                    p += 1
+                    seg_start = p
+                    while p < n and sig_str[p] not in ("<", ";", "."):
+                        p += 1
+                    inner_name = sig_str[seg_start:p]
+                    cls_path = f"{cls_path}${inner_name}"
+                    full_desc = "L" + cls_path + ";"
+                    owner_type = cur_type
+                    raw_cls = self._intern_or_cls(full_desc)
+                    cur_type = raw_cls
+            if p < n and sig_str[p] == ";":
+                p += 1
+            return cur_type, p
+        return self._intern_or_cls("Ljava/lang/Object;"), pos + 1
+
+    def _parse_generic_method_sig(self, gen_sig, fallback_ptypes, fallback_rtype, owner_cls_desc=None):
+        """Parst eine JVM-Methoden-@Signature zu `(type_vars, param_types, return_type)`."""
+        if not gen_sig or "(" not in gen_sig or ")" not in gen_sig:
+            return (
+                [],
+                [self._intern_or_cls(p) for p in (fallback_ptypes or ())],
+                self._intern_or_cls(fallback_rtype or "V"),
+            )
+        p = 0
+        n = len(gen_sig)
+        tvars = []
+        if p < n and gen_sig[p] == "<":
+            depth = 1
+            p += 1
+            tp_start = p
+            while p < n and depth > 0:
+                if gen_sig[p] == "<":
+                    depth += 1
+                elif gen_sig[p] == ">":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                p += 1
+            decl = self._intern_or_cls(owner_cls_desc or "Ljava/lang/Object;")
+            import re as _re_tp
+            for nm in _re_tp.findall(r"([A-Za-z_][A-Za-z0-9_$]*):", gen_sig[tp_start:p]):
+                tvars.append(JObject("Ljava/lang/reflect/TypeVariable;", {"$name": nm, "$decl": decl}))
+            if p < n and gen_sig[p] == ">":
+                p += 1
+        lp = gen_sig.find("(", p)
+        if lp < 0:
+            return (
+                tvars,
+                [self._intern_or_cls(pt) for pt in (fallback_ptypes or ())],
+                self._intern_or_cls(fallback_rtype or "V"),
+            )
+        p = lp + 1
+        ptypes_out = []
+        while p < n and gen_sig[p] != ")":
+            pt, p = self._parse_generic_type_at(gen_sig, p, owner_cls_desc)
+            ptypes_out.append(pt)
+        if p < n and gen_sig[p] == ")":
+            p += 1
+        ret_t, _ = self._parse_generic_type_at(gen_sig, p, owner_cls_desc) if p < n else (
+            self._intern_or_cls(fallback_rtype or "V"), n
+        )
+        return tvars, ptypes_out, ret_t
+
     def _cls_getdeclaredmethods(self, a):
-        """Glass-Box: leeres Method[]-Array (kein Reflection-Scan der Smali-Koerper).
-        ClassesInfoCache sucht nur veraltete @OnLifecycleEvent-Methoden -> leer ist korrekt."""
-        return JArray("[Ljava/lang/reflect/Method;", [])
+        owner = a[0] if a and isinstance(a[0], JObject) else None
+        desc = self._desc_from_class_obj(owner) if owner else None
+        if not desc or self.vm is None:
+            return JArray("[Ljava/lang/reflect/Method;", [])
+        self._lazy_load(desc)
+        out = []
+        for (k, md) in list(self.vm.registry.items()):
+            if k[0] == desc and md.name not in ("<init>", "<clinit>"):
+                out.append(self._method_to_jobj(md, owner))
+        return JArray("[Ljava/lang/reflect/Method;", out)
+
+    def _cls_getmethods(self, a):
+        owner = a[0] if a and isinstance(a[0], JObject) else None
+        desc = self._desc_from_class_obj(owner) if owner else None
+        if not desc or self.vm is None:
+            return JArray("[Ljava/lang/reflect/Method;", [])
+        chain = [desc]
+        seen_cls = {desc}
+        i = 0
+        while i < len(chain) and len(chain) < 48:
+            cur = chain[i]
+            i += 1
+            self._lazy_load(cur)
+            sup = self.vm._superclass(cur)
+            if sup and sup != "Ljava/lang/Object;" and sup not in seen_cls:
+                seen_cls.add(sup)
+                chain.append(sup)
+            for ifc in self.vm._interfaces(cur):
+                if ifc and ifc not in seen_cls:
+                    seen_cls.add(ifc)
+                    chain.append(ifc)
+        out = []
+        seen_m = set()
+        for cur in chain:
+            for (k, md) in list(self.vm.registry.items()):
+                if k[0] == cur and md.name not in ("<init>", "<clinit>"):
+                    key_m = (md.name, tuple(self._split_sig(md.sig)[0]))
+                    if key_m not in seen_m:
+                        seen_m.add(key_m)
+                        out.append(self._method_to_jobj(md))
+        return JArray("[Ljava/lang/reflect/Method;", out)
 
     def _cls_getinterfaces(self, a):
-        """Keine Interface-Tabelle gefuehrt -> leeres Class[] (Rekursion terminiert sauber)."""
-        return JArray("[Ljava/lang/Class;", [])
+        owner = a[0] if a and isinstance(a[0], JObject) else None
+        desc = self._desc_from_class_obj(owner) if owner else None
+        if not desc or self.vm is None:
+            return JArray("[Ljava/lang/Class;", [])
+        ifaces = [self._intern_or_cls(ifc) for ifc in (self.vm._interfaces(desc) or ()) if ifc]
+        return JArray("[Ljava/lang/Class;", ifaces)
+
+    def _cls_getannotations(self, a):
+        owner = a[0] if a and isinstance(a[0], JObject) else None
+        desc = self._desc_from_class_obj(owner) if owner else None
+        if not desc or self.vm is None or not hasattr(self.vm, "_class_annotations"):
+            return JArray("[Ljava/lang/annotation/Annotation;", [])
+        self._lazy_load(desc)
+        raw = (self.vm._class_annotations(desc) or {}).get("annotations") or ()
+        return JArray("[Ljava/lang/annotation/Annotation;", [self._make_annotation_obj(x) for x in raw])
+
+    def _cls_getannotation(self, a):
+        owner = a[0] if a and isinstance(a[0], JObject) else None
+        ann_cls = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        want = self._desc_from_class_obj(ann_cls) if ann_cls else None
+        desc = self._desc_from_class_obj(owner) if owner else None
+        if not desc or not want or self.vm is None or not hasattr(self.vm, "_class_annotations"):
+            return None
+        self._lazy_load(desc)
+        for x in (self.vm._class_annotations(desc) or {}).get("annotations") or ():
+            if x.get("type") == want:
+                return self._make_annotation_obj(x)
+        return None
+
+    def _cls_isannotationpresent(self, a):
+        return 1 if self._cls_getannotation(a) is not None else 0
+
+    def _cls_get_generic_superclass(self, a):
+        owner = a[0] if a and isinstance(a[0], JObject) else None
+        desc = self._desc_from_class_obj(owner) if owner else None
+        if not desc or desc == "Ljava/lang/Object;" or self.vm is None:
+            return None
+        gs = (self.vm._class_annotations(desc) or {}).get("generic_signature") if hasattr(self.vm, "_class_annotations") else None
+        if gs:
+            p = 0
+            if gs.startswith("<"):
+                depth = 0
+                for idx_c, ch in enumerate(gs):
+                    if ch == "<":
+                        depth += 1
+                    elif ch == ">":
+                        depth -= 1
+                        if depth == 0:
+                            p = idx_c + 1
+                            break
+            if p < len(gs) and gs[p] == "L":
+                sup_t, _ = self._parse_generic_type_at(gs, p, desc)
+                return sup_t
+        return self._cls_getsuperclass(a)
+
+    def _cls_get_generic_interfaces(self, a):
+        owner = a[0] if a and isinstance(a[0], JObject) else None
+        desc = self._desc_from_class_obj(owner) if owner else None
+        if not desc or self.vm is None:
+            return JArray("[Ljava/lang/reflect/Type;", [])
+        gs = (self.vm._class_annotations(desc) or {}).get("generic_signature") if hasattr(self.vm, "_class_annotations") else None
+        if gs:
+            p = 0
+            if gs.startswith("<"):
+                depth = 0
+                for idx_c, ch in enumerate(gs):
+                    if ch == "<":
+                        depth += 1
+                    elif ch == ">":
+                        depth -= 1
+                        if depth == 0:
+                            p = idx_c + 1
+                            break
+            if p < len(gs):
+                _, p = self._parse_generic_type_at(gs, p, desc)  # superclass ueberlesen
+                ifaces_out = []
+                while p < len(gs):
+                    if gs[p] == "L":
+                        it, p = self._parse_generic_type_at(gs, p, desc)
+                        ifaces_out.append(it)
+                    else:
+                        p += 1
+                if ifaces_out:
+                    return JArray("[Ljava/lang/reflect/Type;", ifaces_out)
+        ifaces = [self._intern_or_cls(ifc) for ifc in (self.vm._interfaces(desc) or ()) if ifc]
+        return JArray("[Ljava/lang/reflect/Type;", ifaces)
+
+    def _cls_get_type_parameters(self, a):
+        owner = a[0] if a and isinstance(a[0], JObject) else None
+        desc = self._desc_from_class_obj(owner) if owner else None
+        if not desc or self.vm is None:
+            return JArray("[Ljava/lang/reflect/TypeVariable;", [])
+        gs = (self.vm._class_annotations(desc) or {}).get("generic_signature") if hasattr(self.vm, "_class_annotations") else None
+        if gs and gs.startswith("<"):
+            tvars, _, _ = self._parse_generic_method_sig(gs + "()V", [], "V", desc)
+            return JArray("[Ljava/lang/reflect/TypeVariable;", tvars)
+        return JArray("[Ljava/lang/reflect/TypeVariable;", [])
+
+    def _resolve_mobj_md(self, mobj):
+        if not isinstance(mobj, JObject):
+            return None
+        md = mobj.fields.get("_md")
+        if md is not None:
+            return md
+        owner = mobj.fields.get("owner")
+        desc = self._desc_from_class_obj(owner) if isinstance(owner, JObject) else None
+        mname = mobj.fields.get("name")
+        plist = mobj.fields.get("ptypes")
+        md = self._find_method_def(desc, mname, plist, include_abstract=True)
+        if md is not None:
+            mobj.fields["_md"] = md
+            mobj.fields.setdefault("generic_sig", getattr(md, "generic_signature", None))
+        return md
+
+    def _method_getannotations(self, a):
+        mobj = a[0] if a and isinstance(a[0], JObject) else None
+        md = self._resolve_mobj_md(mobj)
+        raw = getattr(md, "annotations", ()) if md is not None else ()
+        return JArray("[Ljava/lang/annotation/Annotation;", [self._make_annotation_obj(x) for x in raw])
+
+    def _method_getannotation(self, a):
+        mobj = a[0] if a and isinstance(a[0], JObject) else None
+        ann_cls = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        want = self._desc_from_class_obj(ann_cls) if ann_cls else None
+        md = self._resolve_mobj_md(mobj)
+        if md is not None and want:
+            for x in getattr(md, "annotations", ()) or ():
+                if x.get("type") == want:
+                    return self._make_annotation_obj(x)
+        return None
+
+    def _method_isannotationpresent(self, a):
+        return 1 if self._method_getannotation(a) is not None else 0
+
+    def _method_getparamannotations(self, a):
+        mobj = a[0] if a and isinstance(a[0], JObject) else None
+        md = self._resolve_mobj_md(mobj)
+        if md is not None:
+            nparams = len(self._split_sig(md.sig)[0])
+            pas = getattr(md, "param_annotations", ()) or ()
+            rows = []
+            for idx in range(nparams):
+                items = [self._make_annotation_obj(x) for x in (pas[idx] if idx < len(pas) else ())]
+                rows.append(JArray("[Ljava/lang/annotation/Annotation;", items))
+            return JArray("[[Ljava/lang/annotation/Annotation;", rows)
+        nparams = int(mobj.fields.get("nparams", 0)) if isinstance(mobj, JObject) else 0
+        return JArray("[[Ljava/lang/annotation/Annotation;",
+                      [JArray("[Ljava/lang/annotation/Annotation;", []) for _ in range(nparams)])
+
+    def _method_getgenericreturntype(self, a):
+        mobj = a[0] if a and isinstance(a[0], JObject) else None
+        if mobj is None:
+            return self._intern_or_cls("Ljava/lang/Object;")
+        md = self._resolve_mobj_md(mobj)
+        gs = mobj.fields.get("generic_sig") or (getattr(md, "generic_signature", None) if md is not None else None)
+        owner_desc = self._desc_from_class_obj(mobj.fields.get("owner"))
+        ptypes = mobj.fields.get("ptypes") or []
+        rtype = mobj.fields.get("rtype") or "Ljava/lang/Object;"
+        _, _, rt = self._parse_generic_method_sig(gs, ptypes, rtype, owner_desc)
+        return rt
+
+    def _method_getgenericparamtypes(self, a):
+        mobj = a[0] if a and isinstance(a[0], JObject) else None
+        if mobj is None:
+            return JArray("[Ljava/lang/reflect/Type;", [])
+        md = self._resolve_mobj_md(mobj)
+        gs = mobj.fields.get("generic_sig") or (getattr(md, "generic_signature", None) if md is not None else None)
+        owner_desc = self._desc_from_class_obj(mobj.fields.get("owner"))
+        ptypes = mobj.fields.get("ptypes") or []
+        rtype = mobj.fields.get("rtype") or "Ljava/lang/Object;"
+        _, pts, _ = self._parse_generic_method_sig(gs, ptypes, rtype, owner_desc)
+        return JArray("[Ljava/lang/reflect/Type;", pts)
+
+    def _method_gettypeparameters(self, a):
+        mobj = a[0] if a and isinstance(a[0], JObject) else None
+        if mobj is None:
+            return JArray("[Ljava/lang/reflect/TypeVariable;", [])
+        md = self._resolve_mobj_md(mobj)
+        gs = mobj.fields.get("generic_sig") or (getattr(md, "generic_signature", None) if md is not None else None)
+        owner_desc = self._desc_from_class_obj(mobj.fields.get("owner"))
+        tvars, _, _ = self._parse_generic_method_sig(gs, mobj.fields.get("ptypes") or [], mobj.fields.get("rtype") or "V", owner_desc)
+        return JArray("[Ljava/lang/reflect/TypeVariable;", tvars)
+
+    def _method_getdefaultvalue(self, a):
+        mobj = a[0] if a and isinstance(a[0], JObject) else None
+        if mobj is None or self.vm is None or not hasattr(self.vm, "_class_annotations"):
+            return None
+        desc = self._desc_from_class_obj(mobj.fields.get("owner"))
+        mname = mobj.fields.get("name")
+        if not desc or not mname:
+            return None
+        defs = (self.vm._class_annotations(desc) or {}).get("annotation_defaults") or {}
+        if mname in defs:
+            return self._convert_ann_value(defs[mname])
+        return None
+
+    def _method_equals(self, a):
+        m1 = a[0] if a and isinstance(a[0], JObject) else None
+        m2 = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        if m1 is None or m2 is None or m1.cls != m2.cls:
+            return 0
+        return 1 if (
+            self._desc_from_class_obj(m1.fields.get("owner")) == self._desc_from_class_obj(m2.fields.get("owner"))
+            and m1.fields.get("name") == m2.fields.get("name")
+            and m1.fields.get("ptypes") == m2.fields.get("ptypes")
+        ) else 0
+
+    def _method_hashcode(self, a):
+        m1 = a[0] if a and isinstance(a[0], JObject) else None
+        if m1 is None:
+            return 0
+        desc = self._desc_from_class_obj(m1.fields.get("owner")) or ""
+        return hash((desc, m1.fields.get("name") or "")) & 0x7FFFFFFF
+
+    def _method_tostring(self, a):
+        m1 = a[0] if a and isinstance(a[0], JObject) else None
+        if m1 is None:
+            return JString("")
+        desc = self._desc_from_class_obj(m1.fields.get("owner")) or "java.lang.Object"
+        return JString(f"{self._to_dotted_name(desc)}.{m1.fields.get('name', '')}()")
 
     def _cls_getsuperclass(self, a):
         """Superklasse via class_provider (.super); None bei Ljava/lang/Object; bzw. unbekannt,
@@ -5281,15 +6468,18 @@ class AndroidStubs:
         if not nm.startswith("["):
             return None
         sub = nm[1:]
-        if sub.startswith("L") and sub.endswith(";"):
-            return JObject("Ljava/lang/Class;", {"name": sub[1:-1].replace("/", ".")})
+        if sub.startswith(("L", "[")):
+            return self._intern_or_cls(sub)
         pmap = {"Z": ("boolean", "Z"), "B": ("byte", "B"), "C": ("char", "C"),
                 "S": ("short", "S"), "I": ("int", "I"), "J": ("long", "J"),
                 "F": ("float", "F"), "D": ("double", "D")}
         if sub in pmap:
             pname, pdesc = pmap[sub]
-            return JObject("Ljava/lang/Class;", {"name": pname, "primitive": pdesc})
-        return JObject("Ljava/lang/Class;", {"name": sub})
+            co = self._intern_or_cls(pname)
+            if isinstance(co, JObject):
+                co.fields.setdefault("primitive", pdesc)
+            return co
+        return self._intern_or_cls(sub)
 
     def _cls_getmethod(self, a):
         owner = a[0] if a else None
@@ -5298,6 +6488,10 @@ class AndroidStubs:
         plist = self._extract_ptypes(ptypes)
         nparams = len(plist) if plist is not None else 0
         mname = self._txt(name) or ""
+        desc = self._desc_from_class_obj(owner) if isinstance(owner, JObject) else None
+        md = self._find_method_def(desc, mname, plist, include_abstract=True) if desc else None
+        if md is not None:
+            return self._method_to_jobj(md, owner if md.cls == desc else None)
         return JObject("Ljava/lang/reflect/Method;",
                        {"owner": owner, "name": mname, "nparams": nparams, "ptypes": plist})
 
@@ -5320,6 +6514,14 @@ class AndroidStubs:
             callargs = []
         if not desc or not mname:
             return 0
+        if isinstance(obj, JObject) and ("$proxy_handler" in obj.fields or "$ann_values" in obj.fields):
+            msig = m.fields.get("sig") or ("(" + "".join(plist or ()) + ")" + (m.fields.get("rtype") or "Ljava/lang/Object;"))
+            unboxed, rettype = self._unbox_args(callargs, msig)
+            invoke_args = [obj] + list(unboxed)
+            for _hk in list(getattr(self.vm, "_method_hooks", ()) or ()):
+                handled_h, ret_h = _hk(obj.cls, desc, mname, msig, invoke_args, False, self.vm)
+                if handled_h:
+                    return self._box(ret_h, rettype)
         # Virtuelle Dispatch-Kette: Subklasse obj.cls -> Superklassen -> deklarierende Klasse desc
         target_descs = []
         if isinstance(obj, JObject) and obj.cls and obj.cls not in ("Ljava/lang/Class;",):
@@ -5352,10 +6554,13 @@ class AndroidStubs:
                         "Ljava/io/StringReader;": "Ljava/io/Reader;",
                         "Ljava/io/CharArrayReader;": "Ljava/io/Reader;",
                         "Ljava/io/InputStreamReader;": "Ljava/io/Reader;",
+                        "Ljava/io/FileReader;": "Ljava/io/Reader;",
                         "Ljava/io/BufferedReader;": "Ljava/io/Reader;",
                         "Ljava/io/StringWriter;": "Ljava/io/Writer;",
                         "Ljava/io/BufferedWriter;": "Ljava/io/Writer;",
                         "Ljava/io/OutputStreamWriter;": "Ljava/io/Writer;",
+                        "Ljava/net/SocketInputStream;": "Ljava/io/InputStream;",
+                        "Ljava/net/SocketOutputStream;": "Ljava/io/OutputStream;",
                     }
                     nxt = _stream_sup.get(cur)
                 cur = nxt
@@ -5390,17 +6595,32 @@ class AndroidStubs:
         if md is not None:
             unboxed, rettype = self._unbox_args(callargs, md.sig)
             invoke_args = (list(unboxed) if (md.static or obj in (None, 0)) else [obj] + list(unboxed))
-            for _hk in list(getattr(self.vm, "_method_hooks", ()) or ()):
-                try:
-                    handled_h, ret_h = _hk(md.cls, md.cls, md.name, md.sig, invoke_args, md.static, self.vm)
-                    if handled_h:
-                        return self._box(ret_h, rettype)
-                except Exception:
-                    pass
+            _gated = bool(getattr(self.vm, "hook_gate_enabled", False))
+            _allow_hook = True if not _gated else bool(
+                getattr(self.vm, "_allowed_hook_prefixes", ()) and self.vm._is_pkg_hook_allowed(md.cls)
+            )
+            if _allow_hook:
+                for _hk in list(getattr(self.vm, "_method_hooks", ()) or ()):
+                    try:
+                        handled_h, ret_h = _hk(md.cls, md.cls, md.name, md.sig, invoke_args, md.static, self.vm)
+                        if handled_h:
+                            if _gated and hasattr(self.vm, "_record_allowed_hook_intercept"):
+                                self.vm._record_allowed_hook_intercept(md.cls, md.name, md.sig)
+                            elif hasattr(self.vm, "_record_hook_hit_stat"):
+                                self.vm._record_hook_hit_stat(md.cls, md.cls, md.name, md.sig)
+                            return self._box(ret_h, rettype)
+                    except Exception:
+                        pass
+            from core.java.dalvik import DalvikException
+            self.vm._in_reflective_invoke = getattr(self.vm, "_in_reflective_invoke", 0) + 1
             try:
                 ret = self.vm.invoke(md.cls, md.name, md.sig, invoke_args)
+            except DalvikException as de:
+                return self._wrap_invocation_target(de)
             except Exception:
                 return 0
+            finally:
+                self.vm._in_reflective_invoke = max(0, getattr(self.vm, "_in_reflective_invoke", 1) - 1)
             return self._box(ret, rettype)
 
         # Native-Method-Table pruefen (JNI_OnLoad / RegisterNatives)
@@ -5469,21 +6689,56 @@ class AndroidStubs:
                 or (eff_desc == "Ljava/lang/Runtime;" and mname == "getRuntime")
                 or mname in ("valueOf", "parseInt", "parseBoolean")
             )
+            from core.java.dalvik import DalvikException
             call_vec = list(unboxed) if known_static else ([obj] + list(unboxed))
+            if self.vm is not None:
+                self.vm._in_reflective_invoke = getattr(self.vm, "_in_reflective_invoke", 0) + 1
             try:
                 ret = fn(call_vec)
+            except DalvikException as de:
+                return self._wrap_invocation_target(de)
             except Exception:
                 return 0
+            finally:
+                if self.vm is not None:
+                    self.vm._in_reflective_invoke = max(0, getattr(self.vm, "_in_reflective_invoke", 1) - 1)
             return self._box(ret, rettype)
         if fallback_md is not None:
+            from core.java.dalvik import DalvikException
             unboxed, rettype = self._unbox_args(callargs, fallback_md.sig)
             invoke_args = (list(unboxed) if (fallback_md.static or obj in (None, 0)) else [obj] + list(unboxed))
+            self.vm._in_reflective_invoke = getattr(self.vm, "_in_reflective_invoke", 0) + 1
             try:
                 ret = self.vm.invoke(fallback_md.cls, fallback_md.name, fallback_md.sig, invoke_args)
+            except DalvikException as de:
+                return self._wrap_invocation_target(de)
             except Exception:
                 return 0
+            finally:
+                self.vm._in_reflective_invoke = max(0, getattr(self.vm, "_in_reflective_invoke", 1) - 1)
             return self._box(ret, rettype)
         return 0
+
+    def _wrap_invocation_target(self, de, fallback=0):
+        from core.java.dalvik import DalvikException
+        cause = getattr(de, "payload", None)
+        if not isinstance(cause, JObject):
+            cause = (
+                self.vm._mk_exc(str(de))
+                if self.vm is not None and hasattr(self.vm, "_mk_exc")
+                else JObject("Ljava/lang/RuntimeException;", {"msg": str(de)})
+            )
+        ite = JObject(
+            "Ljava/lang/reflect/InvocationTargetException;",
+            {"target": cause, "cause": cause, "msg": str(de)},
+        )
+        vm = getattr(self, "vm", None)
+        if vm is None or not getattr(vm, "lenient", True):
+            raise DalvikException(f"InvocationTargetException: {de}", payload=ite)
+        for _fr in reversed(getattr(vm, "_frames", ()) or ()):
+            if vm._find_handler(getattr(_fr, "md", None), getattr(_fr, "cur", 0), ite) is not None:
+                raise DalvikException(f"InvocationTargetException: {de}", payload=ite)
+        return fallback
 
     # ---- Feld-/Konstruktor-Reflection (faithful) ----------------------------
     def _field_ownerkey(self, fieldobj):
@@ -5500,18 +6755,61 @@ class AndroidStubs:
         fname = self._txt(nm) or ""
         return JObject("Ljava/lang/reflect/Field;", {"owner": owner, "name": fname})
 
+    @staticmethod
+    def _unbox_prim(val):
+        _BOX_CLS = {
+            "Ljava/lang/Integer;", "Ljava/lang/Long;", "Ljava/lang/Boolean;",
+            "Ljava/lang/Float;", "Ljava/lang/Double;", "Ljava/lang/Byte;",
+            "Ljava/lang/Short;", "Ljava/lang/Character;",
+        }
+        if isinstance(val, JObject) and val.cls in _BOX_CLS:
+            return val.fields.get("value", 0)
+        return val
+
+    def _box_prim(self, val, kind: str = "L", field_type: str = ""):
+        if kind == "L":
+            if isinstance(val, bool) or field_type == "Z":
+                return JObject("Ljava/lang/Boolean;", {"value": 1 if val else 0})
+            if isinstance(val, float) or field_type in ("F", "D"):
+                cls_f = "Ljava/lang/Float;" if field_type == "F" else "Ljava/lang/Double;"
+                return JObject(cls_f, {"value": float(val)})
+            if isinstance(val, int) and not isinstance(val, bool):
+                _MAP_I = {
+                    "J": "Ljava/lang/Long;", "S": "Ljava/lang/Short;",
+                    "B": "Ljava/lang/Byte;", "C": "Ljava/lang/Character;",
+                }
+                return JObject(_MAP_I.get(field_type, "Ljava/lang/Integer;"), {"value": int(val)})
+            return val
+        v = self._unbox_prim(val)
+        if kind in ("F", "D"):
+            return float(v or 0.0)
+        if kind == "Z":
+            return 1 if v else 0
+        if kind == "B":
+            iv = int(v or 0) & 0xFF
+            return iv - 0x100 if iv & 0x80 else iv
+        if kind == "S":
+            iv = int(v or 0) & 0xFFFF
+            return iv - 0x10000 if iv & 0x8000 else iv
+        if kind == "C":
+            return int(v or 0) & 0xFFFF
+        return int(v or 0) if not isinstance(v, JObject) else v
+
     def _field_get(self, a, kind):
         fieldobj = a[0] if a else None
         obj = a[1] if len(a) > 1 else None
         desc, name = self._field_ownerkey(fieldobj)
         if self.vm is None or not desc or not name:
-            return 0
+            return 0.0 if kind in ("F", "D") else 0
+        ft = ""
+        if isinstance(fieldobj, JObject):
+            ft = str(fieldobj.fields.get("type") or "")
         if isinstance(obj, JObject):
             if obj.cls == "Ljava/io/FileDescriptor;" and name in ("descriptor", "fd"):
                 val = int(obj.fields.get("descriptor", obj.fields.get("fd", -1)))
                 return JObject("Ljava/lang/Integer;", {"value": val}) if kind == "L" else val
             if name in obj.fields:
-                return obj.fields.get(name, 0)     # Instanzfeld
+                return self._box_prim(obj.fields.get(name, 0), kind, ft)
             if name == "pathList" and "ClassLoader" in (obj.cls or ""):
                 pl = self._make_dex_path_list()
                 obj.fields["pathList"] = pl
@@ -5522,12 +6820,19 @@ class AndroidStubs:
                        else JArray("[Ldalvik/system/DexPathList$Element;", []))
                 obj.fields[name] = val
                 return val
-        return self.vm._sget(desc, name)        # statisches Feld (triggert clinit+Defaults)
+        val = self.vm._sget(desc, name)        # statisches Feld (triggert clinit+Defaults)
+        return self._box_prim(val, kind, ft)
 
-    def _field_set(self, a):
+    def _field_set(self, a, kind: str = "L"):
         fieldobj = a[0] if a else None
         obj = a[1] if len(a) > 1 else None
         val = a[2] if len(a) > 2 else 0
+        if kind != "L" or (isinstance(val, JObject) and val.cls in (
+            "Ljava/lang/Integer;", "Ljava/lang/Long;", "Ljava/lang/Boolean;",
+            "Ljava/lang/Float;", "Ljava/lang/Double;", "Ljava/lang/Byte;",
+            "Ljava/lang/Short;", "Ljava/lang/Character;",
+        )):
+            val = self._unbox_prim(val)
         desc, name = self._field_ownerkey(fieldobj)
         if self.vm is None or not desc or not name:
             return None
@@ -5600,10 +6905,16 @@ class AndroidStubs:
                             md = c; break
                 md = md or cand[0]
                 unboxed, _ = self._unbox_args(callargs, md.sig)
+                from core.java.dalvik import DalvikException
+                self.vm._in_reflective_invoke = getattr(self.vm, "_in_reflective_invoke", 0) + 1
                 try:
                     self.vm.invoke(md.cls, md.name, md.sig, [obj] + list(unboxed))
+                except DalvikException as de:
+                    return self._wrap_invocation_target(de, fallback=obj)
                 except Exception:
                     pass
+                finally:
+                    self.vm._in_reflective_invoke = max(0, getattr(self.vm, "_in_reflective_invoke", 1) - 1)
                 return obj
         # Framework-<init>-Stubs (z. B. File, BufferedInputStream, DataInputStream, IOException)
         scands = [(k[2], fn) for (k, fn) in self._stubs.items()
@@ -5621,10 +6932,18 @@ class AndroidStubs:
             chosen = chosen or scands[0]
             msig, fn = chosen
             unboxed, _ = self._unbox_args(callargs, msig)
+            from core.java.dalvik import DalvikException
+            if self.vm is not None:
+                self.vm._in_reflective_invoke = getattr(self.vm, "_in_reflective_invoke", 0) + 1
             try:
                 fn([obj] + list(unboxed))
+            except DalvikException as de:
+                return self._wrap_invocation_target(de, fallback=obj)
             except Exception:
                 pass
+            finally:
+                if self.vm is not None:
+                    self.vm._in_reflective_invoke = max(0, getattr(self.vm, "_in_reflective_invoke", 1) - 1)
         return obj
 
     @staticmethod
@@ -5945,6 +7264,35 @@ class AndroidStubs:
             h = (31 * h + ord(ch)) & 0xFFFFFFFF
         return h - 0x100000000 if h >= 0x80000000 else h
 
+    def _identity_hash(self, obj) -> int:
+        """Deterministischer Objekt-/Identitäts-Hash unabhängig von `id()` / ASLR."""
+        if obj is None or obj == 0:
+            return 0
+        if isinstance(obj, JString):
+            return int(self._java_strhash(obj.text)) & 0x7FFFFFFF
+        if isinstance(obj, (JObject, JArray)):
+            cached = getattr(obj, "_ident_hash", None)
+            if cached is not None:
+                return cached
+            if isinstance(obj, JObject) and obj.cls == "Ljava/lang/Class;":
+                nm = str(obj.fields.get("name") or obj.fields.get("descriptor") or "")
+                hv = (int(self._java_strhash(nm)) * 0x9E3779B1) & 0x7FFFFFFF
+                h = hv if hv else 1
+            else:
+                seq = int(getattr(self, "_ident_seq", 0)) + 1
+                self._ident_seq = seq
+                z = (seq * 0x9E3779B1) & 0xFFFFFFFF
+                z = ((z ^ (z >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+                z = ((z ^ (z >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+                h = (z ^ (z >> 16)) & 0x7FFFFFFF
+                if h == 0:
+                    h = 1
+            obj._ident_hash = h
+            return h
+        if isinstance(obj, (bool, int)):
+            return int(obj) & 0x7FFFFFFF
+        return int(self._java_strhash(str(obj))) & 0x7FFFFFFF
+
     def _str_init_b(self, a):
         return self._str_set(a[0], self._bytes_to_text(a[1] if len(a) > 1 else None, charset="utf-8"))
 
@@ -5992,36 +7340,77 @@ class AndroidStubs:
 
     def _fusion_path_load(self, a):
         """Runtime.nativeLoad/load + System.load: absoluten .so-Pfad an den Fusions-Pfad-Loader.
-        Rueckgabe None (= null; Androids Runtime.nativeLoad meldet so KEINEN Fehler -- ein String
-        waere die Fehlermeldung fuer UnsatisfiedLinkError)."""
+        Rueckgabe None (= null; Fehler werfen java.lang.UnsatisfiedLinkError)."""
+        from core.java.dalvik import DalvikException, VmBudgetExceeded
+        from core.java.deviation_journal import DebugStop
+        from core.java.native_link import _is_valid_native_load_arg, _site_for_vm
         path = None
+        first_txt = None
         for x in (a or []):
             t = self._txt(x)
+            if t is not None and first_txt is None:
+                first_txt = t
             if t and ("/" in t or t.endswith(".so")):
                 path = t
                 break
+        if not path or not _is_valid_native_load_arg(path, is_path=True):
+            devs = getattr(self.vm, "deviations", None) if self.vm is not None else None
+            if devs is not None:
+                devs.record(
+                    "invalid_native_load",
+                    _site_for_vm(self.vm, "Ljava/lang/Runtime;->nativeLoad"),
+                    detail=repr(first_txt if first_txt is not None else path),
+                    step=int(getattr(self.vm, "steps", 0) or 0),
+                )
+            self._throw_ule(f"invalid library path: {first_txt if first_txt is not None else path!r}")
         hook = getattr(self.vm, "_fusion_load_path", None) if self.vm is not None else None
-        if callable(hook) and path:
+        if callable(hook):
             try:
-                hook(path)
-            except Exception:
-                pass
+                ok = hook(path)
+            except (DalvikException, DebugStop, VmBudgetExceeded):
+                raise
+            except Exception as exc:
+                self._throw_ule(f"dlopen failed: {path} ({exc})")
+            if ok is False:
+                err = getattr(getattr(hook, "__self__", None), "_last_error", None) or f"dlopen failed: {path}"
+                self._throw_ule(err)
         return None
 
     def _fusion_name_load(self, a):
         """Runtime.loadLibrary0 + System.loadLibrary: Lib-Name an den Fusions-Namens-Loader."""
+        from core.java.dalvik import DalvikException, VmBudgetExceeded
+        from core.java.deviation_journal import DebugStop
+        from core.java.native_link import _is_valid_native_load_arg, _site_for_vm
         name = None
+        first_txt = None
         for x in (a or []):
             t = self._txt(x)
+            if t is not None and first_txt is None:
+                first_txt = t
             if t and "/" not in t and not t.endswith(".so"):
                 name = t
                 break
+        if not name or not _is_valid_native_load_arg(name, is_path=False):
+            devs = getattr(self.vm, "deviations", None) if self.vm is not None else None
+            if devs is not None:
+                devs.record(
+                    "invalid_native_load",
+                    _site_for_vm(self.vm, "Ljava/lang/System;->loadLibrary"),
+                    detail=repr(first_txt if first_txt is not None else name),
+                    step=int(getattr(self.vm, "steps", 0) or 0),
+                )
+            self._throw_ule(f"invalid library name: {first_txt if first_txt is not None else name!r}")
         hook = getattr(self.vm, "_fusion_load_library", None) if self.vm is not None else None
-        if callable(hook) and name:
+        if callable(hook):
             try:
-                hook(name)
-            except Exception:
-                pass
+                ok = hook(name)
+            except (DalvikException, DebugStop, VmBudgetExceeded):
+                raise
+            except Exception as exc:
+                self._throw_ule(f"dlopen failed: {name} ({exc})")
+            if ok is False:
+                err = getattr(getattr(hook, "__self__", None), "_last_error", None) or f"dlopen failed: {name}"
+                self._throw_ule(err)
         return None
 
     @staticmethod
@@ -6079,15 +7468,22 @@ class AndroidStubs:
         return 0
 
     def _cl_find_library(self, a):
-        name = self._txt(a[1]) if len(a) > 1 else ""
+        name = self._txt(a[1]) if len(a) > 1 else (self._txt(a[0]) if len(a) == 1 else "")
         if not name:
             return None
         fs = getattr(self, "_shared_fs", None)
         if fs is None:
             return None
+        cands = []
+        recv = a[0] if len(a) > 1 and isinstance(a[0], JObject) else None
+        if recv is not None:
+            lsp = str(recv.fields.get("_lib_search_path") or "")
+            for part in lsp.split(":"):
+                part = part.strip().rstrip("/")
+                if part:
+                    cands.append(f"{part}/lib{name}.so")
         nld = (getattr(self, "_app_info", None) or {}).get("nativeLibraryDir")
         pkg = getattr(self.profile, "package", None) or "com.example.app"
-        cands = []
         if nld:
             cands.append(f"{nld.rstrip('/')}/lib{name}.so")
         cands.append(f"/data/app/{pkg}/lib/arm64/lib{name}.so")
@@ -6240,6 +7636,10 @@ class AndroidStubs:
         at_st = vm.statics.setdefault("Landroid/os/AsyncTask;", {})
         at_st.setdefault("THREAD_POOL_EXECUTOR", JObject("Ljava/util/concurrent/Executor;", {"_name": "THREAD_POOL"}))
         at_st.setdefault("SERIAL_EXECUTOR", JObject("Ljava/util/concurrent/Executor;", {"_name": "SERIAL"}))
+        for _ucls in ("Lsun/misc/Unsafe;", "Ljdk/internal/misc/Unsafe;"):
+            _uobj = JObject(_ucls, {})
+            vm.statics.setdefault(_ucls, {}).setdefault("theUnsafe", _uobj)
+            vm.statics[_ucls].setdefault("THE_ONE", _uobj)
         st_cls = "Landroid/widget/ImageView$ScaleType;"
         st_map = vm.statics.setdefault(st_cls, {})
         for _idx, _st_name in enumerate((

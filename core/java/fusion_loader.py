@@ -17,7 +17,7 @@ _FD_RE = re.compile(r"^/proc/(?:self|\d+)/(?:task/\d+/)?fd/(\d+)$")
 _SO_TMP_RE = re.compile(r"^(.*\.so)(?:_\d+)?$")
 _SYSTEM_SONAMES = frozenset({
     "libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so",
-    "libandroid.so", "libstdc++.so", "libc++.so", "libc++_shared.so",
+    "libandroid.so", "libstdc++.so", "libc++.so",
     "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so",
     "libvulkan.so", "libjnigraphics.so", "libOpenSLES.so", "libmediandk.so",
     "libaaudio.so", "libcamera2ndk.so", "libnativewindow.so", "libsync.so",
@@ -46,7 +46,7 @@ class NativeFusionLoader:
         base_dir: str = ".",
         seam_config=None,
         log_fn: Optional[Callable[[str], None]] = None,
-        max_total_init_wall_s: float = 5.0,
+        max_total_init_wall_s: float = 8.0,
     ):
         self.svc = svc
         self.eng = eng
@@ -61,21 +61,28 @@ class NativeFusionLoader:
         self.log_fn = log_fn or (lambda _m: None)
         self.max_total_init_wall_s = float(max_total_init_wall_s)
         self._native_init_spent_s: float = 0.0
+        self._last_error: Optional[str] = None
         if self.eng is not None and self.stubs is not None:
+            try:
+                self.eng._stubs = self.stubs
+            except Exception:
+                pass
             try:
                 from core.java.virtual_clock import attach_virtual_clock_to_native_env
                 attach_virtual_clock_to_native_env(self.stubs, self.eng)
             except Exception:
                 pass
-        if self.eng is not None and self.ffi is not None:
+        # Schritt 4c: BoringSSL- und libcurl-FFI-Seams sind abgeklemmt (0 Ersetzungen auf ffi).
+        _is_uc = (getattr(self.eng, "backend", None) or getattr(self.eng, "backend_name", "")) == "unicorn"
+        if self.eng is not None and self.ffi is not None and _is_uc:
             try:
-                from core.native.boringssl_seam import install_boringssl_seam
-                install_boringssl_seam(self.eng, self.ffi, stubs=self.stubs, log_fn=self.log_fn)
+                from core.native.libc_stubs import install_unicorn_leaf_trampolines
+                install_unicorn_leaf_trampolines(self.eng, self.ffi)
             except Exception:
                 pass
+        if self.eng is not None and getattr(self.eng, "_os", None) is not None and self.stubs is not None:
             try:
-                from core.java.net_protocols_g7 import install_libcurl_seam
-                install_libcurl_seam(self.eng, self.ffi, stubs=self.stubs, log_fn=self.log_fn)
+                self.eng._os.net_log = getattr(self.stubs, "net_log", None)
             except Exception:
                 pass
 
@@ -99,6 +106,17 @@ class NativeFusionLoader:
         return base or f"lib_fd_{m.group(1)}.so" if m else base
 
     def _budget_kwargs(self) -> dict:
+        if getattr(self.eng, "_deterministic_seed", None) is not None:
+            ins = int(getattr(getattr(self.eng, "cpu", None), "insn_count", 0) or 0)
+            _is_uc = (getattr(self.eng, "backend", None) or getattr(self.eng, "backend_name", "")) == "unicorn"
+            thresh = 50_000_000 if _is_uc else 4_000_000
+            if ins >= thresh:
+                return {"lazy_init": True}
+            return {
+                "lazy_init": False,
+                "init_wall_s": 0.0,
+                "onload_wall_s": 0.0,
+            }
         if self.max_total_init_wall_s <= 0:
             return {"lazy_init": True}
         rem = max(0.0, self.max_total_init_wall_s - self._native_init_spent_s)
@@ -106,8 +124,8 @@ class NativeFusionLoader:
             return {"lazy_init": True}
         return {
             "lazy_init": False,
-            "init_wall_s": min(1.0, rem * 0.45),
-            "onload_wall_s": min(1.5, rem * 0.55),
+            "init_wall_s": min(2.5, rem * 0.55),
+            "onload_wall_s": min(2.5, rem * 0.55),
         }
 
     @staticmethod
@@ -184,21 +202,7 @@ class NativeFusionLoader:
             cand = os.path.join(self._selfcache_dir(), os.path.basename(packed_path))
             if os.path.isfile(cand):
                 return cand
-        if not (self.seam_config is not None and getattr(self.seam_config, "allow_external_dec_cache", False)):
-            return None
-        try:
-            from core.native.unpack import sha8
-            sha = sha8(packed_path)
-        except Exception:
-            return None
-        pats = [
-            os.path.join(self.base_dir, "data", "native", "*", "lib", sha, "*.dec.so"),
-            os.path.join(self.base_dir, "data", "native", "*", "lib", sha, "*.so"),
-        ]
-        for pat in pats:
-            for cand in sorted(glob.glob(pat)):
-                if os.path.isfile(cand):
-                    return cand
+        # Schritt 4a: allow_external_dec_cache / data/native/<plugin>/ ist abgeklemmt.
         return None
 
     def save_selfcache_so(self, filename: str, data: bytes) -> None:
@@ -339,12 +343,39 @@ class NativeFusionLoader:
                     return bytes(b), vp
         return None, None
 
-    def load_library(self, name: str) -> None:
+    def _record_invalid_native_load(self, label: str, detail: str = "") -> None:
+        vm = getattr(self.stubs, "vm", None) if self.stubs is not None else None
+        devs = getattr(vm, "deviations", None) if vm is not None else None
+        if devs is None:
+            return
+        site = label
+        fn = getattr(vm, "_current_site_str", None)
+        if callable(fn):
+            try:
+                site = fn() or label
+            except Exception:
+                site = label
+        devs.record(
+            "invalid_native_load",
+            site,
+            detail=detail,
+            step=int(getattr(vm, "steps", 0) or 0),
+        )
+
+    def load_library(self, name: str) -> bool:
         """Handler fuer `System.loadLibrary(name)`."""
+        self._last_error = None
         try:
             from core.native.loader import ElfImage
             from core.native.unpack import looks_packed
             from core.java.fusion_autoload import autoload_library
+
+            raw_str = "" if name is None else str(name)
+            bad_ctrl = (not raw_str.strip()) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str) or ("/" in raw_str) or ("\\" in raw_str)
+            if bad_ctrl:
+                self._record_invalid_native_load(f"loadLibrary({name!r})", detail=f"invalid_name={name!r}")
+                self._last_error = f"invalid library name: {name!r}"
+                return False
 
             run_onload = self._should_run_onload(name)
             use_cache = bool(self.seam_config and self.seam_config.unpack_mode == "self_cache")
@@ -367,7 +398,7 @@ class NativeFusionLoader:
                 if not info.get("cached") and not info.get("lazy"):
                     self._native_init_spent_s += max(0.0, time.monotonic() - _t0)
                 self._log_loaded(f"loadLibrary({name})[live-overlay]", ov_vpath, info)
-                return
+                return True
 
             sc_hit = self.find_selfcache_so(name)
             if sc_hit:
@@ -384,21 +415,47 @@ class NativeFusionLoader:
                 if not info.get("cached") and not info.get("lazy"):
                     self._native_init_spent_s += max(0.0, time.monotonic() - _t0)
                 self._log_loaded(f"loadLibrary({name})[cache]", sc_hit, info)
-                return
+                return True
 
+            raw_nm = os.path.basename(raw_str.strip())
+            sys_cand = raw_nm if raw_nm.endswith(".so") else f"lib{raw_nm}.so"
             if not self.app_root:
-                return
+                if sys_cand in _SYSTEM_SONAMES:
+                    return True
+                self._record_invalid_native_load(f"loadLibrary({name})", detail=f"not_found:{raw_nm}")
+                self._last_error = f'dlopen failed: library "{sys_cand}" not found'
+                return False
             cands = []
-            for pat in (
-                f"lib/arm64-v8a/lib{name}.so",
-                f"lib/arm64-v8a/{name}.so",
-                f"lib/arm64-v8a/{name}",
-                f"**/lib{name}.so",
-            ):
-                cands += [c for c in glob.glob(os.path.join(self.app_root, pat), recursive=True) if os.path.isfile(c)]
+            if raw_nm:
+                direct_names = []
+                if not raw_nm.startswith("lib"):
+                    direct_names.append(f"lib{raw_nm}.so" if not raw_nm.endswith(".so") else f"lib{raw_nm}")
+                if not raw_nm.endswith(".so"):
+                    direct_names.append(f"{raw_nm}.so")
+                direct_names.append(raw_nm)
+                arm64_dir = os.path.join(self.app_root, "lib", "arm64-v8a")
+                for dn in direct_names:
+                    cand = os.path.join(arm64_dir, dn)
+                    if os.path.isfile(cand):
+                        cands.append(cand)
+                        break
+                if not cands:
+                    lib_dir = os.path.join(self.app_root, "lib")
+                    if os.path.isdir(lib_dir):
+                        for pat in (f"**/lib{raw_nm}.so", f"**/{raw_nm}.so", f"**/{raw_nm}"):
+                            for hit in glob.glob(os.path.join(lib_dir, pat), recursive=True):
+                                if os.path.isfile(hit):
+                                    cands.append(hit)
+                                    break
+                            if cands:
+                                break
             if not cands:
                 self.log_fn(f"> loadLibrary({name}): .so in Zone nicht gefunden -> Tabelle leer")
-                return
+                if sys_cand in _SYSTEM_SONAMES:
+                    return True
+                self._record_invalid_native_load(f"loadLibrary({name})", detail=f"not_found:{raw_nm}")
+                self._last_error = f'dlopen failed: library "{sys_cand}" not found'
+                return False
             so_path = cands[0]
             with open(so_path, "rb") as _fh:
                 head = _fh.read(4096)
@@ -406,7 +463,8 @@ class NativeFusionLoader:
                 twin = self.find_unpacked_twin(so_path)
                 if twin is None:
                     self.log_fn(f"> loadLibrary({name}): {os.path.basename(so_path)} gepackt (Self-Cache leer)")
-                    return
+                    self._last_error = f'dlopen failed: "{os.path.basename(so_path)}" packed (no self-cache)'
+                    return False
                 so_path = twin
             img = ElfImage.from_file(so_path)
             self._ensure_needed(img, hint_dir=f"/data/app/{self.pkg}/lib/arm64")
@@ -421,22 +479,39 @@ class NativeFusionLoader:
             )
             if not info.get("cached") and not info.get("lazy"):
                 self._native_init_spent_s += max(0.0, time.monotonic() - _t0)
+            self._maybe_attach_tls_tap(img, os.path.basename(so_path), info.get("load_bias", 0))
             self._log_loaded(f"loadLibrary({name})", so_path, info)
+            return True
         except Exception as e:
+            if e.__class__.__name__ in ("DalvikException", "VmBudgetExceeded", "DebugStop"):
+                raise
             self.log_fn(f"> loadLibrary({name}) fehlgeschlagen: {e!r}")
+            self._last_error = f"loadLibrary({name}) failed: {e!r}"
+            return False
 
-    def load_path(self, path: str) -> None:
+    def load_path(self, path: str) -> bool:
         """Handler fuer `System.load(absPfad)`."""
+        self._last_error = None
         try:
             from core.java.fusion_autoload import autoload_library_from_bytes
+
+            raw_p = "" if path is None else str(path)
+            if (not raw_p.strip()) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_p):
+                self._record_invalid_native_load(f"System.load({path!r})", detail=f"invalid_path={path!r}")
+                self._last_error = f"invalid library path: {path!r}"
+                return False
 
             data = self.vfs_read(self.eng, path)
             if not data:
                 self.log_fn(f"> System.load({path}): nicht im VFS")
-                return
+                self._record_invalid_native_load(f"System.load({path})", detail=f"missing_in_vfs:{raw_p}")
+                self._last_error = f'dlopen failed: library "{raw_p}" not found'
+                return False
             if len(data) < 64 or data[:4] != b"\x7fELF":
                 self._record_magic_warning(path, data)
-                return
+                self._record_invalid_native_load(f"System.load({path})", detail=f"bad_elf_magic:len={len(data)}")
+                self._last_error = f'dlopen failed: "{raw_p}" has bad ELF magic'
+                return False
             resolved_name = self.vfs_resolve_name(self.eng, path)
             ov_bytes, ov_vpath = self._find_vfs_overlay(resolved_name)
             is_overlay = False
@@ -469,9 +544,30 @@ class NativeFusionLoader:
             if not info.get("cached") and not info.get("lazy"):
                 self._native_init_spent_s += max(0.0, time.monotonic() - _t0)
             tag_suf = "[live-overlay]" if is_overlay else ""
+            self._maybe_attach_tls_tap(img, resolved_name, info.get("load_bias", 0))
             self._log_loaded(f"System.load({resolved_name}){tag_suf}", (ov_vpath or effective_path), info)
+            return True
         except Exception as e:
+            if e.__class__.__name__ in ("DalvikException", "VmBudgetExceeded", "DebugStop"):
+                raise
             self.log_fn(f"> System.load({path}) fehlgeschlagen: {e!r}")
+            self._last_error = f"System.load({path}) failed: {e!r}"
+            return False
+
+    def _maybe_attach_tls_tap(self, img: Any, lib_name: str, load_bias: int = 0) -> None:
+        """Haengt bei dynamisch geladener libssl/libboringssl den passiven Probe-Tap an."""
+        if self.eng is None or "ssl" not in str(lib_name or "").lower():
+            return
+        try:
+            from core.native.tls_passive_tap import attach_tls_passive_tap
+            attach_tls_passive_tap(
+                self.eng,
+                img=img,
+                load_bias=load_bias,
+                net_log=getattr(self.stubs, "net_log", None) if self.stubs is not None else None,
+            )
+        except Exception:
+            pass
 
     def _log_loaded(self, tag: str, src: str, info: dict) -> None:
         bias = info.get("load_bias", 0)

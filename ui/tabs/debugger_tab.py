@@ -35,7 +35,7 @@ class DebuggerTab(ttk.Frame):
         dm.register_view("quelle", "Quelle/Zone", self._v_quelle, "left", "D+")
         dm.register_view("callstack", "Call-Stack", self._v_callstack, "left", "S")
         dm.register_view("breakpoints", "Breakpoints", self._v_breakpoints, "left", "D+")
-        dm.register_view("outline", "Outline", self._v_placeholder("Outline — P2"), "left", "D-")
+        dm.register_view("outline", "Outline", self._v_outline, "left", "D-")
         dm.register_view("editor", "Smali", self._v_editor, "editor", "S")
         dm.register_view("disasm", "Disassembly", self._v_disasm, "editor", "D+")
         dm.register_view("screen", "\U0001f4f1 Screen", self._v_screen, "right", "S")
@@ -51,8 +51,11 @@ class DebuggerTab(ttk.Frame):
         dm.register_view("netz", "Netz", self._v_net, "panel", "D+")
         dm.register_view("jnigrenze", "JNI-Grenze", self._v_jni_boundary, "panel", "D-")
         dm.register_view("missing", "missing", self._v_missing, "panel", "D+")
+        dm.register_view("deviations", "Abweichungen", self._v_deviations, "panel", "D+")
+        dm.register_view("hermes_js", "📜 Hermes / JS", self._v_hermes_js, "panel", "D+")
         dm.register_view("seams_ipc", "Seams & IPC", self._v_seams_ipc, "panel", "D+")
         dm.register_view("ui_tree", "UI-Inspector", self._v_ui_tree, "right", "D+")
+        dm.register_view("hw_quick", "📡 HW-Quick", self._v_hw_quick, "right", "D-")
         dm.register_view("status", "Status", self._v_status, "status", "S")
 
     def _v_screen(self, parent):
@@ -356,11 +359,16 @@ class DebuggerTab(ttk.Frame):
         self._add_tooltip(b_mclr, "Entfernt alle aktiven Mock/Replay-Regeln.")
         # AP1.5/6C: Netz-Modus + Konditionen (Online | Gedrosselt | Offline | Timeout)
         ttk.Label(mb, text="Modus:").pack(side="left", padx=(8, 1))
-        _cur_nm = getattr(c, "net_mode", "mock")
-        _nm_lbl = "Live-HTTP" if _cur_nm == "live" else ("DB-Replay" if _cur_nm == "db_replay" else "Mock/Replay")
+        _cur_nm = getattr(c, "net_mode", "ask")
+        _nm_lbl = (
+            "Live-HTTP" if _cur_nm == "live"
+            else ("DB-Replay" if _cur_nm == "db_replay"
+                  else ("Offline" if _cur_nm == "offline"
+                        else ("Replay" if _cur_nm in ("replay", "mock") else "Fragen (ask)")))
+        )
         nmv = tk.StringVar(value=_nm_lbl)
-        cb = ttk.Combobox(mb, textvariable=nmv, width=11, state="readonly",
-                          values=("Mock/Replay", "DB-Replay", "Live-HTTP"))
+        cb = ttk.Combobox(mb, textvariable=nmv, width=13, state="readonly",
+                          values=("Fragen (ask)", "Offline", "Replay", "DB-Replay", "Live-HTTP"))
         cb.pack(side="left")
         nmv.trace_add("write", lambda *_: c.set_net_mode(nmv.get()))
         self._add_tooltip(cb, "Schaltet sofort live um zwischen Mock/Replay, DB-Replay und echten Live-HTTP-Anfragen.")
@@ -432,7 +440,7 @@ class DebuggerTab(ttk.Frame):
                     filetypes=[("API-Log / SQLite", "*.json *.db *.sqlite *.sqlite3"), ("Alle Dateien", "*.*")],
                 )
                 if p and c.load_net_log_file(p, as_replay=True) >= 0:
-                    nmv.set("Mock/Replay")
+                    nmv.set("Replay")
                     _fill()
                     _refresh_mocks()
             except Exception as ex:
@@ -441,7 +449,7 @@ class DebuggerTab(ttk.Frame):
         def _import_api_inspector():
             try:
                 if c.import_net_from_api_db() >= 0:
-                    nmv.set("Mock/Replay")
+                    nmv.set("Replay")
                     _fill()
                     _refresh_mocks()
             except Exception as ex:
@@ -526,16 +534,22 @@ class DebuggerTab(ttk.Frame):
         acv = tk.BooleanVar(value=False)
         ttk.Checkbutton(r2, text="const", variable=acv).pack(side="left", padx=(4, 0))
         ttk.Label(r2, text="ret:=").pack(side="left", padx=(6, 1))
-        rev = tk.StringVar(); ttk.Entry(r2, textvariable=rev, width=12).pack(side="left")
+        rev = tk.StringVar(); ttk.Entry(r2, textvariable=rev, width=10).pack(side="left")
+        skv = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r2, text="skip_native", variable=skv).pack(side="left", padx=(4, 0))
+        mnv = tk.StringVar()
+        ttk.Label(r2, text="Methode:").pack(side="left", padx=(4, 1))
+        ttk.Entry(r2, textvariable=mnv, width=10).pack(side="left")
         aplb = tk.Listbox(f, height=4); aplb.pack(side="top", fill="x", pady=2)
 
         def _refresh_aps():
             aplb.delete(0, "end")
             for sp in getattr(c, "jni_aps", []):
                 a0 = sp["arg_assigns"][0] if sp.get("arg_assigns") else None
-                aplb.insert("end", "fn=%s cls=%s%s%s%s" % (
+                aplb.insert("end", "fn=%s cls=%s%s%s%s%s" % (
                     (hex(sp["fnptr"]) if sp.get("fnptr") is not None else "*"),
                     sp.get("this_cls") or "*",
+                    " [SKIP]" if sp.get("skip_native") else "",
                     ("  wenn %s" % sp["cond"]) if sp.get("cond") else "",
                     ("  a%s:=%s" % (a0["index"], a0.get("value", a0.get("expr"))) if a0 else ""),
                     ("  ret:=%s" % sp["ret_expr"]) if sp.get("ret_expr") else ""))
@@ -551,7 +565,8 @@ class DebuggerTab(ttk.Frame):
                 arg_assigns = [{"index": int(aiv.get().strip()), key: raw, "const": bool(acv.get())}]
             c.add_boundary_ap(fnptr=(fnv.get().strip() or None), this_cls=(clv.get().strip() or None),
                               cond=(cnv.get().strip() or None), arg_assigns=arg_assigns,
-                              ret_expr=(rev.get().strip() or None))
+                              ret_expr=(rev.get().strip() or None),
+                              skip_native=bool(skv.get()), method_name=(mnv.get().strip() or None))
             _refresh_aps()
 
         br = ttk.Frame(f); br.pack(side="top", fill="x")
@@ -889,6 +904,17 @@ class DebuggerTab(ttk.Frame):
                                  command=lambda: c.set_stop_on_exception(bool(exv.get()), bool(exu.get())))
         opt_menu.add_checkbutton(label="Flight-Recorder (JSONL-Mitschnitt)", variable=flv,
                                  command=lambda: c.set_flight_recorder(bool(flv.get())))
+        opt_menu.add_separator()
+        _es_wp = getattr(getattr(c, "engine_settings", None), "watchpoints", None) or {}
+        self._wp_vars = {}
+        for _wpk in ("invalid_native_load", "invalid_class_identifier", "unbound_native"):
+            _wpv = tk.BooleanVar(value=bool(_es_wp.get(_wpk, True)))
+            self._wp_vars[_wpk] = _wpv
+            opt_menu.add_checkbutton(
+                label=f"Wachpunkt: {_wpk}",
+                variable=_wpv,
+                command=lambda k=_wpk, var=_wpv: c.set_watchpoint_kind(k, bool(var.get())),
+            )
         opt_mb.pack(side="left", padx=3)
         self._add_tooltip(opt_mb, "Ausführungs-, Trace- & Patch-Optionen (siehe '❓ Hilfe' oben in der TopBar für Details).")
         opt_menu.add_separator()
@@ -1049,6 +1075,24 @@ class DebuggerTab(ttk.Frame):
         b_plc = ttk.Button(db, text="\U0001f4be Als LibCarve-Patch vorbereiten", command=c.prepare_libcarve_patch)
         b_plc.pack(side="left", padx=2, pady=1)
         self._add_tooltip(b_plc, "Erstellt aus der aktuellen Instruktion eine vorbereitete Binärpatch-Regel.")
+        def _run_to_sel():
+            tr_w = getattr(self, "_disasm_tree", None)
+            if tr_w is None:
+                return
+            sel = tr_w.selection()
+            if not sel:
+                return
+            txt = tr_w.item(sel[0], "text")
+            if str(txt).isdigit():
+                c.run_to_cursor(int(txt))
+        b_rtc = ttk.Button(db, text="\U0001f3af Bis hier", command=_run_to_sel)
+        b_rtc.pack(side="left", padx=2, pady=1)
+        self._add_tooltip(b_rtc, "Run-to-Cursor: läuft bis zum markierten PC in der Disassembly-Liste.")
+        frv = tk.StringVar(value="")
+        ttk.Entry(db, textvariable=frv, width=7).pack(side="right", padx=2)
+        b_fret = ttk.Button(db, text="\u23ed Force-Ret", command=lambda: c.force_return_live(frv.get()))
+        b_fret.pack(side="right", padx=2, pady=1)
+        self._add_tooltip(b_fret, "Beendet die aktuell pausierte Methode sofort mit optionalem Rückgabewert.")
         tr = ttk.Treeview(f, columns=("op", "txt"), show="tree headings", height=12)
         tr.heading("#0", text="pc"); tr.column("#0", width=44, stretch=False)
         tr.heading("op", text="op"); tr.column("op", width=96, stretch=False)
@@ -1083,11 +1127,18 @@ class DebuggerTab(ttk.Frame):
                 if tr.winfo_exists():
                     for i in tr.get_children():
                         tr.delete(i)
-                    for e in c._srcmap:
-                        cat = self._op_cat(e["op"])
-                        self._disasm_cat[e["pc"]] = cat
-                        tr.insert("", "end", iid="pc%d" % e["pc"], text=str(e["pc"]),
-                                  values=(e["op"], e["text"]), tags=((cat,) if cat else ()))
+                    if getattr(c, "inspect_mode", "dalvik") == "arm64":
+                        ns = c.native_state() if hasattr(c, "native_state") else None
+                        d_rows = (ns.get("disasm") or []) if isinstance(ns, dict) else []
+                        for di in d_rows:
+                            tr.insert("", "end", text=str(di.get("addr", "")),
+                                      values=(di.get("mnemonic", ""), di.get("op_str", "")))
+                    else:
+                        for e in c._srcmap:
+                            cat = self._op_cat(e["op"])
+                            self._disasm_cat[e["pc"]] = cat
+                            tr.insert("", "end", iid="pc%d" % e["pc"], text=str(e["pc"]),
+                                      values=(e["op"], e["text"]), tags=((cat,) if cat else ()))
             except Exception:
                 pass
         self._hl_smali(getattr(self, "_editor_txt", None))
@@ -1353,13 +1404,28 @@ class DebuggerTab(ttk.Frame):
         return f
 
     def _v_objinspect(self, parent):
-        tr = ttk.Treeview(parent, columns=("type", "preview"), show="tree headings", height=12)
+        c = self.ctrl
+        f = ttk.Frame(parent)
+        tr = ttk.Treeview(f, columns=("type", "preview"), show="tree headings", height=12)
         tr.heading("#0", text="Feld/Reg"); tr.column("#0", width=120)
         tr.heading("type", text="Typ"); tr.column("type", width=120, stretch=False)
         tr.heading("preview", text="Wert"); tr.column("preview", width=180)
+        tr.pack(side="top", fill="both", expand=True)
+        bar = ttk.Frame(f); bar.pack(side="bottom", fill="x")
+        oreg = tk.StringVar(value="v0")
+        ofld = tk.StringVar(value="")
+        oval = tk.StringVar(value="")
+        ttk.Label(bar, text="Reg:").pack(side="left")
+        ttk.Entry(bar, textvariable=oreg, width=4).pack(side="left", padx=1)
+        ttk.Label(bar, text="Feld:").pack(side="left")
+        ttk.Entry(bar, textvariable=ofld, width=10).pack(side="left", padx=1)
+        ttk.Label(bar, text="=").pack(side="left")
+        ttk.Entry(bar, textvariable=oval, width=10).pack(side="left", padx=1)
+        ttk.Button(bar, text="Setzen",
+                   command=lambda: c.set_field_live(oreg.get(), ofld.get(), oval.get())).pack(side="left", padx=2)
         self._obj_tree = tr
         self.after(80, self._fill_object_tree)
-        return tr
+        return f
 
     def _fill_object_tree(self):
         tr = getattr(self, "_obj_tree", None)
@@ -1606,12 +1672,52 @@ class DebuggerTab(ttk.Frame):
         hv = tk.StringVar(); ttk.Entry(row, textvariable=hv, width=3).pack(side="left")
         osv = tk.BooleanVar()
         ttk.Checkbutton(row, text="1x", variable=osv).pack(side="left", padx=(4, 0))
+        exv = tk.BooleanVar()
+        ttk.Checkbutton(row, text="exit", variable=exv).pack(side="left", padx=(2, 0))
         row2 = ttk.Frame(f); row2.pack(side="top", fill="x")
         ttk.Label(row2, text="if:").pack(side="left")
-        cv = tk.StringVar(); ttk.Entry(row2, textvariable=cv, width=16).pack(side="left")
+        cv = tk.StringVar(); ttk.Entry(row2, textvariable=cv, width=11).pack(side="left")
+        ttk.Label(row2, text="Log:").pack(side="left", padx=(3, 1))
+        lv = tk.StringVar(); ttk.Entry(row2, textvariable=lv, width=11).pack(side="left")
         ttk.Button(row2, text="+ BP",
-                   command=lambda: c.add_bp_ex(pv.get(), cv.get(), hv.get(), bool(osv.get()))).pack(side="left", padx=2)
+                   command=lambda: c.add_bp_ex(pv.get(), cv.get(), hv.get(), bool(osv.get()),
+                                               log_msg=lv.get(), on_exit=bool(exv.get()))).pack(side="left", padx=2)
         ttk.Button(row2, text="leeren", command=c.clear_bp).pack(side="left")
+        return f
+
+    def _v_outline(self, parent):
+        """Echte Klassen-Outline (.field & .method) aus der geladenen Smali-Quelle."""
+        c = self.ctrl
+        tr = ttk.Treeview(parent, columns=("kind", "line"), show="tree headings", height=10)
+        tr.heading("#0", text="Symbol"); tr.column("#0", width=170)
+        tr.heading("kind", text="Typ"); tr.column("kind", width=65, stretch=False)
+        tr.heading("line", text="Zeile"); tr.column("line", width=48, stretch=False)
+        def _fill():
+            for ch in tr.get_children():
+                tr.delete(ch)
+            src = getattr(c, "source", "") or ""
+            for lno, line in enumerate(src.splitlines(), 1):
+                s = line.strip()
+                if s.startswith(".method "):
+                    tr.insert("", "end", text=s[8:].strip()[:48], values=("method", lno))
+                elif s.startswith(".field "):
+                    tr.insert("", "end", text=s[7:].strip()[:48], values=("field", lno))
+        def _jump(_e=None):
+            sel = tr.selection()
+            txt = getattr(self, "_editor_txt", None)
+            if not sel or txt is None:
+                return
+            vals = tr.item(sel[0], "values") or ()
+            if len(vals) >= 2:
+                try:
+                    txt.see(f"{int(vals[1])}.0")
+                except Exception:
+                    pass
+        tr.bind("<Double-Button-1>", _jump)
+        f = ttk.Frame(parent)
+        tr.pack(in_=f, side="top", fill="both", expand=True)
+        ttk.Button(f, text="🔄 Outline aktualisieren", command=_fill).pack(side="bottom", fill="x")
+        self.after(120, _fill)
         return f
 
     def _v_console(self, parent):
@@ -1779,6 +1885,391 @@ class DebuggerTab(ttk.Frame):
         eng_cb.bind("<<ComboboxSelected>>", lambda _e=None: _apply_filter())
         self.ctrl.bind("missing", tr)
         return wrap
+
+    def _v_deviations(self, parent):
+        wrap = ttk.Frame(parent)
+        bar = ttk.Frame(wrap)
+        bar.pack(fill="x", padx=2, pady=2)
+        flt_var = tk.StringVar(value="")
+        kind_var = tk.StringVar(value="Alle")
+        tier_var = tk.StringVar(value="Alle")
+        tier_lbl_var = tk.StringVar(value="Blocker: 0 | SDK: 0 | Info: 0")
+        ttk.Label(bar, text="Filter:").pack(side="left", padx=(2, 2))
+        flt_ent = ttk.Entry(bar, textvariable=flt_var, width=16)
+        flt_ent.pack(side="left", padx=2)
+        ttk.Label(bar, text="Kategorie:").pack(side="left", padx=(6, 2))
+        kind_cb = ttk.Combobox(
+            bar, textvariable=kind_var, width=20, state="readonly",
+            values=("Alle", "missing_stub", "missing_method", "native_fail", "unbound_native",
+                    "invalid_native_load", "invalid_class_identifier", "sqlite_lifecycle_error",
+                    "hook_intercept", "lenient_vm", "lifecycle_exception",
+                    "net_gate_blocked", "net_replay_miss"),
+        )
+        kind_cb.pack(side="left", padx=2)
+        ttk.Label(bar, text="Ebene:").pack(side="left", padx=(6, 2))
+        tier_cb = ttk.Combobox(
+            bar, textvariable=tier_var, width=14, state="readonly",
+            values=("Alle", "Blocker", "SDK-Rauschen", "Info"),
+        )
+        tier_cb.pack(side="left", padx=2)
+        ttk.Label(bar, textvariable=tier_lbl_var).pack(side="right", padx=(6, 4))
+
+        tr = ttk.Treeview(wrap, columns=("site", "count", "step", "tier", "detail"), show="tree headings", height=6)
+        tr.heading("#0", text="Kategorie")
+        tr.heading("site", text="Auslöse-Ort")
+        tr.heading("count", text="Anzahl")
+        tr.heading("step", text="Step")
+        tr.heading("tier", text="Ebene")
+        tr.heading("detail", text="Detail")
+        tr.column("#0", width=155)
+        tr.column("site", width=250)
+        tr.column("count", width=60, anchor="e")
+        tr.column("step", width=75, anchor="e")
+        tr.column("tier", width=95)
+        tr.column("detail", width=220)
+        tr.pack(fill="both", expand=True)
+
+        def _jump(_e=None):
+            sel = tr.selection()
+            if not sel:
+                return
+            vals = tr.item(sel[0]).get("values") or ()
+            site_s = str(vals[0]) if vals else ""
+            if "->" in site_s:
+                cls_p = site_s.split("->", 1)[0]
+                rest = site_s.split("->", 1)[1]
+                nm_p = rest.split("(", 1)[0]
+                if hasattr(self.ctrl, "_auto_sync_source"):
+                    try:
+                        self.ctrl._auto_sync_source(cls_p, nm_p, None)
+                    except Exception:
+                        pass
+
+        tr.bind("<Double-1>", _jump)
+
+        _TIER_LABELS = {"blocker": "Blocker", "sdk_noise": "SDK-Rauschen", "info": "Info"}
+
+        def _apply_dev(rows=None):
+            from core.java.deviation_journal import classify_deviation
+            src = list(rows) if rows is not None else list(getattr(self.ctrl, "_last_deviations", None) or [])
+            ft = flt_var.get().strip().lower()
+            kt = kind_var.get().strip()
+            tt = tier_var.get().strip()
+            for iid in tr.get_children():
+                tr.delete(iid)
+            t_counts = {"blocker": 0, "sdk_noise": 0, "info": 0}
+            shown = 0
+            for d in src:
+                k_s = str(d.get("kind", "") or "")
+                s_s = str(d.get("site", "") or "")
+                det_s = str(d.get("detail", "") or "")
+                t_raw = str(d.get("tier") or classify_deviation(k_s, s_s, det_s))
+                t_counts[t_raw] = t_counts.get(t_raw, 0) + 1
+                t_lbl = _TIER_LABELS.get(t_raw, t_raw)
+                if kt and kt != "Alle" and k_s != kt:
+                    continue
+                if tt and tt != "Alle" and t_lbl != tt:
+                    continue
+                if ft and ft not in k_s.lower() and ft not in s_s.lower() and ft not in det_s.lower() and ft not in t_lbl.lower():
+                    continue
+                if shown < 300:
+                    tr.insert("", "end", text=k_s, values=(s_s, int(d.get("count", 1)), int(d.get("first_step", 0)), t_lbl, det_s))
+                    shown += 1
+            tier_lbl_var.set(f"Blocker: {t_counts['blocker']} | SDK: {t_counts['sdk_noise']} | Info: {t_counts['info']}")
+
+        tr._apply_deviations_data = _apply_dev
+        flt_ent.bind("<KeyRelease>", lambda _e=None: _apply_dev())
+        kind_cb.bind("<<ComboboxSelected>>", lambda _e=None: _apply_dev())
+        tier_cb.bind("<<ComboboxSelected>>", lambda _e=None: _apply_dev())
+        self.ctrl.bind("deviations", tr)
+        return wrap
+
+    def _v_hermes_js(self, parent):
+        wrap = ttk.Frame(parent)
+        bar = ttk.Frame(wrap)
+        bar.pack(fill="x", padx=2, pady=2)
+        flt_var = tk.StringVar(value="")
+        status_var = tk.StringVar(value="Kein Hermes-HBC im RAM")
+        ttk.Label(bar, text="Filter:").pack(side="left", padx=(2, 2))
+        flt_ent = ttk.Entry(bar, textvariable=flt_var, width=18)
+        flt_ent.pack(side="left", padx=2)
+
+        pane = ttk.PanedWindow(wrap, orient="horizontal")
+        pane.pack(fill="both", expand=True)
+
+        left = ttk.Frame(pane)
+        tr = ttk.Treeview(left, columns=("mod", "fid", "off", "sz", "params"), show="tree headings", height=6)
+        tr.heading("#0", text="JS-Funktion")
+        tr.heading("mod", text="HBC-Basis")
+        tr.heading("fid", text="FID")
+        tr.heading("off", text="Offset")
+        tr.heading("sz", text="Größe")
+        tr.heading("params", text="Params")
+        tr.column("#0", width=180)
+        tr.column("mod", width=105)
+        tr.column("fid", width=48, anchor="e")
+        tr.column("off", width=78, anchor="e")
+        tr.column("sz", width=55, anchor="e")
+        tr.column("params", width=52, anchor="e")
+        tr.pack(fill="both", expand=True)
+        pane.add(left, weight=3)
+
+        right = ttk.PanedWindow(pane, orient="vertical")
+        dis_txt = tk.Text(right, wrap="none", height=6, font=("Consolas", 9))
+        dis_txt.configure(state="disabled")
+        cs_tr = ttk.Treeview(right, columns=("bcoff", "args", "this"), show="tree headings", height=4)
+        cs_tr.heading("#0", text="JS-Frame")
+        cs_tr.heading("bcoff", text="BC-Off")
+        cs_tr.heading("args", text="Dekodierte Args / Values")
+        cs_tr.heading("this", text="this")
+        cs_tr.column("#0", width=140)
+        cs_tr.column("bcoff", width=55, anchor="e")
+        cs_tr.column("args", width=260)
+        cs_tr.column("this", width=110)
+        right.add(dis_txt, weight=2)
+        right.add(cs_tr, weight=2)
+        pane.add(right, weight=4)
+
+        def _render_disasm(rows):
+            dis_txt.configure(state="normal")
+            dis_txt.delete("1.0", "end")
+            for ins in (rows or [])[:200]:
+                dis_txt.insert("end", f"+0x{int(ins.get('bc_offset', 0)):04x}  {ins.get('mnemonic', ''):22s} {ins.get('operands', '')}\n")
+            dis_txt.configure(state="disabled")
+
+        def _apply_hermes(snap=None):
+            data = snap if isinstance(snap, dict) else (getattr(self.ctrl, "_last_hermes_snap", None) or {})
+            mods = list(data.get("modules") or [])
+            bps = list(data.get("breakpoints") or [])
+            last_stop = data.get("last_stop") if isinstance(data.get("last_stop"), dict) else None
+            q = flt_var.get().strip().lower()
+            for iid in tr.get_children():
+                tr.delete(iid)
+            fn_rows = list(data.get("functions") or [])
+            if not fn_rows and mods and hasattr(self.ctrl, "_hermes_list_functions"):
+                fn_rows = self.ctrl._hermes_list_functions(mods[0].get("base_va"), query=q, limit=250)
+            shown = 0
+            for fn in fn_rows:
+                nm = str(fn.get("name") or f"func_{fn.get('func_id')}")
+                if q and q not in nm.lower() and q != str(fn.get("func_id")):
+                    continue
+                tr.insert(
+                    "", "end", text=nm,
+                    values=(str(fn.get("module_base") or (mods[0].get("base_va") if mods else "")),
+                            int(fn.get("func_id", 0)),
+                            hex(int(fn.get("offset", 0))),
+                            int(fn.get("bytecode_size", 0)),
+                            int(fn.get("param_count", 0))),
+                )
+                shown += 1
+                if shown >= 300:
+                    break
+            for iid in cs_tr.get_children():
+                cs_tr.delete(iid)
+            if last_stop:
+                for fr in list(last_stop.get("callstack") or []):
+                    args_s = ", ".join(f"{a.get('kind')}={a.get('value')!r}" for a in (fr.get("args") or []))
+                    th = fr.get("this") or {}
+                    cs_tr.insert(
+                        "", "end",
+                        text=f"#{fr.get('depth')} {fr.get('func_name')}",
+                        values=(int(fr.get("bc_offset", 0)), args_s, f"{th.get('kind')}={th.get('value')!r}"),
+                    )
+                _render_disasm(last_stop.get("disassembly") or [])
+            status_var.set(f"Module: {len(mods)} | BPs: {len(bps)}" + (f" | Halt: {last_stop.get('func_name')}" if last_stop else ""))
+
+        def _on_select(_e=None):
+            sel = tr.selection()
+            if not sel or not hasattr(self.ctrl, "_hermes_disasm"):
+                return
+            vals = tr.item(sel[0]).get("values") or ()
+            if len(vals) >= 2:
+                _render_disasm(self.ctrl._hermes_disasm(vals[0], int(vals[1])))
+
+        def _do_scan():
+            if hasattr(self.ctrl, "_hermes_scan"):
+                _apply_hermes(self.ctrl._hermes_scan())
+
+        def _do_bp():
+            sel = tr.selection()
+            if not sel or not hasattr(self.ctrl, "_hermes_set_bp"):
+                return
+            vals = tr.item(sel[0]).get("values") or ()
+            if len(vals) >= 2:
+                _apply_hermes(self.ctrl._hermes_set_bp(vals[0], int(vals[1])))
+
+        def _do_clear():
+            if hasattr(self.ctrl, "_hermes_clear_bps"):
+                _apply_hermes(self.ctrl._hermes_clear_bps())
+
+        ttk.Button(bar, text="In-RAM Scan", command=_do_scan).pack(side="left", padx=2)
+        ttk.Button(bar, text="BP setzen (bc=0)", command=_do_bp).pack(side="left", padx=2)
+        ttk.Button(bar, text="BPs löschen", command=_do_clear).pack(side="left", padx=2)
+        ttk.Label(bar, textvariable=status_var).pack(side="right", padx=4)
+
+        tr.bind("<<TreeviewSelect>>", _on_select)
+        flt_ent.bind("<KeyRelease>", lambda _e=None: _apply_hermes())
+        tr._apply_hermes_data = _apply_hermes
+        self.ctrl.bind("hermes_js", tr)
+        return wrap
+
+    def _v_hw_quick(self, parent):
+        """Optionales HW-Quick-Dock ('D-'): 1-Klick-Zugriff auf Cam/QR, BLE, GPS, Deeplink, FCM & Snapshots."""
+        from core.hw.bus import get_global_hw_bus
+        from core.hw.snapshot_manager import AppSnapshotManager
+
+        bus = get_global_hw_bus()
+        fr = ttk.Frame(parent)
+        self.hw_quick_view = fr
+
+        lbl_fb = ttk.Label(fr, text="Bereit · Direkt am Hardware-Bus", anchor="w")
+
+        def _fb(msg: str) -> None:
+            try:
+                lbl_fb.config(text=msg)
+            except Exception:
+                pass
+
+        def _refresh_views() -> None:
+            for d in (getattr(self, "screen_view", None), getattr(self.app, "display_tab", None)):
+                if d is not None and hasattr(d, "render"):
+                    try:
+                        d.render()
+                    except Exception:
+                        pass
+            dp = getattr(self.app, "device_panel_tab", None)
+            if dp is not None and hasattr(dp, "refresh_all"):
+                try:
+                    dp.refresh_all()
+                except Exception:
+                    pass
+
+        def _jump_tab(attr_name: str) -> None:
+            nb = getattr(self.app, "notebook", None)
+            tab = getattr(self.app, attr_name, None)
+            if nb is not None and tab is not None:
+                try:
+                    nb.select(tab)
+                except Exception:
+                    pass
+
+        # 1) Kamera / QR Quick-Push
+        fr_cam = ttk.LabelFrame(fr, text="📷 Kamera / QR-Push")
+        fr_cam.pack(fill="x", padx=4, pady=3)
+        var_qr = tk.StringVar(value=getattr(bus.camera, "qr_text", "https://example.org/qr") if bus.camera else "")
+        ttk.Entry(fr_cam, textvariable=var_qr).pack(fill="x", padx=4, pady=2)
+
+        def _push_qr():
+            cam = bus.camera
+            if cam is None:
+                return
+            cam.set_source("qr_generator")
+            cam.set_qr_text(var_qr.get())
+            png = cam.push_frame_to_active_view()
+            _refresh_views()
+            _fb(f"QR gepusht ({len(png)} B)")
+
+        ttk.Button(fr_cam, text="📷 QR pushen", command=_push_qr).pack(fill="x", padx=4, pady=(0, 3))
+
+        # 2) BLE Quick-Notify
+        fr_ble = ttk.LabelFrame(fr, text="🔵 BLE Quick-Notify (Hex)")
+        fr_ble.pack(fill="x", padx=4, pady=3)
+        var_ble_hex = tk.StringVar(value="00 48")
+        ttk.Entry(fr_ble, textvariable=var_ble_hex).pack(fill="x", padx=4, pady=2)
+
+        def _ble_notify():
+            ble = bus.ble
+            if ble is None:
+                return
+            devs = ble.list_devices()
+            if not devs:
+                dev = ble.add_preset("heart_rate")
+            else:
+                dev = devs[0]
+            char_uuid = ""
+            for svc in dev.services.values():
+                if svc.characteristics:
+                    char_uuid = next(iter(svc.characteristics.keys()))
+                    break
+            raw_txt = var_ble_hex.get().replace(":", " ").replace(",", " ").strip()
+            try:
+                data = bytes(int(tok, 16) & 0xFF for tok in raw_txt.split()) if raw_txt else b"\x00"
+            except Exception:
+                data = raw_txt.encode("utf-8", errors="replace")
+            sent = ble.send_notification(dev.address, char_uuid, data)
+            _fb(f"BLE Notify -> {dev.name} ({len(data)}B, sess={sent})")
+
+        ttk.Button(fr_ble, text="🔵 BLE Notify", command=_ble_notify).pack(fill="x", padx=4, pady=(0, 3))
+
+        # 3) GPS Presets
+        fr_gps = ttk.LabelFrame(fr, text="🛰️ GPS Quick-Preset")
+        fr_gps.pack(fill="x", padx=4, pady=3)
+        rg = ttk.Frame(fr_gps)
+        rg.pack(fill="x", padx=4, pady=3)
+
+        def _gps_preset(city: str):
+            ls = bus.location_sensors
+            if ls is not None:
+                g = ls.set_preset(city)
+                _fb(f"GPS {city}: {g['lat']:.4f}, {g['lon']:.4f}")
+
+        ttk.Button(rg, text="📍 Berlin", command=lambda: _gps_preset("Berlin")).pack(side="left", fill="x", expand=True, padx=2)
+        ttk.Button(rg, text="📍 München", command=lambda: _gps_preset("München")).pack(side="left", fill="x", expand=True, padx=2)
+
+        # 4) System-Events & Quick-Snapshot
+        fr_sys = ttk.LabelFrame(fr, text="⚡ System & Snapshot")
+        fr_sys.pack(fill="x", padx=4, pady=3)
+        var_dl = tk.StringVar(value="app://open/debug")
+        ttk.Entry(fr_sys, textvariable=var_dl).pack(fill="x", padx=4, pady=2)
+
+        def _send_dl():
+            se = bus.system_events
+            if se is None:
+                return
+            d = se.inject_deeplink(var_dl.get().strip() or "app://open")
+            _refresh_views()
+            _fb(f"Deeplink gesendet (delivered={d})")
+
+        def _send_fcm():
+            se = bus.system_events
+            if se is None:
+                return
+            d = se.inject_fcm_message(title="Debugger Push", body="Quick-Test vom HW-Dock")
+            _refresh_views()
+            _fb(f"FCM Push gesendet (delivered={d})")
+
+        def _quick_snap():
+            cfg = getattr(self.app, "cfg", None)
+            bdir = (getattr(cfg, "config", None) or {}).get("BASE_DIR") if cfg is not None else None
+            bdir = bdir or os.getcwd()
+            res = AppSnapshotManager.capture_snapshot(bus.active_stubs(), bus, "quick_dbg", base_dir=bdir)
+            _refresh_views()
+            _fb(f"Quick-Snap 'quick_dbg' ok={res.get('ok')}")
+
+        ttk.Button(fr_sys, text="🔗 Deeplink", command=_send_dl).pack(fill="x", padx=4, pady=1)
+        rs2 = ttk.Frame(fr_sys)
+        rs2.pack(fill="x", padx=4, pady=2)
+        ttk.Button(rs2, text="🔔 FCM Push", command=_send_fcm).pack(side="left", fill="x", expand=True, padx=1)
+        ttk.Button(rs2, text="💾 Quick-Snap", command=_quick_snap).pack(side="left", fill="x", expand=True, padx=1)
+
+        # 5) Quick-Jump zu den Voll-Reitern
+        rj = ttk.Frame(fr)
+        rj.pack(fill="x", padx=4, pady=3)
+        ttk.Button(rj, text="📡 Geräte-Panel", command=lambda: _jump_tab("device_panel_tab")).pack(side="left", fill="x", expand=True, padx=1)
+        ttk.Button(rj, text="🔵 BLE Studio", command=lambda: _jump_tab("bluetooth_studio_tab")).pack(side="left", fill="x", expand=True, padx=1)
+
+        lbl_fb.pack(fill="x", padx=4, pady=(2, 4))
+        fr._hw_actions = {
+            "push_qr": _push_qr,
+            "ble_notify": _ble_notify,
+            "gps_preset": _gps_preset,
+            "send_deeplink": _send_dl,
+            "send_fcm": _send_fcm,
+            "quick_snap": _quick_snap,
+            "var_qr": var_qr,
+            "var_dl": var_dl,
+        }
+        return fr
 
     def _v_status(self, parent):
         lbl = ttk.Label(parent, text="idle", anchor="w", font=("Consolas", 9))

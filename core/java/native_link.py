@@ -40,7 +40,10 @@ class NativeMethodTable:
         return ent
 
     def __len__(self):
-        return len(self._exact)
+        return len(self._exact) + sum(
+            1 for (c, n) in self._by_cn
+            if not any(ec == c and en == n for (ec, en, _) in self._exact)
+        )
 
     def entries(self):
         return dict(self._exact)
@@ -54,24 +57,41 @@ class NativeLinkRuntime:
         self.bridge = bridge
         self.table = table
         self.stubs = getattr(inner, "stubs", None)
+        self._harvest_idx = 0
+
+    def _sync_dynamic_natives(self):
+        jni = getattr(self.bridge, "jni", None)
+        recs = getattr(getattr(jni, "st", None), "natives", None)
+        if recs and len(recs) > self._harvest_idx:
+            from core.java.fusion_autoload import harvest_registered_natives
+            harvest_registered_natives(jni, self.table, start_index=self._harvest_idx)
+            self._harvest_idx = len(recs)
 
     def resolve_invoke(self, cls, name, sig, args, static):
+        self._sync_dynamic_natives()
         ent = self.table.lookup(cls, name, sig)
         if ent is not None:
             # Instanz vs. statisch: bei Instanzmethoden ist args[0] = this (jobject fuer die JNI-Seite)
-            if not ent["static"] and args and isinstance(args[0], JObject):
-                this_cls = args[0].cls
+            this_obj = None
+            if not static and args:
+                this_obj = args[0]
+                this_cls = args[0].cls if isinstance(args[0], JObject) else cls
                 native_args = list(args[1:])
             else:
                 this_cls = cls
                 native_args = list(args)
             cn = self.bridge.call_native
             co = getattr(cn, "__code__", None)
-            if co is not None and "method_name" in getattr(co, "co_varnames", ()):
+            varn = getattr(co, "co_varnames", ()) if co is not None else ()
+            if "this_obj" in varn:
+                ret = cn(int(ent["fnptr"]), this_cls, native_args, ret=ent["ret"],
+                         method_name=name, method_sig=sig, this_obj=this_obj)
+            elif "method_name" in varn:
                 ret = cn(int(ent["fnptr"]), this_cls, native_args, ret=ent["ret"],
                          method_name=name, method_sig=sig)
             else:
                 ret = cn(int(ent["fnptr"]), this_cls, native_args, ret=ent["ret"])
+            self._sync_dynamic_natives()
             return True, ret
         if self.inner is not None and hasattr(self.inner, "resolve_invoke"):
             return self.inner.resolve_invoke(cls, name, sig, args, static)
@@ -88,7 +108,7 @@ def install_native_link(vm, eng, jni, table=None, emu=None, on_load_library=None
     Pfad. Das OS entpackt NICHTS fuer die App; es stellt nur VFS + Loader bereit."""
     from core.java.bridge import JavaToNativeBridge
     table = table if table is not None else NativeMethodTable()
-    bridge = JavaToNativeBridge(eng, jni, emu)
+    bridge = JavaToNativeBridge(eng, jni, emu, vm=vm)
     vm.bridge = bridge
     vm.runtime = NativeLinkRuntime(getattr(vm, "runtime", None), bridge, table)
     vm.native_table = table
@@ -107,6 +127,34 @@ def _strval(v):
         return v
 
 
+def _is_valid_native_load_arg(val, is_path=False):
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if not s:
+        return False
+    for ch in val:
+        o = ord(ch)
+        if o < 32 or o == 127 or (0xD800 <= o <= 0xDFFF):
+            return False
+    if not is_path and ("/" in s or "\\" in s):
+        return False
+    return True
+
+
+def _site_for_vm(vm, fallback):
+    fn = getattr(vm, "_current_site_str", None)
+    if callable(fn):
+        try:
+            return fn()
+        except Exception:
+            pass
+    lm = getattr(vm, "last_method", None)
+    if lm and len(lm) >= 3:
+        return f"{lm[0]}->{lm[1]}{lm[2]}"
+    return fallback
+
+
 def _install_loadlibrary_stub(vm, on_load_library, on_load_path=None):
     """Trennt `loadLibrary(name)` (gebundene Lib) von `load(absPfad)` (app-entpackte Lib aus VFS).
     Faengt System.* und Runtime.* ab."""
@@ -114,16 +162,62 @@ def _install_loadlibrary_stub(vm, on_load_library, on_load_path=None):
     _LIBNAME = ("loadLibrary", "loadLibrary0")
     _LOADPATH = ("load", "load0", "nativeLoad")
 
+    def _raise_ule(detail: str) -> None:
+        from core.java.dalvik import DalvikException
+        from core.java.objects import JString
+        msg = str(detail or "native library load failed")
+        payload = JObject("Ljava/lang/UnsatisfiedLinkError;", {"detailMessage": JString(msg), "msg": msg})
+        raise DalvikException(f"java.lang.UnsatisfiedLinkError: {msg}", payload=payload)
+
     def _cb(cls, name, sig, args, static):
+        from core.java.dalvik import DalvikException, VmBudgetExceeded
+        from core.java.deviation_journal import DebugStop
         if cls in ("Ljava/lang/System;", "Ljava/lang/Runtime;"):
-            arg = next((_strval(x) for x in (args or ()) if isinstance(_strval(x), str)), None)
-            if name in _LIBNAME and on_load_library is not None:
-                try: on_load_library(arg)
-                except Exception: pass
+            raw_strs = [x for x in (_strval(a) for a in (args or ())) if isinstance(x, str)]
+            arg = raw_strs[-1] if raw_strs else None
+            if name in _LIBNAME:
+                if not _is_valid_native_load_arg(arg, is_path=False):
+                    devs = getattr(vm, "deviations", None)
+                    if devs is not None:
+                        devs.record(
+                            "invalid_native_load",
+                            _site_for_vm(vm, f"{cls}->{name}{sig}"),
+                            detail=repr(arg),
+                            step=int(getattr(vm, "steps", 0) or 0),
+                        )
+                    _raise_ule(f"invalid library name: {arg!r}")
+                if on_load_library is not None:
+                    try:
+                        ok = on_load_library(arg)
+                    except (DalvikException, DebugStop, VmBudgetExceeded):
+                        raise
+                    except Exception as exc:
+                        _raise_ule(f"dlopen failed: {arg} ({exc})")
+                    if ok is False:
+                        err = getattr(getattr(on_load_library, "__self__", None), "_last_error", None) or f"dlopen failed: {arg}"
+                        _raise_ule(err)
                 return True, None
-            if name in _LOADPATH and on_load_path is not None:
-                try: on_load_path(arg)
-                except Exception: pass
+            if name in _LOADPATH:
+                if not _is_valid_native_load_arg(arg, is_path=True):
+                    devs = getattr(vm, "deviations", None)
+                    if devs is not None:
+                        devs.record(
+                            "invalid_native_load",
+                            _site_for_vm(vm, f"{cls}->{name}{sig}"),
+                            detail=repr(arg),
+                            step=int(getattr(vm, "steps", 0) or 0),
+                        )
+                    _raise_ule(f"invalid library path: {arg!r}")
+                if on_load_path is not None:
+                    try:
+                        ok = on_load_path(arg)
+                    except (DalvikException, DebugStop, VmBudgetExceeded):
+                        raise
+                    except Exception as exc:
+                        _raise_ule(f"dlopen failed: {arg} ({exc})")
+                    if ok is False:
+                        err = getattr(getattr(on_load_path, "__self__", None), "_last_error", None) or f"dlopen failed: {arg}"
+                        _raise_ule(err)
                 return True, None
         if inner is not None and hasattr(inner, "resolve_invoke"):
             return inner.resolve_invoke(cls, name, sig, args, static)

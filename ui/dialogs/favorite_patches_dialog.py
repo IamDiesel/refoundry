@@ -352,9 +352,9 @@ class FavoritePatchesDialog(tk.Toplevel):
                                  f"LIB REPLACEMENT\n\nErsetzt in der APK: {p.get('target', '')}\nDurch lokale Datei: {p.get('source', '')}")
             self.txt_edit.insert("1.0", p.get("source", ""))
         elif ptype == "hex":
-            self.ent_file.insert(0, p.get("file", "libflutter.so"))
+            self.ent_file.insert(0, p.get("file", ""))
             self.txt_orig.insert("1.0",
-                                 f"HEX PATCH\n\nDatei: {p.get('file', 'libflutter.so')}\nRAM: {p.get('ram', '')}\nBase: {p.get('base', '')}\nOrig: {p.get('orig', '')}")
+                                 f"HEX PATCH\n\nDatei: {p.get('file', '')}\nRAM: {p.get('ram', '')}\nBase: {p.get('base', '')}\nOrig: {p.get('orig', '')}")
             self.txt_edit.insert("1.0", p.get("patch", ""))
         elif ptype == "libcarve":
             self.ent_file.insert(0, p.get("file", ""))

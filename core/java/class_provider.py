@@ -47,6 +47,27 @@ class ClassProvider:
     def get_interfaces(self, descriptor):
         return []
 
+    def has_class(self, descriptor):
+        return self.get_class(descriptor) is not None
+
+    def get_declared_methods_meta(self, descriptor):
+        return {}
+
+
+def _extract_declared_methods_from_smali(smali_text):
+    meta = {}
+    for ln in (smali_text or "").splitlines():
+        if ".method" not in ln:
+            continue
+        m = Sm._METHOD_RE.match(ln)
+        if not m:
+            continue
+        flags = m.group("flags") or ""
+        toks = set(flags.split())
+        kind = "native" if "native" in toks else ("abstract" if "abstract" in toks else "concrete")
+        meta[(m.group("name"), m.group("sig"))] = kind
+    return meta
+
 
 class TextClassProvider(ClassProvider):
     """Klassenquelle aus eingefuegtem Smali-Text (.class oder einzelne .method-Bloecke)."""
@@ -55,6 +76,7 @@ class TextClassProvider(ClassProvider):
         self._by_cls = {}
         self._supers = {}
         self._ifaces = {}
+        self._decl_meta = {}
         try:
             if ".class" in (smali_text or ""):
                 clsname, mds = Sm.parse_class(smali_text)
@@ -64,10 +86,12 @@ class TextClassProvider(ClassProvider):
                 ifaces = Sm.parse_interfaces(smali_text)
                 if ifaces:
                     self._ifaces[clsname] = ifaces
+                self._decl_meta[clsname] = _extract_declared_methods_from_smali(smali_text)
             else:
                 mds = [Sm.parse_method(smali_text)] if smali_text and smali_text.strip() else []
             for md in mds:
                 self._by_cls.setdefault(md.cls, []).append(md)
+                self._decl_meta.setdefault(md.cls, {}).setdefault((md.name, md.sig), "concrete")
         except Exception:
             pass
 
@@ -79,6 +103,12 @@ class TextClassProvider(ClassProvider):
 
     def get_interfaces(self, descriptor):
         return list(self._ifaces.get(descriptor, ()))
+
+    def has_class(self, descriptor):
+        return descriptor in self._by_cls or descriptor in self._decl_meta or descriptor in self._supers or descriptor in self._ifaces
+
+    def get_declared_methods_meta(self, descriptor):
+        return dict(self._decl_meta.get(descriptor, ()))
 
 
 class StudioClassProvider(ClassProvider):
@@ -95,11 +125,25 @@ class StudioClassProvider(ClassProvider):
         self.errors = {}   # descriptor -> Fehlertext (Diagnose)
         self.patches = {}  # normierter relpath oder Deskriptor -> kompletter Smali-Text
         self._roots_cache = None
+        self._prefix_roots = None
+        self._prefix_d3 = {}
+        self._root_has_smali_files = None
         self._source_cache = {}
+        self._case_mismatch_descs = set()
+        self._has_smali_dir_cache = None
         self._dex_index = None
         self._all_descs_cache = None
         self._patch_version = 0
         self._last_patches_sig = ()
+        self._decl_meta_cache = {}
+        self._has_class_cache = {}
+
+    def _has_any_smali_dir(self):
+        if self._has_smali_dir_cache is None:
+            self._has_smali_dir_cache = bool(
+                self.root and any(os.path.isdir(d) for d in glob.glob(os.path.join(self.root, "smali*")))
+            )
+        return self._has_smali_dir_cache
 
     def _current_patches_sig(self):
         return tuple((k, id(v)) for k, v in sorted(self.patches.items())) if self.patches else ()
@@ -115,6 +159,10 @@ class StudioClassProvider(ClassProvider):
                 self._iface_cache.clear()
             if hasattr(self, "_fd_cache"):
                 self._fd_cache.clear()
+            if hasattr(self, "_decl_meta_cache"):
+                self._decl_meta_cache.clear()
+            if hasattr(self, "_has_class_cache"):
+                self._has_class_cache.clear()
             self._all_descs_cache = None
             self._patch_version = int(getattr(self, "_patch_version", 0)) + 1
 
@@ -162,6 +210,9 @@ class StudioClassProvider(ClassProvider):
             self._cache.clear()
             self._source_cache.clear()
             self._roots_cache = None
+            self._prefix_roots = None
+            self._prefix_d3.clear()
+            self._root_has_smali_files = None
             self._all_descs_cache = None
             if hasattr(self, "_super_cache"):
                 self._super_cache.clear()
@@ -169,6 +220,12 @@ class StudioClassProvider(ClassProvider):
                 self._iface_cache.clear()
             if hasattr(self, "_fd_cache"):
                 self._fd_cache.clear()
+            if hasattr(self, "_decl_meta_cache"):
+                self._decl_meta_cache.clear()
+            if hasattr(self, "_has_class_cache"):
+                self._has_class_cache.clear()
+            if hasattr(self, "_class_ann_cache"):
+                self._class_ann_cache.clear()
             return
         self._cache.pop(descriptor, None)
         self._source_cache.pop(descriptor, None)
@@ -178,12 +235,79 @@ class StudioClassProvider(ClassProvider):
             self._iface_cache.pop(descriptor, None)
         if hasattr(self, "_fd_cache"):
             self._fd_cache.pop(descriptor, None)
+        if hasattr(self, "_decl_meta_cache"):
+            self._decl_meta_cache.pop(descriptor, None)
+        if hasattr(self, "_has_class_cache"):
+            self._has_class_cache.pop(descriptor, None)
+        if hasattr(self, "_class_ann_cache"):
+            self._class_ann_cache.pop(descriptor, None)
+
+    def _ensure_prefix_index(self):
+        """Baut bei Multi-DEX (>= 4 Smali-Wurzeln) einen schnellen 2-Ebenen-Verzeichnisindex via scandir."""
+        if self._prefix_roots is not None:
+            return
+        roots = self._roots()
+        if len(roots) < 4:
+            self._prefix_roots = False
+            self._root_has_smali_files = set(roots)
+            return
+        p2 = {}
+        has_top_files = set()
+        for rt in roots:
+            if not os.path.isdir(rt):
+                continue
+            try:
+                for e1 in os.scandir(rt):
+                    if e1.is_dir():
+                        d1 = e1.name
+                        p2.setdefault(d1, []).append(rt)
+                        try:
+                            for e2 in os.scandir(e1.path):
+                                if e2.is_dir():
+                                    p2.setdefault(f"{d1}/{e2.name}", []).append(rt)
+                        except OSError:
+                            pass
+                    elif e1.name.endswith(".smali"):
+                        has_top_files.add(rt)
+            except OSError:
+                pass
+        self._prefix_roots = p2
+        self._root_has_smali_files = has_top_files
+
+    def _candidate_roots_for(self, parts):
+        self._ensure_prefix_index()
+        p2 = self._prefix_roots
+        if p2 is False:
+            return self._roots()
+        if len(parts) <= 1:
+            return [r for r in self._roots() if r in (self._root_has_smali_files or ())]
+        if len(parts) == 2:
+            return p2.get(parts[0], ())
+        key2 = f"{parts[0]}/{parts[1]}"
+        cands2 = p2.get(key2, ())
+        if len(parts) >= 4 and len(cands2) > 4:
+            d3_map = self._prefix_d3.get(key2)
+            if d3_map is None:
+                d3_map = {}
+                p1, p2_s = parts[0], parts[1]
+                for rt in cands2:
+                    dp = os.path.join(rt, p1, p2_s)
+                    try:
+                        for e3 in os.scandir(dp):
+                            if e3.is_dir():
+                                d3_map.setdefault(e3.name, []).append(rt)
+                    except OSError:
+                        pass
+                self._prefix_d3[key2] = d3_map
+            return d3_map.get(parts[2], ())
+        return cands2
 
     def _candidate_files(self, descriptor):
         if not (descriptor.startswith("L") and descriptor.endswith(";")):
             return []
         rel = descriptor[1:-1].split("/")
-        return [os.path.join(d, *rel) + ".smali" for d in self._roots()]
+        roots = self._candidate_roots_for(rel)
+        return [os.path.join(d, *rel) + ".smali" for d in roots]
 
     def _candidate_rels(self, descriptor):
         if not (descriptor.startswith("L") and descriptor.endswith(";")):
@@ -225,6 +349,7 @@ class StudioClassProvider(ClassProvider):
                     # andere Gross/Kleinschreibung derselben Pfad-Signatur ueberschreiben; nur exakten Match akzeptieren.
                     actual = self._extract_class_desc(txt)
                     if actual is not None and actual != descriptor:
+                        self._case_mismatch_descs.add(descriptor)
                         continue
                     res = (txt, p)
                     self._source_cache[descriptor] = res
@@ -385,7 +510,7 @@ class StudioClassProvider(ClassProvider):
                 mds = _dedupe(parsed)
             except Exception as e:
                 self.errors[descriptor] = "%s: %r" % (origin or descriptor, e)
-        if mds is None and src is None:
+        if mds is None and src is None and (descriptor in self._case_mismatch_descs or not self._has_any_smali_dir()):
             ent = self._ensure_dex_index().get(descriptor)
             if ent is not None:
                 try:
@@ -418,7 +543,7 @@ class StudioClassProvider(ClassProvider):
                 out = Sm.parse_super(src)
             except Exception:
                 out = None
-        if out is None:
+        if out is None and (descriptor in self._case_mismatch_descs or not self._has_any_smali_dir()):
             ent = self._ensure_dex_index().get(descriptor)
             if ent is not None:
                 out = ent[1].get("super")
@@ -440,7 +565,7 @@ class StudioClassProvider(ClassProvider):
                 out = Sm.parse_interfaces(src)
             except Exception:
                 out = []
-        if not out and src is None:
+        if not out and src is None and (descriptor in self._case_mismatch_descs or not self._has_any_smali_dir()):
             ent = self._ensure_dex_index().get(descriptor)
             if ent is not None:
                 out = list(ent[1].get("interfaces") or ())
@@ -462,7 +587,7 @@ class StudioClassProvider(ClassProvider):
                 out = Sm.parse_field_defaults(src)
             except Exception:
                 out = {}
-        else:
+        elif descriptor in self._case_mismatch_descs or not self._has_any_smali_dir():
             ent = self._ensure_dex_index().get(descriptor)
             if ent is not None:
                 try:
@@ -482,4 +607,66 @@ class StudioClassProvider(ClassProvider):
                 except Exception:
                     out = {}
         fd[descriptor] = out
+        return out
+
+    def has_class(self, descriptor):
+        if not descriptor or not (isinstance(descriptor, str) and descriptor.startswith("L") and descriptor.endswith(";")):
+            return False
+        self._sync_patches()
+        hc = getattr(self, "_has_class_cache", None)
+        if hc is None:
+            hc = self._has_class_cache = {}
+        if descriptor in hc:
+            return hc[descriptor]
+        src, _ = self._read_source(descriptor)
+        if src is not None:
+            hc[descriptor] = True
+            return True
+        if descriptor in self._case_mismatch_descs or not self._has_any_smali_dir():
+            if descriptor in self._ensure_dex_index():
+                hc[descriptor] = True
+                return True
+        hc[descriptor] = False
+        return False
+
+    def get_declared_methods_meta(self, descriptor):
+        self._sync_patches()
+        dm = getattr(self, "_decl_meta_cache", None)
+        if dm is None:
+            dm = self._decl_meta_cache = {}
+        if descriptor in dm:
+            return dm[descriptor]
+        meta = {}
+        src, _ = self._read_source(descriptor)
+        if src is not None:
+            meta = _extract_declared_methods_from_smali(src)
+        elif descriptor in self._case_mismatch_descs or not self._has_any_smali_dir():
+            ent = self._ensure_dex_index().get(descriptor)
+            if ent is not None:
+                try:
+                    df, cd = ent
+                    for m in df.class_methods(cd):
+                        kind = "native" if m.is_native else ("abstract" if m.is_abstract else "concrete")
+                        meta[(m.name, m.sig)] = kind
+                except Exception:
+                    meta = {}
+        dm[descriptor] = meta
+        return meta
+
+    def get_class_annotations(self, descriptor):
+        """Klassen-Annotationen, generische Signatur und AnnotationDefault (lazy + cached)."""
+        self._sync_patches()
+        ca = getattr(self, "_class_ann_cache", None)
+        if ca is None:
+            ca = self._class_ann_cache = {}
+        if descriptor in ca:
+            return ca[descriptor]
+        out = {"annotations": [], "generic_signature": None, "annotation_defaults": {}}
+        src, _ = self._read_source(descriptor)
+        if src is not None:
+            try:
+                out = Sm.parse_class_annotations(src)
+            except Exception:
+                pass
+        ca[descriptor] = out
         return out

@@ -19,7 +19,7 @@ import struct
 from core.java.dalvik import DalvikVM
 from core.java.bridge import JavaToNativeBridge
 from core.java.smali import load_into
-from core.java.dex_loader import DexClassLoader, AndroidStubs
+from core.java.dex_loader import DexClassLoader, AndroidStubs, is_framework
 from core.java.objects import JString, JObject, JArray
 
 _M64 = (1 << 64) - 1
@@ -165,7 +165,10 @@ def _marshal_ret(val, ret_type: str | None, h2py: dict, jni, cpu=None) -> int:
     if isinstance(val, JString):
         kind, kw = "jstring", {"text": val.text}
     elif isinstance(val, JObject):
-        kind, kw = "jobject", {"cls": val.cls, "fields": dict(val.fields)}
+        for kh, kv in h2py.items():
+            if kv is val:
+                return int(kh) & _M64
+        kind, kw = "jobject", {"cls": val.cls, "fields": val.fields}
     elif isinstance(val, JArray):
         if val.eltype in ("B", "[B"):
             kind = "jbyteArray"
@@ -200,6 +203,83 @@ def _prepare_native_args(sig: str, arg_words, static: bool, param_types, h2py: d
     return args
 
 
+def _vm_has_method(vm, cls: str, name: str, sig: str, stubs=None) -> bool:
+    """Prueft konsistent ueber Registry, Lazy-DEX und AndroidStubs, ob `(cls, name, sig)` aufloesbar ist."""
+    ncls = _norm_jni_cls(cls)
+    if (cls, name, sig) in vm.registry or (ncls, name, sig) in vm.registry:
+        return True
+    if hasattr(vm, "_lazy_class"):
+        vm._lazy_class(ncls)
+    else:
+        prov = getattr(vm, "class_provider", None)
+        if prov is not None:
+            for cand in ((ncls, cls) if ncls != cls else (cls,)):
+                try:
+                    for md in (prov.get_class(cand) or []):
+                        vm.registry.setdefault((md.cls, md.name, md.sig), md)
+                except Exception:
+                    pass
+    if (cls, name, sig) in vm.registry or (ncls, name, sig) in vm.registry:
+        return True
+    if hasattr(vm, "_resolve_method") and vm._resolve_method(ncls, ncls, name, sig) is not None:
+        return True
+    if name == "<init>" and (ncls in getattr(vm, "_registered_classes", ()) or is_framework(ncls)):
+        return True
+    eff_stubs = stubs or getattr(getattr(vm, "runtime", None), "stubs", None)
+    if eff_stubs is not None:
+        if (ncls, name, sig) in getattr(eff_stubs, "_stubs", {}):
+            return True
+        if is_framework(ncls) and (name, sig) in getattr(eff_stubs, "_by_name", {}):
+            return True
+    return False
+
+
+def _vm_call_from_native(vm, jni, h2py: dict, eng, cls: str, name: str, sig: str,
+                         arg_words, static: bool, param_types=None,
+                         ret_type=None, nonvirtual: bool = False):
+    """Gemeinsamer J2-Rueckrufpfad fuer `JavaRuntime` und `VmBackedJavaRuntime`."""
+    ncls = _norm_jni_cls(cls)
+    args = _prepare_native_args(sig, arg_words, static, param_types, h2py, jni)
+    rcls = (
+        args[0].cls
+        if (not static and not nonvirtual and args and isinstance(args[0], JObject) and args[0].cls)
+        else ncls
+    )
+    if static and hasattr(vm, "_maybe_clinit_apk"):
+        vm._maybe_clinit_apk(ncls)
+    md = None
+    if hasattr(vm, "_resolve_method"):
+        md = vm._resolve_method(ncls if nonvirtual else rcls, ncls, name, sig)
+    if md is None:
+        if hasattr(vm, "_lazy_class"):
+            vm._lazy_class(ncls)
+        md = vm.registry.get((cls, name, sig)) or vm.registry.get((ncls, name, sig))
+        if md is not None and not md.insns and not md.is_native:
+            md = None
+    if md is not None:
+        if md.is_native and vm.runtime is not None and hasattr(vm.runtime, "resolve_invoke"):
+            handled, ret = vm.runtime.resolve_invoke(md.cls, name, sig, list(args), md.static)
+            if not handled:
+                raise KeyError(f"Unbound JNI target: {md.cls}->{name}{sig}")
+        else:
+            ret = vm._run_mdef(md, vm._slots_from_logical(sig, md.static, list(args)))
+    elif vm.runtime is not None and hasattr(vm, "_resolve_runtime_invoke"):
+        wants = vm._build_wants(rcls, ncls) if hasattr(vm, "_build_wants") else [ncls]
+        handled, ret = vm._resolve_runtime_invoke(wants, rcls, ncls, name, sig, list(args), static)
+        if not handled:
+            if name == "<init>":
+                ret = None
+            else:
+                raise KeyError(f"Methode nicht registriert: {cls}->{name}{sig}")
+    elif name == "<init>":
+        ret = None
+    else:
+        raise KeyError(f"Methode nicht registriert: {cls}->{name}{sig}")
+    rtype = ret_type if ret_type is not None else sig_ret_type(sig)[0]
+    cpu = getattr(eng, "cpu", None)
+    return _marshal_ret(ret, rtype, h2py, jni, cpu=cpu)
+
+
 class JavaRuntime:
     """Geteilter Java-Laufzeitzustand: ein DalvikVM + Handle-Tabelle; an die JNI-Fassade gekoppelt."""
 
@@ -211,6 +291,7 @@ class JavaRuntime:
         self.vm.bridge = self.bridge
         self.vm.runtime = self
         self._h2py = {}   # native Handle -> Python-Referenz
+        self.calls_native_to_java = 0
         self.stubs = AndroidStubs()   # Framework-Stubs + Coverage-Loop (J3)
         self.vfs = self.stubs.vfs     # virtuelles FS (Assets/Ressourcen, 4c)
         self.loader = None            # DexClassLoader, via attach_dex
@@ -249,20 +330,18 @@ class JavaRuntime:
 
     # ---- J2: Rueckruf aus nativem Code ------------------------------------
     def has_method(self, cls, name, sig) -> bool:
-        ncls = _norm_jni_cls(cls)
-        return (cls, name, sig) in self.vm.registry or (ncls, name, sig) in self.vm.registry
+        return _vm_has_method(self.vm, cls, name, sig, stubs=self.stubs)
 
     def call_from_native(self, cls, name, sig, arg_words, static: bool,
                          param_types=None, ret_type=None, nonvirtual: bool = False):
         """Von der JNIEnv-Fassade gerufen: marshallt native Argumentworte -> Python, fuehrt die
         Dalvik-Methode aus, marshallt die Rueckgabe zurueck in ein jvalue (int/Handle)."""
-        ncls = _norm_jni_cls(cls)
-        use_cls = cls if (cls, name, sig) in self.vm.registry else ncls
-        args = _prepare_native_args(sig, arg_words, static, param_types, self._h2py, self.jni)
-        ret = self.vm.invoke(use_cls, name, sig, args)
-        rtype = ret_type if ret_type is not None else sig_ret_type(sig)[0]
-        cpu = getattr(getattr(self, "eng", None), "cpu", None)
-        return _marshal_ret(ret, rtype, self._h2py, self.jni, cpu=cpu)
+        self.calls_native_to_java += 1
+        return _vm_call_from_native(
+            self.vm, self.jni, self._h2py, getattr(self, "eng", None),
+            cls, name, sig, arg_words, static,
+            param_types=param_types, ret_type=ret_type, nonvirtual=nonvirtual,
+        )
 
     # Fallback fuer DalvikVM._do_invoke (nicht registrierte Methoden): nichts behandeln.
     def resolve_invoke(self, cls, name, sig, args, static):
@@ -302,32 +381,23 @@ class VmBackedJavaRuntime:
         self.vm = vm
         self.jni = jni
         self._h2py = {}
+        self.calls_native_to_java = 0
 
     # ---- J2: native -> Java ------------------------------------------------
     def has_method(self, cls, name, sig) -> bool:
-        ncls = _norm_jni_cls(cls)
-        if (cls, name, sig) in self.vm.registry or (ncls, name, sig) in self.vm.registry:
-            return True
-        prov = getattr(self.vm, "class_provider", None)
-        if prov is not None:                       # lazy: Klasse (inkl. Methoden) nachladen
-            for cand in ((ncls, cls) if ncls != cls else (cls,)):
-                try:
-                    for md in (prov.get_class(cand) or []):
-                        self.vm.registry.setdefault((md.cls, md.name, md.sig), md)
-                except Exception:
-                    pass
-        return (cls, name, sig) in self.vm.registry or (ncls, name, sig) in self.vm.registry
+        return _vm_has_method(self.vm, cls, name, sig)
 
     def call_from_native(self, cls, name, sig, arg_words, static: bool,
                          param_types=None, ret_type=None, nonvirtual: bool = False):
         """Native Argumentworte -> Python marshallen, Dalvik-Methode auf der laufenden VM ausfuehren,
         Rueckgabe zurueck in ein jvalue (int/Handle) marshallen."""
-        ncls = _norm_jni_cls(cls)
-        use_cls = cls if (cls, name, sig) in self.vm.registry else ncls
-        args = _prepare_native_args(sig, arg_words, static, param_types, self._h2py, self.jni)
-        ret = self.vm.invoke(use_cls, name, sig, args)
-        rtype = ret_type if ret_type is not None else sig_ret_type(sig)[0]
-        return _marshal_ret(ret, rtype, self._h2py, self.jni)
+        self.calls_native_to_java += 1
+        eng = getattr(getattr(self.vm, "bridge", None), "eng", None)
+        return _vm_call_from_native(
+            self.vm, self.jni, self._h2py, eng,
+            cls, name, sig, arg_words, static,
+            param_types=param_types, ret_type=ret_type, nonvirtual=nonvirtual,
+        )
 
     # ---- Marshalling -------------------------------------------------------
     def _to_py(self, word, ptype=None):

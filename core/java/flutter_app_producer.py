@@ -494,7 +494,7 @@ class InPhoneBrowserController:
             return
         try:
             from core.java.net_recorder import NetRequest, NetResponse
-            req = NetRequest(method.upper(), url, req_hdrs or {}, body_bytes or b"")
+            req = NetRequest(method.upper(), url, req_hdrs or {}, body_bytes or b"", origin="framework_producer")
             resp = NetResponse(
                 int(res.get("status", 200) or 200),
                 dict(res.get("resp_headers") or {}),

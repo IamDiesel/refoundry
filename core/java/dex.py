@@ -293,12 +293,34 @@ class DexFile:
         return methods
 
     def code_item(self, off):
-        """code_item an Offset -> dict mit registers_size/ins_size/outs_size/insns (u16-Liste)."""
+        """code_item an Offset -> dict mit registers_size/ins_size/outs_size/insns/tries."""
         if not off:
             return None
         d = self.data
         registers_size, ins_size, outs_size, tries_size, debug_off, insns_size = \
             struct.unpack_from("<HHHHII", d, off)
         insns = list(struct.unpack_from("<%dH" % insns_size, d, off + 16))
+        tries = []
+        if tries_size > 0:
+            try:
+                pos = off + 16 + insns_size * 2
+                if insns_size & 1:
+                    pos += 2
+                raw_tries = [struct.unpack_from("<IHH", d, pos + i * 8) for i in range(tries_size)]
+                handlers_base = pos + tries_size * 8
+                for s_addr, cnt, h_off in raw_tries:
+                    hp = handlers_base + h_off
+                    sz, hp = _sleb128(d, hp)
+                    pairs = []
+                    for _ in range(abs(sz)):
+                        tidx, hp = _uleb128(d, hp)
+                        caddr, hp = _uleb128(d, hp)
+                        pairs.append((self.type(tidx), caddr))
+                    if sz <= 0:
+                        c_all, hp = _uleb128(d, hp)
+                        pairs.append((None, c_all))
+                    tries.append({"start": s_addr, "end": s_addr + cnt, "handlers": pairs})
+            except Exception:
+                tries = []
         return {"registers_size": registers_size, "ins_size": ins_size, "outs_size": outs_size,
-                "tries_size": tries_size, "insns_size": insns_size, "insns": insns}
+                "tries_size": tries_size, "insns_size": insns_size, "insns": insns, "tries": tries}

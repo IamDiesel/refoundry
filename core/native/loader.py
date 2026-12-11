@@ -134,6 +134,11 @@ class ElfImage:
                                                  size=st_size, info=st_info,
                                                  shndx=st_shndx)
         try:
+            if not img.dynsyms:
+                _parse_dynsyms_from_dynamic(img, data)
+        except Exception:
+            pass
+        try:
             _parse_dyn_relocs(img, data)
         except Exception:
             pass
@@ -219,7 +224,33 @@ def _v2o(img, v):
     return None
 
 
-def _parse_dyn_relocs(img, data):
+def _sleb128(data: bytes, pos: int) -> tuple[int, int]:
+    res = 0
+    shift = 0
+    while pos < len(data):
+        b = data[pos]; pos += 1
+        res |= (b & 0x7F) << shift
+        shift += 7
+        if not (b & 0x80):
+            if b & 0x40:
+                res -= (1 << shift)
+            return res, pos
+    return res, pos
+
+
+def _uleb128(data: bytes, pos: int) -> tuple[int, int]:
+    res = 0
+    shift = 0
+    while pos < len(data):
+        b = data[pos]; pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+    return res, pos
+
+
+def _read_pt_dynamic_tags(data: bytes) -> dict:
     e_phoff, = struct.unpack_from("<Q", data, 32)
     e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
     dyn_off = dyn_sz = None
@@ -228,22 +259,134 @@ def _parse_dyn_relocs(img, data):
         if o + 56 > len(data):
             break
         p_type, = struct.unpack_from("<I", data, o)
-        if p_type == 2:  # PT_DYNAMIC
+        if p_type == 2:
             p_offset, = struct.unpack_from("<Q", data, o + 8)
             p_filesz, = struct.unpack_from("<Q", data, o + 32)
             dyn_off, dyn_sz = p_offset, p_filesz
             break
     if dyn_off is None:
-        return
+        return {}
     tags = {}
     for k in range(dyn_sz // 16):
+        if dyn_off + (k + 1) * 16 > len(data):
+            break
         tag, val = struct.unpack_from("<qQ", data, dyn_off + k * 16)
         if tag == 0:
             break
         tags[tag] = val
+    return tags
+
+
+def _parse_dynsyms_from_dynamic(img, data):
+    """Fallback-Parser fuer gestrippte ELFs (`e_shoff == 0`): liest .dynsym direkt aus PT_DYNAMIC."""
+    tags = _read_pt_dynamic_tags(data)
+    symtab = tags.get(6)
+    strtab = tags.get(5)
+    strsz = int(tags.get(10, 0) or 0)
+    syment = int(tags.get(11, 24) or 24)
+    if not symtab or not strtab or syment < 24:
+        return
+    sym_off = _v2o(img, symtab)
+    str_off = _v2o(img, strtab)
+    if sym_off is None or str_off is None:
+        return
+    sym_count = 0
+    if 4 in tags:  # DT_HASH -> nchain @ +4
+        ho = _v2o(img, tags[4])
+        if ho is not None and ho + 8 <= len(data):
+            sym_count = struct.unpack_from("<II", data, ho)[1]
+    if not sym_count and 0x6ffffef5 in tags:  # DT_GNU_HASH
+        go = _v2o(img, tags[0x6ffffef5])
+        if go is not None and go + 16 <= len(data):
+            nbuckets, symoffset, bloom_sz, _ = struct.unpack_from("<IIII", data, go)
+            buckets_off = go + 16 + bloom_sz * 8
+            max_sym = symoffset
+            for b in range(nbuckets):
+                if buckets_off + (b + 1) * 4 <= len(data):
+                    bv = struct.unpack_from("<I", data, buckets_off + b * 4)[0]
+                    if bv > max_sym:
+                        max_sym = bv
+            if max_sym >= symoffset:
+                chain_off = buckets_off + nbuckets * 4 + (max_sym - symoffset) * 4
+                idx = max_sym
+                while chain_off + 4 <= len(data) and idx < 100_000:
+                    hv = struct.unpack_from("<I", data, chain_off)[0]
+                    idx += 1
+                    chain_off += 4
+                    if hv & 1:
+                        break
+                sym_count = idx
+    if not sym_count and str_off > sym_off:
+        sym_count = min(65536, (str_off - sym_off) // syment)
+    str_tab = data[str_off:str_off + strsz] if strsz > 0 else data[str_off:]
+    for i in range(max(0, sym_count)):
+        off = sym_off + i * syment
+        if off + 24 > len(data):
+            break
+        st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", data, off)
+        if st_name < len(str_tab):
+            end = str_tab.find(b"\x00", st_name)
+            nm = str_tab[st_name:end].decode("utf-8", "replace") if end >= 0 else ""
+            if nm:
+                img.dynsyms[nm] = Symbol(name=nm, value=st_value, size=st_size, info=st_info, shndx=st_shndx)
+
+
+def _decode_aps2_relocs(img, data, ro, sz, in_load, symval):
+    if sz < 4 or ro + 4 > len(data) or data[ro:ro + 4] != b"APS2":
+        return
+    pos = ro + 4
+    end = min(len(data), ro + sz)
+    nrelocs, pos = _uleb128(data, pos)
+    r_offset, pos = _sleb128(data, pos)
+    r_info = 0
+    r_addend = 0
+    done = 0
+    while done < nrelocs and pos < end:
+        cnt, pos = _uleb128(data, pos)
+        flags, pos = _uleb128(data, pos)
+        g_off_delta = 0
+        if not (flags & 1):  # grouped by offset -> delta once
+            g_off_delta, pos = _sleb128(data, pos)
+        if not (flags & 2):
+            r_info, pos = _sleb128(data, pos)
+        if not (flags & 4):
+            pass
+        for _ in range(cnt):
+            if pos >= end and done >= nrelocs:
+                break
+            if flags & 1:
+                d_off, pos = _sleb128(data, pos)
+                r_offset += d_off
+            else:
+                r_offset += g_off_delta
+            if flags & 2:
+                r_info, pos = _sleb128(data, pos)
+            if flags & 4:
+                d_add, pos = _sleb128(data, pos)
+                r_addend += d_add
+            rtype = r_info & 0xffffffff
+            rsym = (r_info >> 32) & 0xffffffff
+            tgt = None
+            if rtype == 1027:
+                tgt = r_addend
+            elif rtype in (257, 1025, 1026):
+                sv = symval(rsym)
+                if sv:
+                    tgt = sv + (r_addend if rtype == 257 else 0)
+            if tgt is not None and in_load(tgt):
+                img.relocs.append((r_offset, tgt, "reloc"))
+            done += 1
+
+
+def _parse_dyn_relocs(img, data):
+    tags = _read_pt_dynamic_tags(data)
+    if not tags:
+        return
     rela, relasz = tags.get(7), tags.get(8, 0)
     jmprel, pltrelsz = tags.get(23), tags.get(2, 0)
-    relr, relrsz = tags.get(0x23), tags.get(0x24, 0)
+    relr, relrsz = tags.get(0x23) or tags.get(0x6fffe000), tags.get(0x24) or tags.get(0x6fffe001, 0)
+    and_rel, and_relsz = tags.get(0x6000000f), tags.get(0x60000010, 0)
+    and_rela, and_relasz = tags.get(0x60000011), tags.get(0x60000012, 0)
     symtab, syment = tags.get(6), tags.get(11, 24)
     ranges = [(sg.vaddr, sg.vaddr + max(sg.memsz, sg.filesz)) for sg in img.segments]
 
@@ -283,6 +426,11 @@ def _parse_dyn_relocs(img, data):
         add_rela(rela, relasz)
     if jmprel:
         add_rela(jmprel, pltrelsz)
+    for areg, asz in ((and_rela, and_relasz), (and_rel, and_relsz)):
+        if areg and asz:
+            aro = _v2o(img, areg)
+            if aro is not None:
+                _decode_aps2_relocs(img, data, aro, asz, in_load, symval)
     # RELR (gepackte relative Relokationen) — vorsorglich, falls ein Build es nutzt
     if relr and relrsz:
         ro = _v2o(img, relr)

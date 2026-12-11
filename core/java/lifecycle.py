@@ -42,6 +42,24 @@ def _is_fatal_vm_exc(exc, include_budget=False):
     return False
 
 
+def _is_outer_budget_fatal(vm, exc) -> bool:
+    if _is_fatal_vm_exc(exc, include_budget=False):
+        return True
+    if not getattr(vm, "_strict_max_steps", False):
+        return False
+    from core.java.dalvik import DalvikUnknownOpcode, VmBudgetExceeded
+    if isinstance(exc, DalvikUnknownOpcode):
+        return True
+    if isinstance(exc, VmBudgetExceeded):
+        msg = str(exc)
+        if "WallBudget" in msg or "StackOverflow" in msg:
+            return True
+        ms = getattr(vm, "max_steps", None)
+        if ms and int(getattr(vm, "steps", 0) or 0) >= int(ms):
+            return True
+    return False
+
+
 class LifecycleRunner:
     # (Methode, Signatur, Anzahl Stub-Argumente nach `this`)
     SEQ_APPLICATION = [
@@ -184,8 +202,12 @@ class LifecycleRunner:
                             if callable(bind_menu):
                                 bind_menu(this)
             except Exception as e:                       # noqa
-                if _is_fatal_vm_exc(e):
+                if _is_outer_budget_fatal(self.vm, e):
                     raise
+                devs = getattr(self.vm, "deviations", None)
+                if devs is not None and callable(getattr(devs, "record", None)):
+                    devs.record("lifecycle_exception", f"{descriptor}->{name}{sig}", repr(e),
+                                step=int(getattr(self.vm, "steps", 0) or 0))
                 phase["errors"].append({"m": name, "sig": sig, "err": repr(e)})
         if role == "activity" and self.stubs is not None and not (
             getattr(self.stubs, "_activity_finished", False) or bool(this.fields.get("_finishing"))
@@ -205,19 +227,27 @@ class LifecycleRunner:
         from core.java.dalvik import VmBudgetExceeded
         old_b = getattr(self.vm, "step_budget", None) if self.vm is not None else None
         cur_s = int(getattr(self.vm, "steps", 0) or 0) if self.vm is not None else 0
+        strict_budget = bool(getattr(self.vm, "_strict_max_steps", False)) if self.vm is not None else False
+        max_steps = getattr(self.vm, "max_steps", None) if self.vm is not None else None
         self._in_recompose_sync = True
         try:
             if isinstance(old_b, int) and old_b > 0:
-                self.vm.step_budget = max(old_b, cur_s + 900_000)
+                new_b = max(old_b, cur_s + 900_000)
+                if strict_budget and isinstance(max_steps, int) and max_steps > 0:
+                    new_b = min(old_b, max_steps)
+                self.vm.step_budget = new_b
             try:
                 rc_dirty()
             except VmBudgetExceeded:
-                if not (tree.root is not None and tree.root.children):
+                if strict_budget or not (tree.root is not None and tree.root.children):
                     raise
         finally:
             if isinstance(old_b, int) and old_b > 0 and self.vm is not None:
                 rem = max(0, old_b - cur_s)
-                self.vm.step_budget = max(old_b, int(getattr(self.vm, "steps", 0) or 0) + min(rem, 100_000))
+                restored = max(old_b, int(getattr(self.vm, "steps", 0) or 0) + min(rem, 100_000))
+                if strict_budget and isinstance(max_steps, int) and max_steps > 0:
+                    restored = min(old_b, max_steps)
+                self.vm.step_budget = restored
             self._in_recompose_sync = False
 
     _ACT_CB = {
@@ -254,26 +284,42 @@ class LifecycleRunner:
         except Exception:
             md = None
         if md is None:
-            for _hk in list(getattr(self.vm, "_method_hooks", ()) or ()):
-                try:
-                    ok_h, _ = _hk(cls, cls, name, sig, list(args), False, self.vm)
-                    if ok_h:
-                        return
-                except Exception as _eh:
-                    if _is_fatal_vm_exc(_eh):
-                        raise
+            _gated = bool(getattr(self.vm, "hook_gate_enabled", False))
+            _apk_decl = None
+            _run_hooks = True
+            if _gated and hasattr(self.vm, "_find_apk_abstract_declarer"):
+                _apk_decl = self.vm._find_apk_abstract_declarer(cls, cls, name, sig, recv=obj)
+                if _apk_decl is not None:
+                    _run_hooks = bool(
+                        getattr(self.vm, "_allowed_hook_prefixes", ()) and self.vm._is_pkg_hook_allowed(_apk_decl)
+                    )
+            if _run_hooks:
+                for _hk in list(getattr(self.vm, "_method_hooks", ()) or ()):
+                    try:
+                        ok_h, _ = _hk(cls, cls, name, sig, list(args), False, self.vm)
+                        if ok_h:
+                            if _gated and _apk_decl is not None and hasattr(self.vm, "_record_allowed_hook_intercept"):
+                                self.vm._record_allowed_hook_intercept(_apk_decl, name, sig)
+                            return
+                    except Exception as _eh:
+                        if _is_outer_budget_fatal(self.vm, _eh):
+                            raise
             if cls == "Landroid/os/Handler$MessageDispatchRunnable;" and self.stubs is not None:
                 try:
                     self.stubs.resolve(cls, name, sig, list(args), False, allow_default=False)
                 except Exception as _es:
-                    if _is_fatal_vm_exc(_es):
+                    if _is_outer_budget_fatal(self.vm, _es):
                         raise
             return
         try:
             self.vm._run_mdef(md, list(args))
         except Exception as _ei:
-            if _is_fatal_vm_exc(_ei):
+            if _is_outer_budget_fatal(self.vm, _ei):
                 raise
+            devs = getattr(self.vm, "deviations", None)
+            if devs is not None and callable(getattr(devs, "record", None)):
+                devs.record("lifecycle_exception", f"{cls}->{name}{sig}", repr(_ei),
+                            step=int(getattr(self.vm, "steps", 0) or 0))
 
     def _extra_args(self, name, extra):
         """Zusatzargumente einer Lifecycle-Methode: echter Context fuer attachBaseContext,
@@ -320,45 +366,80 @@ class LifecycleRunner:
         """Fuehrt geplante Handler/View/UI-Runnables aus pending_runnables deterministisch aus."""
         if self.stubs is None:
             return
+        self.stubs._choreo_frames_in_drain = 0
         fl = getattr(self.stubs, "_flush_fragment_transactions", None)
         if callable(fl):
             fl()
         q = getattr(self.stubs, "pending_runnables", None)
-        if not q:
-            return
         count = 0
-        deferred = []
-        try:
+        if q:
+            jumps = 0
             while q and count < max_items:
-                r = q.pop(0)
-                if not isinstance(r, JObject):
+                deferred = []
+                ran_in_pass = 0
+                try:
+                    while q and count < max_items:
+                        r = q.pop(0)
+                        if not isinstance(r, JObject):
+                            continue
+                        if r.fields.get("_defer_until_activity") and getattr(self.stubs, "_current_activity", None) is None:
+                            deferred.append(r)
+                            continue
+                        if r.cls == "Landroid/os/Handler$MessageDispatchRunnable;":
+                            orig_d = int(r.fields.get("_orig_delay_ms", 0) or 0)
+                            due_ms = int(r.fields.get("_due_ms", 0) or 0)
+                            clock_ms = int(getattr(self.stubs, "_clock_ms", 0) or 0)
+                            if orig_d >= 1000 and clock_ms < due_ms:
+                                deferred.append(r)
+                                continue
+                        count += 1
+                        ran_in_pass += 1
+                        if r.fields.get("_bg_thread") and self.vm is not None:
+                            old_budget = self.vm.step_budget
+                            rem_b = (old_budget - self.vm.steps) if old_budget is not None else 100_000
+                            bg_cap = 100_000 if (old_budget is None or rem_b > 1_200_000) else 25_000
+                            cap = self.vm.steps + bg_cap
+                            self.vm.step_budget = min(old_budget, cap) if old_budget is not None else cap
+                            try:
+                                self._invoke_on(r, "run", "()V", [r])
+                            finally:
+                                self.vm.step_budget = old_budget
+                        else:
+                            self._invoke_on(r, "run", "()V", [r])
+                finally:
+                    if deferred:
+                        q[0:0] = deferred
+                if ran_in_pass > 0:
                     continue
-                if r.fields.get("_defer_until_activity") and getattr(self.stubs, "_current_activity", None) is None:
-                    deferred.append(r)
+                _vt_now = getattr(self.stubs, "view_tree", None)
+                _vis_cnt = len(list(_vt_now.visible_nodes())) if (_vt_now is not None and _vt_now.root is not None) else 0
+                if (
+                    jumps >= 2
+                    or _vis_cnt > 12
+                    or getattr(self.stubs, "_current_activity", None) is None
+                    or getattr(self.stubs, "_pending_nav_target", None)
+                    or getattr(self.stubs, "_activity_finished", False)
+                ):
+                    break
+                cur_clock = int(getattr(self.stubs, "_clock_ms", 0) or 0)
+                next_due = None
+                for dr in deferred:
+                    if isinstance(dr, JObject) and dr.cls == "Landroid/os/Handler$MessageDispatchRunnable;":
+                        if dr.fields.get("_defer_until_activity") and getattr(self.stubs, "_current_activity", None) is None:
+                            continue
+                        d_ms = int(dr.fields.get("_due_ms", 0) or 0)
+                        if d_ms > cur_clock and (next_due is None or d_ms < next_due):
+                            next_due = d_ms
+                if next_due is not None and 0 < (next_due - cur_clock) <= 3500:
+                    self.stubs._clock_ms = next_due
+                    jumps += 1
                     continue
-                if r.cls == "Landroid/os/Handler$MessageDispatchRunnable;":
-                    orig_d = int(r.fields.get("_orig_delay_ms", 0) or 0)
-                    due_ms = int(r.fields.get("_due_ms", 0) or 0)
-                    clock_ms = int(getattr(self.stubs, "_clock_ms", 0) or 0)
-                    if orig_d >= 1000 and clock_ms < due_ms:
-                        deferred.append(r)
-                        continue
-                count += 1
-                if r.fields.get("_bg_thread") and self.vm is not None:
-                    old_budget = self.vm.step_budget
-                    cap = self.vm.steps + 50_000
-                    self.vm.step_budget = min(old_budget, cap) if old_budget is not None else cap
-                    try:
-                        self._invoke_on(r, "run", "()V", [r])
-                    finally:
-                        self.vm.step_budget = old_budget
-                else:
-                    self._invoke_on(r, "run", "()V", [r])
-        finally:
-            if deferred:
-                q[0:0] = deferred
-        if count > 0:
-            self._recompose_if_needed()
+                break
+            if count > 0:
+                self._recompose_if_needed()
+        pt = getattr(self.stubs, "_perform_view_traversals", None)
+        if callable(pt):
+            pt(self.vm)
 
     def _maybe_finish_empty_onboarding(self):
         """Wenn ein Splash-Uebergang auf einem leeren ViewPager2-Onboarding mit done/skip-onClick
@@ -447,14 +528,38 @@ class LifecycleRunner:
     def _deliver_pending_result(self, result_code, result_data):
         if self.stubs is None or self.vm is None:
             return False
+        delivered = False
         cb = getattr(self.stubs, "_pending_act_result_cb", None)
         self.stubs._pending_act_result_cb = None
-        if isinstance(cb, JObject):
+        if isinstance(cb, tuple) and len(cb) == 2 and isinstance(cb[0], JObject):
+            cb_obj, contract = cb
+            parsed = None
+            if isinstance(contract, JObject):
+                md_pr = self.vm._resolve_method(contract.cls, contract.cls, "parseResult", "(ILandroid/content/Intent;)Ljava/lang/Object;")
+                if md_pr is not None:
+                    parsed = self.vm._run_mdef(md_pr, [contract, int(result_code or 0), result_data])
+            if parsed is None:
+                parsed = JObject("Landroidx/activity/result/ActivityResult;",
+                                 {"mResultCode": int(result_code or 0), "mData": result_data})
+            self._invoke_on(cb_obj, "onActivityResult", "(Ljava/lang/Object;)V", [cb_obj, parsed])
+            delivered = True
+        elif isinstance(cb, JObject):
             ar = JObject("Landroidx/activity/result/ActivityResult;",
                          {"mResultCode": int(result_code or 0), "mData": result_data})
             self._invoke_on(cb, "onActivityResult", "(Ljava/lang/Object;)V", [cb, ar])
-            return True
-        return False
+            delivered = True
+        req_stack = getattr(self.stubs, "_pending_act_req_stack", None)
+        if isinstance(req_stack, list) and req_stack:
+            caller_act, req_code = req_stack.pop()
+            if isinstance(caller_act, JObject):
+                self._invoke_on(
+                    caller_act,
+                    "onActivityResult",
+                    "(IILandroid/content/Intent;)V",
+                    [caller_act, int(req_code), int(result_code or 0), result_data],
+                )
+                delivered = True
+        return delivered
 
     def _cancel_activity_coroutines(self, act):
         if not isinstance(act, JObject) or self.stubs is None:
@@ -619,22 +724,14 @@ class LifecycleRunner:
         providers = getattr(man, "providers", None) or []
         if not providers:
             return
-        _init_markers = (
-            "InitProvider",
-            "InitializationProvider",
-            "firebaseinitprovider",
-            "androidx-startup",
-            "ProcessLifecycleOwner",
-            "WorkManagerInitializer",
-        )
         cands = []
         for prv in providers:
             if not isinstance(prv, dict) or prv.get("enabled") is False:
                 continue
             pcls = str(prv.get("cls") or "")
-            auth = str(prv.get("authorities") or "")
-            if any(mk in pcls or mk in auth for mk in _init_markers):
-                cands.append(prv)
+            if not pcls or "FileProvider" in pcls:
+                continue
+            cands.append(prv)
         if not cands:
             return
         cands.sort(key=lambda d: int(d.get("init_order", 0) or 0), reverse=True)
@@ -671,7 +768,11 @@ class LifecycleRunner:
                 else:
                     self.stubs.resolve("Landroid/content/ContentProvider;", "attachInfo", "(Landroid/content/Context;Landroid/content/pm/ProviderInfo;)V", [prv_obj, app_obj, pinfo], False)
             except Exception as _ep:
-                if _is_fatal_vm_exc(_ep):
+                strict_outer = bool(getattr(self.vm, "_strict_max_steps", False)) and (
+                    (old_budget is not None and int(getattr(self.vm, "steps", 0) or 0) >= old_budget)
+                    or (getattr(self.vm, "max_steps", None) and int(getattr(self.vm, "steps", 0) or 0) >= int(self.vm.max_steps))
+                )
+                if _is_fatal_vm_exc(_ep, include_budget=strict_outer):
                     raise
             finally:
                 self.vm.step_budget = old_budget
@@ -767,16 +868,6 @@ class LifecycleRunner:
         if not application and not launcher:
             report["phases"].append({"class": None, "role": "none", "called": [], "skipped": [],
                                      "errors": [{"m": "*", "sig": "*", "err": "kein Einstieg im Manifest"}]})
-        # Flutter/React-Native-In-Phone-UI direkt einhaengen (statt leerer Surface-Huelle / RUNTIME-GRENZE)
-        try:
-            rt_root = studio_root or getattr(self.provider, "root", None) or ""
-            vtree = getattr(self.stubs, "view_tree", None) if self.stubs is not None else None
-            if rt_root and vtree is not None:
-                from core.java.app_runtime import mount_inphone_runtime_if_needed
-                mount_inphone_runtime_if_needed(vtree, rt_root, stubs=self.stubs)
-        except Exception as _ehw:
-            if _is_fatal_vm_exc(_ehw):
-                raise
         vtree = getattr(self.stubs, "view_tree", None) if self.stubs is not None else None
         if vtree is not None and hasattr(vtree, "ensure_layout"):
             try:

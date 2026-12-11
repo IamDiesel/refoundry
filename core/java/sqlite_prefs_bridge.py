@@ -16,6 +16,7 @@ _CURSOR_CLASSES = (
     "Landroid/database/Cursor;",
     "Landroid/database/sqlite/SQLiteCursor;",
     "Landroid/database/AbstractCursor;",
+    "Landroid/database/AbstractWindowedCursor;",
     "Landroid/database/MatrixCursor;",
 )
 
@@ -121,6 +122,9 @@ def _get_conn(stubs: Any, db_name: str) -> sqlite3.Connection:
         return conns[key]
     target = _db_disk_path(stubs, key)
     conn = sqlite3.connect(target, check_same_thread=False)
+    bt = getattr(stubs, "_boundary_trace", None)
+    if bt is not None:
+        conn.set_trace_callback(lambda stmt: bt.record_sql("sqlite", stmt))
     conns[key] = conn
     stubs.__dict__.setdefault("_sqlite_db_paths", {})[key] = target
     stubs.__dict__.setdefault("_sqlite_tx_depth", {})[key] = []
@@ -571,7 +575,15 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         R(c_cls, "isBeforeFirst", "()Z", lambda a: 1 if (not a or not isinstance(a[0], JObject) or int(a[0].fields.get("_pos", -1)) < 0) else 0)
         R(c_cls, "isAfterLast", "()Z", lambda a: 1 if (not a or not isinstance(a[0], JObject) or int(a[0].fields.get("_pos", -1)) >= len(a[0].fields.get("_rows") or ())) else 0)
         R(c_cls, "getColumnIndex", "(Ljava/lang/String;)I", _cur_col_idx)
-        R(c_cls, "getColumnIndexOrThrow", "(Ljava/lang/String;)I", _cur_col_idx)
+        def _cur_col_idx_or_throw(a):
+            idx = _cur_col_idx(a)
+            if idx < 0:
+                from core.java.dalvik import DalvikException
+                col = _s(a[1]) if a and len(a) > 1 else "?"
+                msg = f"column '{col}' does not exist"
+                raise DalvikException(msg, payload=JObject("Ljava/lang/IllegalArgumentException;", {"detailMessage": JString(msg)}))
+            return idx
+        R(c_cls, "getColumnIndexOrThrow", "(Ljava/lang/String;)I", _cur_col_idx_or_throw)
         R(c_cls, "getColumnName", "(I)Ljava/lang/String;",
           lambda a: JString((a[0].fields.get("_cols") or [])[int(a[1])]) if a and len(a) > 1 and isinstance(a[0], JObject) and 0 <= int(a[1]) < len(a[0].fields.get("_cols") or ()) else JString(""))
         R(c_cls, "getColumnNames", "()[Ljava/lang/String;",
@@ -598,6 +610,12 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
       lambda a: a[0].fields.setdefault("_rows", []).append(tuple(_sql_params(a[1]))) if a and len(a) > 1 and isinstance(a[0], JObject) else None)
 
     # ---- SQLiteDatabase & SupportSQLiteDatabase ---------------------------
+    def _trace_sql(op: str, sql: str, params: Any = ()) -> None:
+        rec = getattr(stubs, "_boundary_trace", None)
+        if rec is not None and callable(getattr(rec, "record_sql", None)):
+            btypes = [type(p).__name__ for p in (params or ())]
+            rec.record_sql(op, sql, btypes)
+
     def _db_conn(db_obj: Any) -> tuple[str, sqlite3.Connection]:
         key = db_obj.fields.get("_db_key", ":memory:") if isinstance(db_obj, JObject) else ":memory:"
         return key, _get_conn(stubs, key)
@@ -609,6 +627,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         sql = _sanitize_sql(_s(a[1]) or "")
         params = _sql_params(a[2]) if len(a) > 2 else []
         if sql.strip():
+            _trace_sql("execSQL", sql, params)
             try:
                 conn.execute(sql, params)
                 _auto_commit_if_idle(stubs, key, conn)
@@ -628,6 +647,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         sql = _sanitize_sql(sql)
         if not sql.strip():
             return _make_cursor([], [])
+        _trace_sql("query", sql, params)
         try:
             cur = conn.execute(sql, params)
             cols = [d[0] for d in (cur.description or ())]
@@ -672,6 +692,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         if lim:
             parts.append(f"LIMIT {lim}")
         sql = " ".join(parts)
+        _trace_sql("query", sql, sel_args)
         try:
             cur = conn.execute(sql, sel_args)
             cnames = [d[0] for d in (cur.description or ())]
@@ -702,6 +723,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
             sql = f"{verb} INTO {table} ({cols_s}) VALUES ({ph_s})"
             vals = [cv[k] for k in keys]
         try:
+            _trace_sql("replace" if replace else "insert", sql, vals)
             cur = conn.execute(sql, vals)
             _auto_commit_if_idle(stubs, key, conn)
             return int(cur.lastrowid or 0)
@@ -754,6 +776,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         sets = ", ".join(f"{k}=?" for k in keys)
         sql = f"UPDATE {table} SET {sets}" + (f" WHERE {where}" if where else "")
         try:
+            _trace_sql("update", sql, [cv[k] for k in keys] + wargs)
             cur = conn.execute(sql, [cv[k] for k in keys] + wargs)
             _auto_commit_if_idle(stubs, key, conn)
             return int(cur.rowcount or 0)
@@ -770,6 +793,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         wargs = _sql_params(a[3]) if len(a) > 3 else []
         sql = f"DELETE FROM {table}" + (f" WHERE {where}" if where else "")
         try:
+            _trace_sql("delete", sql, wargs)
             cur = conn.execute(sql, wargs)
             _auto_commit_if_idle(stubs, key, conn)
             return int(cur.rowcount or 0)
@@ -848,6 +872,12 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         R(db_cls, "execSQL", "(Ljava/lang/String;[Ljava/lang/Object;)V", _exec_sql)
         R(db_cls, "rawQuery", "(Ljava/lang/String;[Ljava/lang/String;)Landroid/database/Cursor;", _raw_query)
         R(db_cls, "rawQuery", "(Ljava/lang/String;[Ljava/lang/String;Landroid/os/CancellationSignal;)Landroid/database/Cursor;", _raw_query)
+        R(db_cls, "rawQueryWithFactory",
+          "(Landroid/database/sqlite/SQLiteDatabase$CursorFactory;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+          lambda a: _raw_query([a[0], a[2], a[3]] if len(a) > 3 else []))
+        R(db_cls, "rawQueryWithFactory",
+          "(Landroid/database/sqlite/SQLiteDatabase$CursorFactory;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Landroid/os/CancellationSignal;)Landroid/database/Cursor;",
+          lambda a: _raw_query([a[0], a[2], a[3]] if len(a) > 3 else []))
         R(db_cls, "query", "(Ljava/lang/String;)Landroid/database/Cursor;", _raw_query)
         R(db_cls, "query", "(Ljava/lang/String;[Ljava/lang/Object;)Landroid/database/Cursor;", _raw_query)
         R(db_cls, "query", "(Landroidx/sqlite/db/SupportSQLiteQuery;)Landroid/database/Cursor;", _raw_query)
@@ -877,6 +907,19 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         R(db_cls, "getVersion", "()I", _db_get_version)
         R(db_cls, "setVersion", "(I)V", _db_set_version)
         R(db_cls, "isOpen", "()Z", lambda a: 0 if (a and isinstance(a[0], JObject) and a[0].fields.get("_closed")) else 1)
+        R(db_cls, "isReadOnly", "()Z", lambda a: 0)
+        R(db_cls, "isDbLockedByCurrentThread", "()Z", lambda a: 1 if _db_in_tx(a) else 0)
+        R(db_cls, "enableWriteAheadLogging", "()Z", lambda a: (a[0].fields.__setitem__("_wal", True) if a and isinstance(a[0], JObject) else None, 1)[1])
+        R(db_cls, "disableWriteAheadLogging", "()V", lambda a: (a[0].fields.__setitem__("_wal", False) if a and isinstance(a[0], JObject) else None, None)[1])
+        R(db_cls, "isWriteAheadLoggingEnabled", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_wal")) else 0)
+        R(db_cls, "setForeignKeyConstraintsEnabled", "(Z)V",
+          lambda a: (_exec_sql([a[0], JString(f"PRAGMA foreign_keys={'ON' if (len(a) > 1 and a[1]) else 'OFF'}")]) if a else None, None)[1])
+        R(db_cls, "needUpgrade", "(I)Z", lambda a: 1 if (a and len(a) > 1 and int(a[1]) > _db_get_version([a[0]])) else 0)
+        R(db_cls, "yieldIfContendedSafely", "()Z", lambda a: 0)
+        R(db_cls, "yieldIfContendedSafely", "(J)Z", lambda a: 0)
+        R(db_cls, "getMaximumSize", "()J", lambda a: 1 << 30)
+        R(db_cls, "setMaxSqlCacheSize", "(I)V",
+          lambda a: a[0].fields.__setitem__("_max_sql_cache", int(a[1] if len(a) > 1 else 10)) if a and isinstance(a[0], JObject) else None)
         R(db_cls, "close", "()V", lambda a: (a[0].fields.__setitem__("_closed", True), None)[1] if a and isinstance(a[0], JObject) else None)
         R(db_cls, "getPath", "()Ljava/lang/String;", lambda a: JString(a[0].fields.get("_db_key", ":memory:")) if a and isinstance(a[0], JObject) else JString(":memory:"))
 
@@ -891,6 +934,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         max_idx = max(binds.keys(), default=0)
         params = [binds.get(i) for i in range(1, max_idx + 1)] if max_idx else []
         san_sql = _sanitize_sql(sql)
+        _trace_sql(f"stmt_{mode}", san_sql, params)
         try:
             cur = conn.execute(san_sql, params)
         except sqlite3.Error as _sqe:
@@ -1018,6 +1062,9 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
     R("Landroid/database/sqlite/SQLiteOpenHelper;", "getDatabaseName", "()Ljava/lang/String;",
       lambda a: JString(a[0].fields.get("_db_name", "")) if a and isinstance(a[0], JObject) else JString(""))
     R("Landroid/database/sqlite/SQLiteOpenHelper;", "setWriteAheadLoggingEnabled", "(Z)V", lambda a: None)
+    R("Landroid/database/sqlite/SQLiteOpenHelper;", "onOpen", "(Landroid/database/sqlite/SQLiteDatabase;)V", lambda a: None)
+    R("Landroid/database/sqlite/SQLiteOpenHelper;", "onConfigure", "(Landroid/database/sqlite/SQLiteDatabase;)V", lambda a: None)
+    R("Landroid/database/sqlite/SQLiteOpenHelper;", "onDowngrade", "(Landroid/database/sqlite/SQLiteDatabase;II)V", lambda a: None)
     R("Landroid/database/sqlite/SQLiteOpenHelper;", "close", "()V", lambda a: None)
 
     def _room_builder(a, in_mem=False):
@@ -1112,6 +1159,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         key, conn = _kmp_conn_pair(a[0])
         sql = _sanitize_sql(_s(a[1]) or "")
         if sql.strip():
+            _trace_sql("execSQL", sql, ())
             try:
                 conn.execute(sql)
                 _auto_commit_if_idle(stubs, key, conn)
@@ -1156,6 +1204,7 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         max_k = max([n_q] + [int(k) for k in binds.keys()]) if binds else n_q
         params = [binds.get(i) for i in range(1, max_k + 1)]
         key, conn = _kmp_conn_pair(stmt)
+        _trace_sql("stmtStep", sql, params)
         try:
             cur = conn.execute(sql, params)
             if cur.description is not None:
@@ -1393,6 +1442,32 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
                 except Exception:
                     pass
             return None
+        if isinstance(contract, JObject) and vm_cur is not None and hasattr(vm_cur, "invoke_virtual"):
+            launch_intent = None
+            try:
+                md_ci = vm_cur._resolve_method(contract.cls, contract.cls, "createIntent", "(Landroid/content/Context;Ljava/lang/Object;)Landroid/content/Intent;")
+                if md_ci is not None:
+                    owner = launcher.fields.get("_owner") or getattr(stubs, "_current_activity", None)
+                    launch_intent = vm_cur._run_mdef(md_ci, [contract, owner, inp])
+            except Exception:
+                launch_intent = None
+            if isinstance(launch_intent, JObject):
+                tgt = getattr(stubs, "_extract_intent_target", lambda x: None)(launch_intent) if hasattr(stubs, "_extract_intent_target") else launch_intent.fields.get("_target")
+                if tgt and vm_cur.class_provider is not None and vm_cur.class_provider.get_class(tgt):
+                    if isinstance(cb, JObject):
+                        stubs._pending_act_result_cb = (cb, contract)
+                    sa_fn = stubs._stubs.get(("Landroid/app/Activity;", "startActivity", "(Landroid/content/Intent;)V")) or stubs._by_name.get(("startActivity", "(Landroid/content/Intent;)V"))
+                    if callable(sa_fn):
+                        sa_fn((getattr(stubs, "_current_activity", None) or launcher.fields.get("_owner"), launch_intent))
+                    return None
+            md_pr = vm_cur._resolve_method(contract.cls, contract.cls, "parseResult", "(ILandroid/content/Intent;)Ljava/lang/Object;")
+            if md_pr is not None and isinstance(cb, JObject):
+                parsed = vm_cur._run_mdef(md_pr, [contract, -1, launch_intent or (inp if isinstance(inp, JObject) and "Intent" in (inp.cls or "") else None)])
+                try:
+                    vm_cur.invoke_virtual(cb, "onActivityResult", "(Ljava/lang/Object;)V", (cb, parsed))
+                except Exception:
+                    pass
+                return None
         if isinstance(inp, JObject) and "Intent" in (inp.cls or ""):
             if isinstance(cb, JObject):
                 stubs._pending_act_result_cb = cb
@@ -1450,20 +1525,9 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
                         return True
         return False
 
-    def _xor_stream(key_bytes: bytes, iv: bytes, data: bytes) -> bytes:
-        if not data:
-            return b""
-        out = bytearray(len(data))
-        ctr = 0
-        pos = 0
-        while pos < len(data):
-            blk = hashlib.sha256(key_bytes + iv + ctr.to_bytes(4, "big")).digest()
-            take = min(len(blk), len(data) - pos)
-            for i in range(take):
-                out[pos + i] = data[pos + i] ^ blk[i]
-            pos += take
-            ctr += 1
-        return bytes(out)
+    def _raise_jca(exc_msg: str) -> None:
+        from core.java.dalvik import DalvikException
+        raise DalvikException(exc_msg)
 
     KS = "Ljava/security/KeyStore;"
     R(KS, "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;",
@@ -1517,28 +1581,106 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
       lambda a: JObject(KG, {"_alg": _s(a[0]) if a else "AES"}))
     R(KG, "init", "(Ljava/security/spec/AlgorithmParameterSpec;)V",
       lambda a: a[0].fields.update({"_alias": a[1].fields.get("_alias", "default")}) if a and len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JObject) else None)
+    R(KG, "init", "(I)V",
+      lambda a: a[0].fields.__setitem__("_key_size", int(a[1] or 256)) if a and len(a) > 1 and isinstance(a[0], JObject) else None)
+    R(KG, "init", "(ILjava/security/SecureRandom;)V",
+      lambda a: a[0].fields.__setitem__("_key_size", int(a[1] or 256)) if a and len(a) > 1 and isinstance(a[0], JObject) else None)
 
     def _kg_generate(a):
-        alias = (a[0].fields.get("_alias") if a and isinstance(a[0], JObject) else None) or "default"
-        sk = JObject("Ljavax/crypto/SecretKey;", {"_alias": alias, "_key_bytes": _ks_key_bytes(alias)})
+        f = a[0].fields if a and isinstance(a[0], JObject) else {}
+        alias = f.get("_alias") or "default"
+        raw = _ks_key_bytes(alias)
+        ksz = f.get("_key_size")
+        if ksz is not None:
+            nbytes = max(16, min(64, int(ksz) // 8))
+            raw = (raw * ((nbytes // max(1, len(raw))) + 1))[:nbytes]
+        sk = JObject("Ljavax/crypto/SecretKey;", {"_alias": alias, "_key_bytes": raw})
         ks_store[alias] = sk
         return sk
 
     R(KG, "generateKey", "()Ljavax/crypto/SecretKey;", _kg_generate)
 
     GCM = "Ljavax/crypto/spec/GCMParameterSpec;"
-    R(GCM, "<init>", "(I[B)V",
-      lambda a: a[0].fields.update({"_tlen": int(a[1]), "_iv": _to_py(a[2]) if len(a) > 2 else b""}) if a and isinstance(a[0], JObject) else None)
+
+    def _gcm_init(a):
+        if not a or not isinstance(a[0], JObject):
+            return None
+        tlen = int(a[1]) if len(a) > 1 else 128
+        raw_iv = _to_py(a[2]) if len(a) > 2 else b""
+        if len(a) >= 5:
+            off = int(a[3])
+            ln = int(a[4])
+            iv = bytes(raw_iv[off:off + ln])
+        else:
+            iv = bytes(raw_iv)
+        a[0].fields.update({"_tlen": tlen, "_iv": iv})
+        return None
+
+    R(GCM, "<init>", "(I[B)V", _gcm_init)
+    R(GCM, "<init>", "(I[BII)V", _gcm_init)
     R(GCM, "getIV", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_iv") or b"")) if a and isinstance(a[0], JObject) else JArray("[B", []))
     R(GCM, "getTLen", "()I", lambda a: int(a[0].fields.get("_tlen", 128)) if a and isinstance(a[0], JObject) else 128)
     IVP = "Ljavax/crypto/spec/IvParameterSpec;"
-    R(IVP, "<init>", "([B)V",
-      lambda a: a[0].fields.update({"_iv": _to_py(a[1]) if len(a) > 1 else b""}) if a and isinstance(a[0], JObject) else None)
+
+    def _ivp_init(a):
+        if not a or not isinstance(a[0], JObject):
+            return None
+        raw_iv = _to_py(a[1]) if len(a) > 1 else b""
+        if len(a) >= 4:
+            off = int(a[2])
+            ln = int(a[3])
+            iv = bytes(raw_iv[off:off + ln])
+        else:
+            iv = bytes(raw_iv)
+        a[0].fields.update({"_iv": iv})
+        return None
+
+    R(IVP, "<init>", "([B)V", _ivp_init)
+    R(IVP, "<init>", "([BII)V", _ivp_init)
     R(IVP, "getIV", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_iv") or b"")) if a and isinstance(a[0], JObject) else JArray("[B", []))
 
     CP = "Ljavax/crypto/Cipher;"
+
+    def _parse_xform(xform: str):
+        parts = [p.strip().upper() for p in str(xform or "AES/GCM/NOPADDING").split("/") if p.strip()]
+        alg = parts[0] if parts else "AES"
+        mode = parts[1] if len(parts) > 1 else ("ECB" if alg in ("AES", "RSA") else "NONE")
+        pad = parts[2] if len(parts) > 2 else ("PKCS5PADDING" if alg == "AES" and mode in ("ECB", "CBC") else ("PKCS1PADDING" if alg == "RSA" else "NOPADDING"))
+        return alg, mode, pad
+
+    def _new_cipher(xform: str) -> JObject:
+        alg, mode, pad = _parse_xform(xform)
+        if alg not in ("AES", "RSA"):
+            _raise_jca(f"java.security.NoSuchAlgorithmException: Unsupported transformation: {xform}")
+        return JObject(CP, {
+            "_xform": str(xform or "AES/GCM/NoPadding"),
+            "_alg": alg,
+            "_cipher_mode": mode,
+            "_pad": pad,
+            "_mode": 1,
+            "_tlen": 128,
+            "_iv": None,
+            "_key_bytes": None,
+            "_key_obj": None,
+            "_buf": bytearray(),
+            "_aad": bytearray(),
+        })
+
     R(CP, "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
-      lambda a: JObject(CP, {"_xform": _s(a[0]) if a else "AES/GCM/NoPadding", "_mode": 1, "_iv": b"0123456789ab"}))
+      lambda a: _new_cipher(_s(a[0]) if a else "AES/GCM/NoPadding"))
+    R(CP, "getInstance", "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/Cipher;",
+      lambda a: _new_cipher(_s(a[0]) if a else "AES/GCM/NoPadding"))
+
+    def _extract_key_bytes(key_obj: Any) -> Optional[bytes]:
+        if not isinstance(key_obj, JObject):
+            return None
+        for fk in ("_key_bytes", "_key", "_der_encoded", "_encoded"):
+            val = key_obj.fields.get(fk)
+            if isinstance(val, (bytes, bytearray)) and len(val) > 0:
+                return bytes(val)
+            if isinstance(val, JArray):
+                return bytes(int(x) & 0xFF for x in val.data)
+        return None
 
     def _cipher_init(a):
         if not a or not isinstance(a[0], JObject):
@@ -1546,32 +1688,223 @@ def install_sqlite_and_prefs_grundset(stubs: Any) -> None:
         c = a[0]
         c.fields["_mode"] = int(a[1]) if len(a) > 1 else 1
         key_obj = a[2] if len(a) > 2 else None
-        kbytes = (key_obj.fields.get("_key_bytes") if isinstance(key_obj, JObject) else None) or _ks_key_bytes("default")
+        kbytes = _extract_key_bytes(key_obj)
+        alg = c.fields.get("_alg", "AES")
+        if alg == "AES" and not kbytes:
+            _raise_jca("java.security.InvalidKeyException: Missing AES key bytes")
+        if alg == "RSA" and not (isinstance(key_obj, JObject) and ("_crypto_key" in key_obj.fields or kbytes)):
+            _raise_jca("java.security.InvalidKeyException: Missing RSA key")
         c.fields["_key_bytes"] = kbytes
-        spec = a[3] if len(a) > 3 else None
-        if isinstance(spec, JObject) and "_iv" in spec.fields:
-            c.fields["_iv"] = bytes(spec.fields["_iv"] or b"0123456789ab")
-        elif c.fields["_mode"] == 1:
-            c.fields["_iv"] = hashlib.sha256(kbytes).digest()[:12]
+        c.fields["_key_obj"] = key_obj
+        c.fields["_buf"] = bytearray()
+        c.fields["_aad"] = bytearray()
+        spec = None
+        if len(a) > 3 and isinstance(a[3], JObject) and (
+            "_iv" in a[3].fields or "_tlen" in a[3].fields or "ParameterSpec" in (a[3].cls or "")
+        ):
+            spec = a[3]
+        mode = c.fields.get("_cipher_mode", "GCM")
+        if isinstance(spec, JObject):
+            if "_iv" in spec.fields:
+                c.fields["_iv"] = bytes(spec.fields["_iv"] or b"")
+            if "_tlen" in spec.fields:
+                c.fields["_tlen"] = int(spec.fields["_tlen"] or 128)
+        elif mode in ("GCM", "CBC"):
+            if c.fields["_mode"] == 1:
+                need = 12 if mode == "GCM" else 16
+                seq = int(stubs.__dict__.get("_cipher_iv_seq", 0) or 0)
+                stubs.__dict__["_cipher_iv_seq"] = seq + 1
+                seed_in = (kbytes or b"") if seq == 0 else ((kbytes or b"") + seq.to_bytes(8, "big"))
+                c.fields["_iv"] = hashlib.sha256(seed_in).digest()[:need]
+            else:
+                _raise_jca(f"java.security.InvalidAlgorithmParameterException: IV required for {c.fields.get('_xform')}")
         return None
 
     R(CP, "init", "(ILjava/security/Key;)V", _cipher_init)
+    R(CP, "init", "(ILjava/security/Key;Ljava/security/SecureRandom;)V", _cipher_init)
     R(CP, "init", "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V", _cipher_init)
-    R(CP, "getIV", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_iv") or b"0123456789ab")) if a and isinstance(a[0], JObject) else JArray("[B", []))
+    R(CP, "init", "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;Ljava/security/SecureRandom;)V", _cipher_init)
+    R(CP, "getIV", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_iv") or b"")) if a and isinstance(a[0], JObject) else JArray("[B", []))
+    R(CP, "getBlockSize", "()I", lambda a: 16 if (a and isinstance(a[0], JObject) and a[0].fields.get("_alg") == "AES") else 0)
+    R(CP, "getOutputSize", "(I)I", lambda a: (max(0, int(a[1])) + 32) if (a and len(a) > 1) else 32)
+
+    def _cipher_update_aad(a):
+        if a and len(a) >= 2 and isinstance(a[0], JObject):
+            raw = _to_py(a[1]) or b""
+            if len(a) >= 4:
+                raw = raw[int(a[2]):int(a[2]) + int(a[3])]
+            a[0].fields.setdefault("_aad", bytearray()).extend(raw)
+        return None
+
+    R(CP, "updateAAD", "([B)V", _cipher_update_aad)
+    R(CP, "updateAAD", "([BII)V", _cipher_update_aad)
+
+    def _cipher_update(a):
+        if a and len(a) >= 2 and isinstance(a[0], JObject):
+            raw = _to_py(a[1]) or b""
+            if len(a) >= 4:
+                raw = raw[int(a[2]):int(a[2]) + int(a[3])]
+            a[0].fields.setdefault("_buf", bytearray()).extend(raw)
+        return JArray("[B", [])
+
+    R(CP, "update", "([B)[B", _cipher_update)
+    R(CP, "update", "([BII)[B", _cipher_update)
 
     def _cipher_dofinal(a):
-        if not a or len(a) < 2 or not isinstance(a[0], JObject):
+        if not a or not isinstance(a[0], JObject):
             return JArray("[B", [])
-        raw = _to_py(a[1]) or b""
-        if len(a) >= 4 and isinstance(a[2], int) and isinstance(a[3], int):
-            raw = raw[int(a[2]):int(a[2]) + int(a[3])]
-        kbytes = a[0].fields.get("_key_bytes") or _ks_key_bytes("default")
-        iv = a[0].fields.get("_iv") or b"0123456789ab"
-        out = _xor_stream(kbytes, iv, bytes(raw))
-        return JArray("[B", list(out))
+        c = a[0]
+        extra = b""
+        if len(a) >= 2 and a[1] is not None:
+            raw = _to_py(a[1]) or b""
+            if len(a) >= 4 and isinstance(a[2], int) and isinstance(a[3], int):
+                raw = raw[int(a[2]):int(a[2]) + int(a[3])]
+            extra = bytes(raw)
+        buf = bytes(c.fields.get("_buf") or b"") + extra
+        aad = bytes(c.fields.get("_aad") or b"") or None
+        c.fields["_buf"] = bytearray()
+        c.fields["_aad"] = bytearray()
 
+        alg = c.fields.get("_alg", "AES")
+        cmode = c.fields.get("_cipher_mode", "GCM")
+        pad_name = c.fields.get("_pad", "NOPADDING")
+        opmode = int(c.fields.get("_mode", 1))
+        iv = bytes(c.fields.get("_iv") or b"")
+        tlen = int(c.fields.get("_tlen", 128))
+        kbytes = c.fields.get("_key_bytes")
+        kobj = c.fields.get("_key_obj")
+
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives import hashes, padding as sym_pad, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding as asym_pad
+        from cryptography.hazmat.primitives.ciphers import Cipher as _CryptoCipher, algorithms, modes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        if alg == "AES":
+            if not kbytes or len(kbytes) not in (16, 24, 32):
+                _raise_jca(f"java.security.InvalidKeyException: Invalid AES key length: {len(kbytes or b'')}")
+            if cmode == "GCM":
+                if not iv:
+                    _raise_jca("java.security.InvalidAlgorithmParameterException: GCM requires non-empty IV")
+                tag_len = tlen // 8
+                if tag_len not in (12, 13, 14, 15, 16):
+                    _raise_jca(f"java.security.InvalidAlgorithmParameterException: Invalid GCM tag length {tlen}")
+                aesgcm = AESGCM(kbytes)
+                if opmode == 1:
+                    out = aesgcm.encrypt(iv, buf, aad)
+                    if tag_len < 16:
+                        out = out[:len(out) - 16 + tag_len]
+                elif opmode == 2:
+                    if len(buf) < tag_len:
+                        _raise_jca("javax.crypto.AEADBadTagException: Input shorter than GCM tag")
+                    if tag_len == 16:
+                        try:
+                            out = aesgcm.decrypt(iv, buf, aad)
+                        except InvalidTag:
+                            _raise_jca("javax.crypto.AEADBadTagException: Tag mismatch!")
+                    else:
+                        ct, tag = buf[:-tag_len], buf[-tag_len:]
+                        cipher_ctr = _CryptoCipher(algorithms.AES(kbytes), modes.GCM(iv, tag, min_tag_length=4))
+                        dec = cipher_ctr.decryptor()
+                        if aad:
+                            dec.authenticate_additional_data(aad)
+                        try:
+                            out = dec.update(ct) + dec.finalize()
+                        except InvalidTag:
+                            _raise_jca("javax.crypto.AEADBadTagException: Tag mismatch!")
+                else:
+                    _raise_jca(f"java.lang.UnsupportedOperationException: Cipher mode {opmode}")
+                return JArray("[B", list(out))
+
+            if cmode == "CBC":
+                if len(iv) != 16:
+                    _raise_jca(f"java.security.InvalidAlgorithmParameterException: CBC IV must be 16 bytes, got {len(iv)}")
+                mode_obj = modes.CBC(iv)
+            elif cmode == "ECB":
+                mode_obj = modes.ECB()
+            else:
+                _raise_jca(f"java.security.NoSuchAlgorithmException: Unsupported AES mode {cmode}")
+
+            cc = _CryptoCipher(algorithms.AES(kbytes), mode_obj)
+            if opmode == 1:
+                data_in = buf
+                if pad_name in ("PKCS5PADDING", "PKCS7PADDING"):
+                    padder = sym_pad.PKCS7(128).padder()
+                    data_in = padder.update(buf) + padder.finalize()
+                elif len(data_in) % 16 != 0:
+                    _raise_jca("javax.crypto.IllegalBlockSizeException: Input length not multiple of 16 bytes")
+                enc = cc.encryptor()
+                out = enc.update(data_in) + enc.finalize()
+                return JArray("[B", list(out))
+            elif opmode == 2:
+                if len(buf) % 16 != 0:
+                    _raise_jca("javax.crypto.IllegalBlockSizeException: Ciphertext not multiple of 16 bytes")
+                dec = cc.decryptor()
+                raw_out = dec.update(buf) + dec.finalize()
+                if pad_name in ("PKCS5PADDING", "PKCS7PADDING"):
+                    unpadder = sym_pad.PKCS7(128).unpadder()
+                    try:
+                        out = unpadder.update(raw_out) + unpadder.finalize()
+                    except ValueError:
+                        _raise_jca("javax.crypto.BadPaddingException: Invalid PKCS5/PKCS7 padding")
+                else:
+                    out = raw_out
+                return JArray("[B", list(out))
+            _raise_jca(f"java.lang.UnsupportedOperationException: Cipher mode {opmode}")
+
+        if alg == "RSA":
+            ckey = kobj.fields.get("_crypto_key") if isinstance(kobj, JObject) else None
+            if ckey is None and kbytes:
+                try:
+                    ckey = serialization.load_der_private_key(kbytes, password=None)
+                except Exception:
+                    try:
+                        ckey = serialization.load_der_public_key(kbytes)
+                    except Exception:
+                        ckey = None
+            if ckey is None:
+                _raise_jca("java.security.InvalidKeyException: Invalid RSA key")
+            if "OAEP" in pad_name:
+                h_alg = hashes.SHA256() if "256" in pad_name else hashes.SHA1()
+                rsa_pad = asym_pad.OAEP(mgf=asym_pad.MGF1(algorithm=h_alg), algorithm=h_alg, label=None)
+            else:
+                rsa_pad = asym_pad.PKCS1v15()
+            if opmode == 1:
+                pub = ckey.public_key() if hasattr(ckey, "public_key") else ckey
+                out = pub.encrypt(buf, rsa_pad)
+                return JArray("[B", list(out))
+            elif opmode == 2:
+                try:
+                    out = ckey.decrypt(buf, rsa_pad)
+                except Exception as exc:
+                    _raise_jca(f"javax.crypto.BadPaddingException: RSA decrypt failed: {exc}")
+                return JArray("[B", list(out))
+
+        _raise_jca(f"java.security.NoSuchAlgorithmException: Unsupported transformation {c.fields.get('_xform')}")
+
+    def _cipher_dofinal_into(a):
+        if not a or not isinstance(a[0], JObject):
+            return 0
+        if len(a) >= 6 and isinstance(a[4], JArray):
+            res = _cipher_dofinal([a[0], a[1], a[2], a[3]])
+            out_arr, out_off = a[4], max(0, int(a[5] or 0))
+        elif len(a) >= 3 and isinstance(a[1], JArray):
+            res = _cipher_dofinal([a[0]])
+            out_arr, out_off = a[1], max(0, int(a[2] or 0))
+        else:
+            return 0
+        raw_out = list(res.data) if isinstance(res, JArray) else []
+        need = out_off + len(raw_out)
+        if len(out_arr.data) < need:
+            out_arr.data.extend([0] * (need - len(out_arr.data)))
+        out_arr.data[out_off:need] = raw_out
+        return len(raw_out)
+
+    R(CP, "doFinal", "()[B", _cipher_dofinal)
     R(CP, "doFinal", "([B)[B", _cipher_dofinal)
     R(CP, "doFinal", "([BII)[B", _cipher_dofinal)
+    R(CP, "doFinal", "([BI)I", _cipher_dofinal_into)
+    R(CP, "doFinal", "([BII[BI)I", _cipher_dofinal_into)
 
 
 def attach_g3_vm_hook(stubs: Any, vm_obj: Any) -> None:

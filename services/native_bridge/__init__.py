@@ -35,19 +35,15 @@ __all__ = [
 
 
 def build_chain(rules: dict | None = None, rules_path: str | None = None,
-                include_plugins: bool = True, include_register_natives: bool = True,
+                include_plugins: bool = False, include_register_natives: bool = True,
                 extra: List[NativeResolver] | None = None) -> ResolverChain:
-    """Baut die Default-Kette: Standard-Mangling → Transform-Regeln →
-    RegisterNatives-Scan → Plugins.
+    """Baut die Default-Kette: Standard-Mangling → RegisterNatives-Scan.
 
-    rules / rules_path       : optionale declarative Regeln (dict oder JSON-Datei).
-    include_register_natives : JNINativeMethod[]-Scan fuer dynamische Bindung (Stufe 3).
-    include_plugins          : registrierte Plugin-Strategien aus REGISTRY aufnehmen.
-    extra                    : zusätzliche, direkt übergebene Strategien.
+    Schritt 4a: RuleBasedResolver ist abgeklemmt (0 Regel-Treffer in build_chain),
+    und include_plugins steht standardmaessig auf False.
     """
+    _ = (rules, rules_path)
     chain = ResolverChain([StdJniMangleResolver()])
-    if rules is not None or rules_path:
-        chain.add(RuleBasedResolver(rules=rules, path=rules_path))
     if include_register_natives:
         chain.add(RegisterNativesResolver())
     if include_plugins:

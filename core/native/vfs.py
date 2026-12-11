@@ -10,6 +10,7 @@ Abwaertskompatibel: eine Legacy-`dict`-VFS (Pfad->bytes) wird als Datei-Fallback
 from __future__ import annotations
 
 import struct
+import zlib
 from . import linux_abi as A
 
 FILE, DIR, SYMLINK, DEV, DYN = "file", "dir", "symlink", "dev", "dyn"
@@ -183,7 +184,7 @@ class VFS:
             return b"\x00" * 128
         mode = ino.mode
         size = self.size(ino)
-        ino_nr = (abs(hash(path)) & 0xffffff) or 1
+        ino_nr = (zlib.crc32(str(path or "").encode("utf-8", "replace")) & 0xffffff) or 1
         buf = bytearray(128)
         struct.pack_into("<Q", buf, 0, 0)            # st_dev
         struct.pack_into("<Q", buf, 8, ino_nr)       # st_ino
@@ -211,7 +212,13 @@ class VFS:
         self.add_dyn("/proc/self/maps",
                      lambda v, n=0: (v.env.proc_self_maps().encode("utf-8", "replace")
                                 if v.env is not None else b""))
-        self.add_symlink("/proc/self/exe", "/data/app/base.apk!/lib/arm64-v8a/libmain.so")
+        self.add_symlink("/proc/self/exe", "/system/bin/app_process64")
+        self.add_dir("/proc/self/fd")
+        self.add_dir("/proc/self/task")
+        self.add_file("/proc/self/fd/0", b"")
+        self.add_file("/proc/self/fd/1", b"")
+        self.add_file("/proc/self/fd/2", b"")
+        self.add_file("/proc/self/task/1234/comm", (str(cfg.get("procname", "app")) + "\n").encode())
         self.add_dyn("/proc/self/auxv", lambda v, n=0: self._pack_auxv(v))
         self.add_dyn("/proc/self/cmdline",
                      lambda v, n=0: (str(v.config.get("cmdline", v.config.get("package", "app"))) + "\x00").encode())
@@ -240,11 +247,12 @@ class VFS:
     @staticmethod
     def _proc_status(v):
         pid = int(v.config.get("pid", 1234))
+        thr_cnt = max(1, int(v.config.get("thread_count", 1) or 1))
         txt = ("Name:\t%s\nState:\tR (running)\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\n"
-               "TracerPid:\t0\nUid:\t%d %d %d %d\nThreads:\t1\n"
+               "TracerPid:\t0\nUid:\t%d %d %d %d\nThreads:\t%d\n"
                % (v.config.get("procname", "app"), pid, pid, int(v.config.get("ppid", 1)),
                   int(v.config.get("uid", 10234)), int(v.config.get("uid", 10234)),
-                  int(v.config.get("uid", 10234)), int(v.config.get("uid", 10234))))
+                  int(v.config.get("uid", 10234)), int(v.config.get("uid", 10234)), thr_cnt))
         return txt.encode()
 
     @staticmethod

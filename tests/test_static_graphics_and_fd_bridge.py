@@ -399,10 +399,10 @@ def test_theme_window_bg_vector_hole_cutout_white_contrast_and_compose_image(tmp
     untinted_dark = prepare_pil_rgba(white_im, dark_bg=True)
     assert untinted_dark.getpixel((12, 12))[:3] == (255, 255, 255)
 
-    # Icon-Button dupliziert Geschwister-TextView NICHT, behaelt a11y_label
+    # Schritt 4f: Icon-Button dupliziert Geschwister-TextView NICHT (weder Text noch a11y_label)
     node = inflate_res(str(tmp_path), 0x7F0B0010)
     assert node.children[0].text == ""
-    assert node.children[0].props.get("a11y_label") == "Parents"
+    assert node.children[0].props.get("a11y_label") is None
     assert node.children[1].text == "Parents"
 
     # Compose ImageKt.Image (matchParentSize Background + direktes ImageView)

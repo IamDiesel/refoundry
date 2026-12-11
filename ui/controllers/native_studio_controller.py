@@ -48,17 +48,13 @@ class NativeStudioController:
         self._decompiling = False
         self._indexing = False
         self._pending_after_index = []
-        # Decrypter-/Unpack-Plugins aus dem git-ignorierten native_plugins/ laden (Ordner-Scan)
+        # Externe Entpacker-Plugins werden im Debugger/Studio-Start nicht automatisch geladen (Schritt 4a).
         self.registry = None
         try:
             from core.native.unpack import UnpackRegistry
-            base = self.app.cfg.config.get("BASE_DIR", os.getcwd())
             self.registry = UnpackRegistry()
-            n = self.registry.discover(os.path.join(base, "native_plugins"))
-            if n:
-                self._log(f"{n} Decrypter-Plugin(e) geladen: {', '.join(self.registry.names())}")
         except Exception as e:
-            self._log(f"Plugin-Discovery übersprungen: {e!r}")
+            self._log(f"Plugin-Registry nicht initialisiert: {e!r}")
 
     # ---- Hilfen -----------------------------------------------------------
     def _log(self, msg):
@@ -283,8 +279,8 @@ class NativeStudioController:
 
     # ---- Debugger: Trace / Step / Lift (#GUI1) ----------------------------
     _DBG_BUDGET = 4000  # Fallback-Budget (Bloecke), wenn kein gueltiges maxins-Feld
-    _DBG_SESSION = "secrets/probe/out/dbg"  # geteilter Sitzungsordner (Mensch + KI)
-    _STUDIO_SESSION = "secrets/probe/out/studio"  # geteilter Studio-Zustand (Lib+Eingaben+Ergebnis)
+    _DBG_SESSION = "data/debug_sync/dbg"  # geteilter Sitzungsordner (Mensch + KI)
+    _STUDIO_SESSION = "data/debug_sync/studio"  # geteilter Studio-Zustand (Lib+Eingaben+Ergebnis)
 
     def _dbg_budget(self):
         """Budget (Bloecke) fuer Resume/Auto-Lift aus dem Run-Panel-Feld 'maxins';
@@ -398,7 +394,7 @@ class NativeStudioController:
     def _syscall_policy_path(self):
         import os
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        return os.path.join(root, "secrets", "probe", "out", "syscall_policy.json")
+        return os.path.join(root, "data", "debug_sync", "syscall_policy.json")
 
     def _load_syscall_policy(self):
         import json
@@ -451,7 +447,7 @@ class NativeStudioController:
         if self.image is None:
             self._log("Erst eine .so laden (kein Image)."); return
         cfg = self.tab.get_run_config()
-        entry = (cfg.get("entry") or "").strip() or "onSearchResult"
+        entry = (cfg.get("entry") or "").strip() or "JNI_OnLoad"
         budget = max(self._dbg_budget(), 4000000)
 
         def _iv(var, dflt):
@@ -516,7 +512,7 @@ class NativeStudioController:
         if self.image is None:
             self._log("Erst eine .so laden (kein Image)."); return
         cfg = self.tab.get_run_config()
-        entry = (cfg.get("entry") or "").strip() or "onSearchResult"
+        entry = (cfg.get("entry") or "").strip() or "JNI_OnLoad"
         self._log("🗺 Statischer Devirt '%s' gestartet (ohne Lauf der Zielfunktion) — Hintergrund …"
                   % entry)
 
@@ -991,7 +987,7 @@ class NativeStudioController:
 
     def _recipe_path(self):
         import os
-        return os.path.join("secrets", "probe", "out", "workflow_recipes.json")
+        return os.path.join("data", "debug_sync", "workflow_recipes.json")
 
     def list_recipes(self):
         """Gespeicherte Workflow-Rezepte (Name + Workflow + Params)."""
@@ -1005,7 +1001,7 @@ class NativeStudioController:
         return []
 
     def save_recipe(self, name, workflow, params):
-        """Speichert/ersetzt ein Rezept lokal (secrets/probe/out/workflow_recipes.json)."""
+        """Speichert/ersetzt ein Rezept lokal (data/debug_sync/workflow_recipes.json)."""
         import json, os
         recs = [r for r in self.list_recipes() if r.get("name") != name]
         recs.append({"name": name, "workflow": workflow, "params": params})
@@ -1340,11 +1336,11 @@ class NativeStudioController:
         self._dbg_bps = out
 
     def workflow_load_active_lib(self, then=None):
-        """Laedt die aktive Workflow-Lib (secrets/probe/out/active_lib.txt) ins Image — fuer die Kontext-Zone."""
+        """Laedt die aktive Workflow-Lib (data/debug_sync/active_lib.txt) ins Image — fuer die Kontext-Zone."""
         import os
         path = None
         try:
-            p = os.path.join("secrets", "probe", "out", "active_lib.txt")
+            p = os.path.join("data", "debug_sync", "active_lib.txt")
             if os.path.isfile(p):
                 path = (open(p, encoding="utf-8").read().strip() or None)
         except Exception:

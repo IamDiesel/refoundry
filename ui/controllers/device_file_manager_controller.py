@@ -89,7 +89,7 @@ class DeviceFileManagerController:
 
     def open_file(self, filename: str):
         remote_path = self.current_path + filename
-        tmp_dir = os.path.join(tempfile.gettempdir(), "kippy_re")
+        tmp_dir = os.path.join(tempfile.gettempdir(), "android_re_tmp")
         os.makedirs(tmp_dir, exist_ok=True)
         local_path = os.path.join(tmp_dir, filename)
 

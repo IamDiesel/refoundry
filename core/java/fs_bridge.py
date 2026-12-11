@@ -113,6 +113,8 @@ def install_fs_stubs(stubs, eng, pkg="com.example.app", native_lib_dir=None, apk
         except Exception:
             pass
 
+    _sdk_fn = getattr(stubs, "_apk_sdk_info", None)
+    _tgt_sdk, _min_sdk = _sdk_fn() if callable(_sdk_fn) else (34, 24)
     stubs._app_info = {
         "nativeLibraryDir": native_lib_dir,
         "dataDir": data_dir,
@@ -120,6 +122,8 @@ def install_fs_stubs(stubs, eng, pkg="com.example.app", native_lib_dir=None, apk
         "publicSourceDir": _norm(apk_vfs_path),
         "packageName": pkg,
         "flags": 0,
+        "targetSdkVersion": int(_tgt_sdk),
+        "minSdkVersion": int(_min_sdk),
     }
 
     _reg_file(stubs)
@@ -300,6 +304,19 @@ def _reg_streams(stubs):
     for sig in ("(Ljava/io/File;)V", "(Ljava/lang/String;)V"):
         R("Ljava/io/FileInputStream;", "<init>", sig, _open_in)
 
+    def _open_fr(a):
+        src = a[1] if len(a) > 1 else None
+        p = _file_path(src) if isinstance(src, JObject) and src.cls == "Ljava/io/File;" else _txt(src)
+        if a and isinstance(a[0], JObject):
+            fis = JObject("Ljava/io/FileInputStream;", {"path": _norm(p or ""), "pos": 0})
+            a[0].fields["_in"] = fis
+            a[0].fields["_enc"] = "utf-8"
+            a[0].fields.pop("_u16", None)
+            a[0].fields["_pos"] = 0
+        return None
+    for sig in ("(Ljava/io/File;)V", "(Ljava/lang/String;)V"):
+        R("Ljava/io/FileReader;", "<init>", sig, _open_fr)
+
     def _lookup_fd_blob(path):
         import re as _re
         m = _re.match(r"^/proc/(?:self|\d+)/(?:task/\d+/)?fd/(\d+)$", str(path or ""))
@@ -310,19 +327,23 @@ def _reg_streams(stubs):
 
     def _read_all(o):
         if "$data" in o.fields:
-            return bytes(o.fields.get("$data") or b"")
+            d = o.fields.get("$data")
+            return d if isinstance(d, (bytes, bytearray, memoryview)) else bytes(d or b"")
         mem = o.fields.get("_mem")
         if mem is not None:
-            return bytes(mem)
+            return mem if isinstance(mem, (bytes, bytearray, memoryview)) else bytes(mem)
         p = o.fields.get("path")
         fdb = _lookup_fd_blob(p)
         if fdb is not None:
-            return bytes(fdb)
+            return fdb if isinstance(fdb, (bytes, bytearray, memoryview)) else bytes(fdb)
         ino = fs.lookup(p)
         if ino is not None:
+            if getattr(ino, "kind", None) == "file" and isinstance(getattr(ino, "data", None), (bytes, bytearray)):
+                return ino.data
             return bytes(fs.read(ino))
         ret = getattr(fs, "_retained_files", None) or {}
-        return bytes(ret.get(p, b""))
+        rb = ret.get(p, b"")
+        return rb if isinstance(rb, (bytes, bytearray, memoryview)) else bytes(rb)
 
     def _get_pos(o):
         if "$data" in o.fields and "pos" not in o.fields:
@@ -352,8 +373,8 @@ def _reg_streams(stubs):
         cnt = int(a[3]) if len(a) > 3 else cap
         n = min(cnt, cap - off, len(data) - pos)
         chunk = data[pos:pos + n]
-        for i, b in enumerate(chunk):
-            arr.data[off + i] = b
+        if n > 0:
+            arr.data[off:off + n] = list(chunk)
         _set_pos(o, pos + n)
         return n if n > 0 else -1
     R("Ljava/io/FileInputStream;", "read", "([B)I", _readb)
@@ -1192,7 +1213,11 @@ def _reg_filter_streams(stubs):
     def _fin_init(a):
         _ensure_fs_stream_hook(stubs)
         if a and isinstance(a[0], JObject):
-            a[0].fields["in"] = a[1] if len(a) > 1 else None
+            inp = a[1] if len(a) > 1 else None
+            a[0].fields["in"] = inp
+            a[0].fields["_in"] = inp
+            if a[0].cls == "Ljava/io/PushbackInputStream;":
+                a[0].fields["_pb_buf"] = bytearray()
         return None
 
     def _fin(name, sig):
@@ -1202,7 +1227,29 @@ def _reg_filter_streams(stubs):
                 arr = a[1] if len(a) > 1 else None
                 if isinstance(arr, JArray):
                     return _dispatch(stubs, o, "read", "([BII)I", [arr, 0, len(arr.data)])
+            pb = o.fields.get("_pb_buf") if isinstance(o, JObject) and o.cls == "Ljava/io/PushbackInputStream;" else None
             inner = o.fields.get("in") if isinstance(o, JObject) else None
+            if pb:
+                if name == "read" and sig == "()I":
+                    return int(pb.pop(0)) & 0xFF
+                if name == "read" and sig in ("([B)I", "([BII)I") and len(a) > 1 and isinstance(a[1], JArray):
+                    arr = a[1]
+                    off = max(0, int(a[2] or 0)) if sig == "([BII)I" and len(a) > 2 else 0
+                    ln = max(0, int(a[3] or 0)) if sig == "([BII)I" and len(a) > 3 else max(0, len(arr.data) - off)
+                    take = min(ln, len(pb), max(0, len(arr.data) - off))
+                    for i in range(take):
+                        b = pb[i]
+                        arr.data[off + i] = b - 256 if b >= 128 else b
+                    del pb[:take]
+                    rem = ln - take
+                    if rem > 0 and inner is not None:
+                        k = _dispatch(stubs, inner, "read", "([BII)I", [arr, off + take, rem])
+                        if isinstance(k, int) and k > 0:
+                            return take + k
+                    return take
+                if name == "available":
+                    base_av = _dispatch(stubs, inner, name, sig, []) if inner is not None else 0
+                    return len(pb) + (int(base_av) if isinstance(base_av, int) and base_av > 0 else 0)
             if inner is None:
                 return -1 if sig.endswith("I") or sig.endswith("J") else None
             return _dispatch(stubs, inner, name, sig, list(a[1:]))
@@ -1361,8 +1408,12 @@ def _reg_bytearray_streams(stubs):
         if isinstance(arr, JArray):
             off = int(a[2]) if len(a) > 3 else 0
             cnt = int(a[3]) if len(a) > 3 else len(arr.data)
-            o.fields.setdefault("buf", bytearray()).extend(
-                bytes([int(x) & 0xFF for x in arr.data[off:off + cnt]]))
+            buf = o.fields.setdefault("buf", bytearray())
+            sl = arr.data[off:off + cnt]
+            try:
+                buf.extend(sl)
+            except (ValueError, TypeError):
+                buf.extend(int(x) & 0xFF for x in sl)
         return None
     R("Ljava/io/ByteArrayOutputStream;", "write", "([B)V", _baos_writeb)
     R("Ljava/io/ByteArrayOutputStream;", "write", "([BII)V", _baos_writeb)
@@ -1449,6 +1500,11 @@ def _reg_zip(stubs):
         p = _file_path(src) if isinstance(src, JObject) and src.cls == "Ljava/io/File;" else _txt(src)
         p = _norm(p or "")
         ino = fs.lookup(p)
+        if ino is None and p.endswith("/base.apk"):
+            ai_src = (getattr(stubs, "_app_info", None) or {}).get("sourceDir") or "/data/app/base.apk"
+            ino = fs.lookup(_norm(ai_src))
+            if ino is not None:
+                p = _norm(ai_src)
         z = None
         if ino is not None:
             try:
@@ -1459,7 +1515,19 @@ def _reg_zip(stubs):
         a[0].fields["_zip"] = z
         return None
     R("Ljava/util/zip/ZipFile;", "<init>", "(Ljava/io/File;)V", _zopen)
+    R("Ljava/util/zip/ZipFile;", "<init>", "(Ljava/io/File;I)V", _zopen)
     R("Ljava/util/zip/ZipFile;", "<init>", "(Ljava/lang/String;)V", _zopen)
+    R("Ljava/util/zip/ZipFile;", "<init>", "(Ljava/lang/String;I)V", _zopen)
+
+    def _mk_entry(o, zi, name_override=None):
+        return JObject("Ljava/util/zip/ZipEntry;", {
+            "name": name_override if name_override is not None else zi.filename,
+            "size": zi.file_size,
+            "csize": zi.compress_size,
+            "crc": zi.CRC,
+            "method": zi.compress_type,
+            "_zipref": o,
+        })
 
     def _getentry(a):
         o = a[0]; z = o.fields.get("_zip"); nm = _txt(a[1]) if len(a) > 1 else None
@@ -1469,10 +1537,18 @@ def _reg_zip(stubs):
             zi = z.getinfo(nm)
         except Exception:
             return None
-        return JObject("Ljava/util/zip/ZipEntry;",
-                       {"name": nm, "size": zi.file_size, "_zipref": o})
+        return _mk_entry(o, zi, nm)
     R("Ljava/util/zip/ZipFile;", "getEntry",
       "(Ljava/lang/String;)Ljava/util/zip/ZipEntry;", _getentry)
+
+    def _zentries(a):
+        o = a[0] if a else None
+        z = o.fields.get("_zip") if isinstance(o, JObject) else None
+        items = [_mk_entry(o, zi) for zi in z.infolist()] if z is not None else []
+        return JObject("Ljava/util/Enumeration;", {"__items": items, "__idx": 0})
+    R("Ljava/util/zip/ZipFile;", "entries", "()Ljava/util/Enumeration;", _zentries)
+    R("Ljava/util/zip/ZipFile;", "getName", "()Ljava/lang/String;",
+      lambda a: JString(a[0].fields.get("path", "")))
 
     def _getstream(a):
         o = a[0]; ent = a[1] if len(a) > 1 else None
@@ -1495,6 +1571,10 @@ def _reg_zip(stubs):
     R("Ljava/util/zip/ZipEntry;", "getName", "()Ljava/lang/String;",
       lambda a: JString(a[0].fields.get("name", "")))
     R("Ljava/util/zip/ZipEntry;", "getSize", "()J", lambda a: int(a[0].fields.get("size", 0)))
+    R("Ljava/util/zip/ZipEntry;", "getCompressedSize", "()J",
+      lambda a: int(a[0].fields.get("csize", a[0].fields.get("size", 0))))
+    R("Ljava/util/zip/ZipEntry;", "getCrc", "()J", lambda a: int(a[0].fields.get("crc", 0)))
+    R("Ljava/util/zip/ZipEntry;", "getMethod", "()I", lambda a: int(a[0].fields.get("method", 8)))
     R("Ljava/util/zip/ZipEntry;", "isDirectory", "()Z",
       lambda a: 1 if str(a[0].fields.get("name", "")).endswith("/") else 0)
 
@@ -1707,9 +1787,15 @@ def _reg_dexloaders(stubs):
                             dcl._ifaces[cname] = list(cd["interfaces"])
                             if prov is not None and isinstance(getattr(prov, "_iface_cache", None), dict):
                                 prov._iface_cache.setdefault(cname, list(cd["interfaces"]))
+                    eager = len(idx) <= 512
+                    is_dxf = getattr(o, "cls", None) == "Ldalvik/system/DexFile;"
+                    def_map = None if is_dxf else vm.__dict__.setdefault("_defining_loaders", {})
                     for cname in list(idx.keys()):
                         try:
-                            dcl.register_class(vm, cname, run_clinit=False)
+                            if eager:
+                                dcl.register_class(vm, cname, run_clinit=False)
+                            if def_map is not None:
+                                def_map[cname] = o
                         except Exception:
                             pass
             except Exception:
@@ -1720,6 +1806,15 @@ def _reg_dexloaders(stubs):
     def _path_init(a):
         o = a[0]
         p = _txt(a[1]) if len(a) > 1 else ""
+        parent = a[-1] if (len(a) >= 2 and isinstance(a[-1], JObject)) else None
+        if isinstance(o, JObject):
+            o.fields["_parent"] = parent if isinstance(parent, JObject) else (
+                stubs._get_app_classloader() if hasattr(stubs, "_get_app_classloader") else None
+            )
+            if len(a) >= 5:
+                lsp = _txt(a[3])
+                if lsp:
+                    o.fields["_lib_search_path"] = lsp
         dcls = []
         for part in str(p or "").split(":"):     # dexPath kann ':'-getrennt sein
             if part.strip():
@@ -1736,6 +1831,11 @@ def _reg_dexloaders(stubs):
     # --- InMemoryDexClassLoader (ByteBuffer / ByteBuffer[]) ---
     def _mem_init(a):
         o = a[0]; src = a[1] if len(a) > 1 else None
+        parent = a[2] if (len(a) > 2 and isinstance(a[2], JObject)) else None
+        if isinstance(o, JObject):
+            o.fields["_parent"] = parent if isinstance(parent, JObject) else (
+                stubs._get_app_classloader() if hasattr(stubs, "_get_app_classloader") else None
+            )
         dcls = []
         sample = b""
         raw_total = 0
@@ -1769,49 +1869,151 @@ def _reg_dexloaders(stubs):
     R("Ldalvik/system/InMemoryDexClassLoader;", "<init>",
       "([Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V", _mem_init)
 
-    # --- loadClass / findClass: Klasse in die laufende VM registrieren + Class liefern ---
-    def _loadclass(a):
-        o = a[0]; nm = _txt(a[1]) if len(a) > 1 else None
+    # --- loadClass / findClass / findLoadedClass (AOSP-Delegation + ClassNotFoundException) ---
+    def _cnfe_raise(dotted):
+        from core.java.dalvik import DalvikException
+        exc = JObject("Ljava/lang/ClassNotFoundException;", {"detailMessage": JString(dotted), "msg": dotted})
+        raise DalvikException(f"java.lang.ClassNotFoundException: {dotted}", payload=exc)
+
+    def _norm_cls_req(nm):
+        s = str(nm or "").strip()
+        if not s:
+            return "", ""
+        if s.startswith("["):
+            return s.replace("/", "."), s.replace(".", "/")
+        if s.startswith("L") and s.endswith(";"):
+            return s[1:-1].replace("/", "."), s
+        dotted = s.replace("/", ".")
+        return dotted, "L" + dotted.replace(".", "/") + ";"
+
+    def _is_boot_known(desc, vm):
+        if desc in ("Z", "B", "S", "C", "I", "J", "F", "D", "V"):
+            return True
+        if desc.startswith("["):
+            elem = desc.lstrip("[")
+            return elem in ("Z", "B", "S", "C", "I", "J", "F", "D") or _is_boot_known(elem, vm)
+        if vm is not None and getattr(vm, "class_provider", None) is not None:
+            try:
+                if vm.class_provider.has_class(desc):
+                    return True
+            except Exception:
+                pass
+        for dcl in list(getattr(stubs, "_dynamic_dcls", ()) or ()):
+            try:
+                if dcl.has_class(desc):
+                    dcl.register_class(vm, desc, run_clinit=False) if vm is not None else None
+                    return True
+            except Exception:
+                pass
+        try:
+            from core.java.dex_loader import is_framework
+            if is_framework(desc):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _ret_cls_obj(vm, dotted):
+        if vm is not None and hasattr(vm, "intern_class"):
+            return vm.intern_class(dotted)
+        return JObject("Ljava/lang/Class;", {"name": dotted})
+
+    def _find_loaded_class(a):
+        o = a[0] if a else None
+        nm = _txt(a[1]) if len(a) > 1 else None
         if not nm:
             return None
-        dotted = nm
-        desc = ("L" + nm.replace(".", "/") + ";") if not nm.startswith("L") else nm
+        dotted, desc = _norm_cls_req(nm)
         vm = getattr(stubs, "vm", None)
         dcls = o.fields.get("_dcls") if isinstance(o, JObject) else None
-        for dcl in (dcls or []):
+        if dcls:
+            for dcl in dcls:
+                try:
+                    if desc in getattr(dcl, "loaded", ()):
+                        return _ret_cls_obj(vm, dotted)
+                except Exception:
+                    pass
+            return None
+        if vm is not None and desc in getattr(vm, "_registered_classes", ()):
+            return _ret_cls_obj(vm, dotted)
+        return None
+
+    def _find_class(a):
+        o = a[0] if a else None
+        nm = _txt(a[1]) if len(a) > 1 else None
+        if not nm:
+            _cnfe_raise("")
+        dotted, desc = _norm_cls_req(nm)
+        vm = getattr(stubs, "vm", None)
+        dcls = o.fields.get("_dcls") if isinstance(o, JObject) else None
+        for dcl in (dcls or ()):
             try:
                 if vm is not None and dcl.has_class(desc):
                     dcl.register_class(vm, desc)
-                    return JObject("Ljava/lang/Class;", {"name": dotted})
+                    return _ret_cls_obj(vm, dotted)
             except Exception:
                 continue
-        if dcls:
-            if vm is not None and getattr(vm, "class_provider", None) is not None:
+        if isinstance(o, JObject) and o.fields.get("_is_app_loader") and _is_boot_known(desc, vm):
+            return _ret_cls_obj(vm, dotted)
+        _cnfe_raise(dotted)
+
+    def _loadclass(a, _seen=None):
+        o = a[0] if a else None
+        nm = _txt(a[1]) if len(a) > 1 else None
+        if not nm:
+            _cnfe_raise("")
+        dotted, desc = _norm_cls_req(nm)
+        vm = getattr(stubs, "vm", None)
+        if desc in ("Z", "B", "S", "C", "I", "J", "F", "D", "V") or desc.startswith("["):
+            if not desc.startswith("[") or _is_boot_known(desc, vm):
+                return _ret_cls_obj(vm, dotted)
+        parent = o.fields.get("_parent") if isinstance(o, JObject) else None
+        if isinstance(parent, JObject) and parent is not o:
+            seen = set(_seen or ())
+            if id(o) not in seen:
+                seen.add(id(o))
                 try:
-                    if vm.class_provider.get_class(desc):
-                        return JObject("Ljava/lang/Class;", {"name": dotted})
+                    return _loadclass([parent, nm], _seen=seen)
                 except Exception:
                     pass
+        else:
+            # Boot-ClassLoader / root PathClassLoader ohne Parent
+            if _is_boot_known(desc, vm):
+                return _ret_cls_obj(vm, dotted)
+        dcls = o.fields.get("_dcls") if isinstance(o, JObject) else None
+        if dcls:
+            for dcl in dcls:
+                try:
+                    if vm is not None and dcl.has_class(desc):
+                        dcl.register_class(vm, desc)
+                        return _ret_cls_obj(vm, dotted)
+                except Exception:
+                    continue
+        if isinstance(parent, JObject):
+            # Auch nach Parent-Delegation kennt jeder App-Loader Boot-/Framework-Klassen falls Boot sie hat
             try:
                 from core.java.dex_loader import is_framework
                 if is_framework(desc):
-                    return JObject("Ljava/lang/Class;", {"name": dotted})
+                    return _ret_cls_obj(vm, dotted)
             except Exception:
                 pass
-            return None
-        # Fallback fuer Parent-/Boot-ClassLoader ohne explizites _dcls: auch _dynamic_dcls pruefen
-        for dcl in list(getattr(stubs, "_dynamic_dcls", ()) or ()):
-            try:
-                if vm is not None and dcl.has_class(desc):
-                    dcl.register_class(vm, desc)
-                    return JObject("Ljava/lang/Class;", {"name": dotted})
-            except Exception:
-                continue
-        return JObject("Ljava/lang/Class;", {"name": dotted})
+        _cnfe_raise(dotted)
+
+    stubs._dex_from_path = _dex_from_path
+    stubs._register_dcls = _register_dcls
+    stubs._classloader_load = _loadclass
+    for _cl_t in ("Ljava/lang/ClassLoader;", "Ldalvik/system/BaseDexClassLoader;",
+                  "Ldalvik/system/PathClassLoader;", "Ldalvik/system/DexClassLoader;",
+                  "Ldalvik/system/InMemoryDexClassLoader;"):
+        R(_cl_t, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", _loadclass)
+        R(_cl_t, "loadClass", "(Ljava/lang/String;Z)Ljava/lang/Class;", _loadclass)
+        R(_cl_t, "findClass", "(Ljava/lang/String;)Ljava/lang/Class;", _find_class)
+        R(_cl_t, "findLoadedClass", "(Ljava/lang/String;)Ljava/lang/Class;", _find_loaded_class)
     bn = stubs.register_by_name
     bn("loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", _loadclass)
     bn("loadClass", "(Ljava/lang/String;Z)Ljava/lang/Class;", _loadclass)
-    bn("findClass", "(Ljava/lang/String;)Ljava/lang/Class;", _loadclass)
+    bn("findClass", "(Ljava/lang/String;)Ljava/lang/Class;", _find_class)
+    bn("findLoadedClass", "(Ljava/lang/String;)Ljava/lang/Class;", _find_loaded_class)
 
     # --- unifizierte ByteBuffer-Unterstuetzung (geteilt mit G14/G15 via bb_*) ---
     def _bb_new(buf, lim=None):
@@ -1945,9 +2147,21 @@ def _reg_dexloaders(stubs):
 
 # ---- android.content.pm.ApplicationInfo (nativeLibraryDir etc.) ---------------
 def _reg_appinfo(stubs):
-    info = dict(getattr(stubs, "_app_info", {}) or {})
-
     def _mk_appinfo():
+        info = dict(getattr(stubs, "_app_info", {}) or {})
+        sdk_fn = getattr(stubs, "_apk_sdk_info", None)
+        tgt_sdk, min_sdk = sdk_fn() if callable(sdk_fn) else (
+            int(info.get("targetSdkVersion", 34)),
+            int(info.get("minSdkVersion", 24)),
+        )
+        raw_meta = (
+            getattr(stubs, "_manifest_meta_data", None)
+            or getattr(getattr(stubs, "_loaded_manifest", None), "meta_data", None)
+        )
+        meta_bnd = None
+        if isinstance(raw_meta, dict) and raw_meta:
+            m = {str(k): (JString(v) if isinstance(v, str) else v) for k, v in raw_meta.items()}
+            meta_bnd = JObject("Landroid/os/Bundle;", {"map": m, "$map": m})
         return JObject("Landroid/content/pm/ApplicationInfo;", {
             "nativeLibraryDir": JString(info.get("nativeLibraryDir", "")),
             "dataDir": JString(info.get("dataDir", "")),
@@ -1955,7 +2169,10 @@ def _reg_appinfo(stubs):
             "publicSourceDir": JString(info.get("publicSourceDir", "")),
             "packageName": JString(info.get("packageName", "")),
             "flags": int(info.get("flags", 0)),
-            "metaData": None,
+            "targetSdkVersion": int(tgt_sdk),
+            "minSdkVersion": int(min_sdk),
+            "uid": 10123,
+            "metaData": meta_bnd,
         })
     stubs._mk_appinfo = _mk_appinfo
     bn = stubs.register_by_name

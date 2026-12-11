@@ -666,7 +666,7 @@ class NativeDevirtService:
                          f"statisch ab {hex(int(entry) & _M64)}"
                          + (" (max_blocks erreicht)" if len(blocks) >= max_blocks else ""))}
 
-    def resolve_deadslot_candidates(self, eng, ret_to_list, key_low32, table=0x137740,
+    def resolve_deadslot_candidates(self, eng, ret_to_list, key_low32, table=0,
                                     row_stride=0x7f0, col_size=8, back=36,
                                     text_lo=0x1000, text_hi=0x140000, max_rows=256):
         """Generisch (const-key-OLLVM): fuer eine Liste von Dead-Dispatch-Ruecksprungzielen
@@ -711,7 +711,7 @@ class NativeDevirtService:
                     b = self._rtok(ops[1])[0]; d = self._rtok(ops[0])[0]
                     if b in radrp and self._imm(ops[2]) is not None:
                         val = radrp[b] + self._imm(ops[2]); radrp[d] = val
-                        if val in (0x137740, 0x134f48):
+                        if (table and val == table) or (not table and val >= text_hi):
                             tables.append(val)
                 p += ins.size or 4
             tb = tables[-1] if tables else table

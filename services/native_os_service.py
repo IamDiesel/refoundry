@@ -41,12 +41,12 @@ MMAP_ARENA = 0x72000000
 class _OsState:
     """Am eng gehaltener OS-Zustand (eine Quelle der Wahrheit)."""
 
-    __slots__ = ("env", "vfs", "fds", "next_fd", "mmaps", "mmap_next",
+    __slots__ = ("env", "vfs", "fds", "next_fd", "mmaps", "mmap_next", "large_mmap_next",
                  "config", "rng", "handler", "seed_policy", "default_ret",
                  "max_log", "log",
                  # OS-Substrat-Erweiterungen (OS-1..OS-9)
                  "syscall_cov", "fs", "brk", "brk_base", "threads", "futexes",
-                 "_futex_spins", "next_tid", "signals", "sigmask", "sockets", "next_sock", "net",
+                 "_futex_spins", "next_tid", "signals", "sigmask", "sockets", "next_sock", "net", "net_log",
                  "auxv", "tls", "syscall_trace", "syscall_policy", "syscall_hooks")
 
     def __init__(self):
@@ -56,6 +56,7 @@ class _OsState:
         self.next_fd: int = 3
         self.mmaps: List[dict] = []          # [{base,size,prot,fd?}]
         self.mmap_next: int = MMAP_ARENA
+        self.large_mmap_next: int = 0x20_0000_0000
         self.config: Dict[str, object] = {
             "uid": 10234, "pid": 1234, "tid": 1234,
             "statbuf_len": 128, "links": {},
@@ -82,6 +83,7 @@ class _OsState:
         self.sockets: Dict[int, dict] = {}       # OS-8: fd -> socket
         self.next_sock: int = 0
         self.net = None                          # OS-8: virtueller Netz-Stack
+        self.net_log = None                      # Schritt 4c: optionale Java-NetLog-Anbindung
         self.auxv: List = []                     # OS-5: auxv-Vektor
         self.tls: int = 0                        # OS-4: TPIDR_EL0
         self.syscall_trace: List[dict] = []      # OS-9: Debugger-/Proben-Zeitachse
@@ -101,6 +103,10 @@ class NativeOsService:
         if st is None:
             st = _OsState()
             eng._os = st
+        try:
+            st.eng = eng
+        except Exception:
+            pass
         return st
 
     # ---- Umgebung / VFS -------------------------------------------------
@@ -153,6 +159,11 @@ class NativeOsService:
                 st.rng = int(config["rand_seed"]) & _M64
         if handler is None:
             handler = LinuxArm64SyscallHandler(st)
+        try:
+            handler.eng = eng
+            handler._eng = eng
+        except Exception:
+            pass
         st.handler = handler
 
         pol: Dict[int, object] = {}

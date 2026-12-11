@@ -149,7 +149,7 @@ class NativeFfiService:
                     r_offset, r_info, _add = struct.unpack_from("<QQq", data, base)
                     rtype = r_info & 0xffffffff
                     rsym = r_info >> 32
-                    if rtype in (_R_GLOB_DAT, _R_JUMP_SLOT):
+                    if rtype in (_R_GLOB_DAT, _R_JUMP_SLOT, 257):
                         nm = symname(rsym)
                         if nm:
                             out.append((int(r_offset), nm))

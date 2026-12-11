@@ -85,6 +85,32 @@ def _node_from_el(el):
     cls = _short_tag(el.tag)
     n = ViewNode(cls=cls)
     raw_tag = str(el.tag or "")
+    xml_attrs = {}
+    xml_attr_list = []
+    for _ak, _av in (el.attrib or {}).items():
+        if _av is None:
+            continue
+        _sval = str(_av)
+        if _ak.startswith(_NS):
+            _loc = _ak[len(_NS):]
+            xml_attrs[f"android:{_loc}"] = _sval
+            xml_attrs.setdefault(_loc, _sval)
+            xml_attr_list.append(("http://schemas.android.com/apk/res/android", _loc, _sval))
+        elif _ak.startswith(_NS_APP):
+            _loc = _ak[len(_NS_APP):]
+            xml_attrs[f"app:{_loc}"] = _sval
+            xml_attrs.setdefault(_loc, _sval)
+            xml_attr_list.append(("http://schemas.android.com/apk/res-auto", _loc, _sval))
+        elif _ak.startswith("{"):
+            _ns_u, _loc = _ak[1:].split("}", 1)
+            xml_attrs[_loc] = _sval
+            xml_attr_list.append((_ns_u, _loc, _sval))
+        else:
+            xml_attrs[_ak] = _sval
+            xml_attr_list.append(("", _ak, _sval))
+    if xml_attrs:
+        n.props["$xml_attrs"] = xml_attrs
+        n.props["$xml_attr_list"] = xml_attr_list
     if cls in _NON_VISUAL_HELPER:
         n.props["non_visual"] = True
         n.visible = False
@@ -110,6 +136,9 @@ def _node_from_el(el):
     tid = _attr(el, "id")
     if tid:
         n.vid = tid.split("/")[-1]
+    vtag = _attr(el, "tag")
+    if vtag:
+        n.props["tag"] = vtag
     txt = _attr(el, "text")
     if txt:
         n.text = txt
@@ -424,6 +453,19 @@ def _node_from_el(el):
         if _ge:
             _gev = _parse_dp_val(_ge)
             n.props["$cl_guide_end"] = _gev if _gev is not None else _ge
+    if cls == "Barrier":
+        _bd = (_attr_any(el, "barrierDirection") or "start").strip().lower()
+        n.props["$cl_barrier_dir"] = _bd
+        _brids = (_attr_any(el, "constraint_referenced_ids") or "").strip()
+        if _brids:
+            n.props["$cl_barrier_ids"] = [t.strip().split("/")[-1] for t in _brids.split(",") if t.strip()]
+    if cls == "ViewStub":
+        _vsl = (_attr_any(el, "layout") or "").strip()
+        if _vsl:
+            n.props["viewstub_layout"] = _vsl
+        _vsi = (_attr_any(el, "inflatedId") or "").strip()
+        if _vsi:
+            n.props["viewstub_inflated_id"] = _vsi.split("/")[-1]
     for child in el:
         if isinstance(child.tag, str):
             n.add(_node_from_el(child))
@@ -532,36 +574,190 @@ def _propagate_card_button_labels(node):
         _propagate_card_button_labels(c)
 
 
-def parse_layout_xml(xml_text):
-    """Android-XML-Layout-Text -> Wurzel-ViewNode (oder None)."""
-    try:
-        root = ET.fromstring(xml_text)
-    except Exception:
+_ARSC_CACHE = {}
+
+
+def _load_arsc_cached(app_root):
+    if not app_root:
         return None
-    node = _node_from_el(root)
-    if node is not None:
-        _propagate_card_button_labels(node)
-    return node
+    if app_root in _ARSC_CACHE:
+        return _ARSC_CACHE[app_root]
+    raw = None
+    arsc_p = os.path.join(app_root, "resources.arsc")
+    if os.path.isfile(arsc_p):
+        try:
+            with open(arsc_p, "rb") as f:
+                raw = f.read()
+        except Exception:
+            raw = None
+    elif os.path.isfile(app_root) and str(app_root).lower().endswith(".apk"):
+        try:
+            import zipfile as _zf
+            with _zf.ZipFile(app_root, "r") as zf:
+                if "resources.arsc" in zf.namelist():
+                    raw = zf.read("resources.arsc")
+        except Exception:
+            raw = None
+    parsed = None
+    if raw:
+        try:
+            from core.java.axml_parser import parse_arsc
+            parsed = parse_arsc(raw)
+        except Exception:
+            parsed = None
+    _ARSC_CACHE[app_root] = parsed
+    return parsed
+
+
+def _find_res_file(rdir, kind, filename):
+    if not rdir or not filename:
+        return None
+    direct = os.path.join(rdir, kind, filename)
+    if os.path.isfile(direct):
+        return direct
+    if not os.path.isdir(rdir):
+        return None
+    prefix = kind + "-"
+    try:
+        candidates = sorted(
+            d for d in os.listdir(rdir)
+            if d.startswith(prefix) and os.path.isdir(os.path.join(rdir, d))
+        )
+    except Exception:
+        candidates = []
+    # Bevorzuge gaengige Default-Qualifier vor spezialisierten
+    for cand_dir in candidates:
+        p = os.path.join(rdir, cand_dir, filename)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _collect_styles_map(app_root):
+    styles = {}
+    arsc = _load_arsc_cached(app_root)
+    if isinstance(arsc, dict) and arsc.get("styles"):
+        styles.update(arsc["styles"])
+    rdir = _res_dir(app_root)
+    if rdir and os.path.isdir(rdir):
+        val_dirs = ["values"] + sorted(
+            d for d in os.listdir(rdir)
+            if d.startswith("values-") and os.path.isdir(os.path.join(rdir, d))
+        )
+        for vd in val_dirs:
+            sp = os.path.join(rdir, vd, "styles.xml")
+            if not os.path.isfile(sp):
+                continue
+            try:
+                for st_el in ET.parse(sp).getroot().findall("style"):
+                    sname = st_el.get("name")
+                    if not sname:
+                        continue
+                    parent = (st_el.get("parent") or "").strip()
+                    if parent.startswith("@style/"):
+                        parent = parent[len("@style/"):]
+                    items = {}
+                    for it in st_el.findall("item"):
+                        iname = (it.get("name") or "").strip()
+                        ival = (it.text or "").strip()
+                        if iname and ival:
+                            items[iname] = ival
+                    styles[sname] = {"parent": parent, "items": items}
+            except Exception:
+                pass
+    return styles
+
+
+def _merge_style_chain(styles, sname, depth=0):
+    if depth > 8 or not sname or not isinstance(styles, dict):
+        return {}
+    entry = styles.get(sname)
+    if not entry:
+        if "." in sname:
+            return _merge_style_chain(styles, sname.rsplit(".", 1)[0], depth + 1)
+        return {}
+    merged = {}
+    par = entry.get("parent") or (sname.rsplit(".", 1)[0] if "." in sname else "")
+    if par and par != sname:
+        merged.update(_merge_style_chain(styles, par, depth + 1))
+    merged.update(entry.get("items") or {})
+    return merged
+
+
+def _apply_styles_to_xml(el, styles):
+    if el is None or not styles:
+        return
+    st_ref = (el.get("style") or "").strip()
+    if st_ref.startswith("@style/"):
+        sname = st_ref[len("@style/"):]
+        props = _merge_style_chain(styles, sname)
+        for k, v in props.items():
+            if k.startswith("android:"):
+                attr_k = "{http://schemas.android.com/apk/res/android}" + k[len("android:"):]
+            elif k.startswith("app:"):
+                attr_k = "{http://schemas.android.com/apk/res-auto}" + k[len("app:"):]
+            elif ":" not in k:
+                attr_k = "{http://schemas.android.com/apk/res/android}" + k
+            else:
+                attr_k = k
+            if attr_k not in el.attrib and k not in el.attrib:
+                el.set(attr_k, v)
+    for ch in el:
+        _apply_styles_to_xml(ch, styles)
+
+
+def parse_layout_bytes(raw, id_to_name=None, styles=None):
+    """Parst Android-Text-XML oder binaires AXML (0x0003) -> Wurzel-ViewNode."""
+    if not raw:
+        return None
+    root = None
+    try:
+        from core.java.axml_parser import is_binary_xml, parse_axml
+        if isinstance(raw, (bytes, bytearray)) and is_binary_xml(raw):
+            root = parse_axml(bytes(raw), id_to_name=id_to_name)
+    except Exception:
+        root = None
+    if root is None:
+        try:
+            txt = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            root = ET.fromstring(txt)
+        except Exception:
+            return None
+    if styles:
+        _apply_styles_to_xml(root, styles)
+    return _node_from_el(root)
+
+
+def parse_layout_xml(xml_text, styles=None):
+    """Android-XML-Layout-Text -> Wurzel-ViewNode (oder None)."""
+    return parse_layout_bytes(xml_text, styles=styles)
 
 
 def build_resmap(app_root):
-    """layout res_id(int) -> Layout-Name, aus res/values/public.xml (apktool/apkeditor)."""
+    """layout res_id(int) -> Layout-Name, aus res/values/public.xml oder resources.arsc."""
     idmap = {}
     pub = os.path.join(_res_dir(app_root), "values", "public.xml")
-    if not os.path.isfile(pub):
-        return idmap
-    try:
-        t = ET.parse(pub)
-        for el in t.getroot():
-            if el.get("type") == "layout":
-                rid = el.get("id")
-                name = el.get("name")
-                try:
-                    idmap[int(rid, 16)] = name
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    if os.path.isfile(pub):
+        try:
+            t = ET.parse(pub)
+            for el in t.getroot():
+                if el.get("type") == "layout":
+                    rid = el.get("id")
+                    name = el.get("name")
+                    try:
+                        idmap[int(rid, 16)] = name
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    if not idmap:
+        arsc = _load_arsc_cached(app_root)
+        if isinstance(arsc, dict):
+            types = arsc.get("id_to_type") or {}
+            names = arsc.get("id_to_name") or {}
+            for rid, tp in types.items():
+                if tp == "layout" and rid in names:
+                    idmap[rid] = names[rid].split("/")[-1]
     return idmap
 
 
@@ -588,21 +784,28 @@ _ANDROID_R_IDS = {
 
 
 def build_id_map(app_root):
-    """id res_id(int) -> id-Name, aus res/values/public.xml (type='id') + android.R.id."""
+    """id res_id(int) -> id-Name, aus res/values/public.xml oder resources.arsc + android.R.id."""
     idmap = dict(_ANDROID_R_IDS)
     pub = os.path.join(_res_dir(app_root), "values", "public.xml")
-    if not os.path.isfile(pub):
-        return idmap
-    try:
-        t = ET.parse(pub)
-        for el in t.getroot():
-            if el.get("type") == "id":
-                try:
-                    idmap[int(el.get("id"), 16)] = el.get("name")
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    if os.path.isfile(pub):
+        try:
+            t = ET.parse(pub)
+            for el in t.getroot():
+                if el.get("type") == "id":
+                    try:
+                        idmap[int(el.get("id"), 16)] = el.get("name")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    else:
+        arsc = _load_arsc_cached(app_root)
+        if isinstance(arsc, dict):
+            types = arsc.get("id_to_type") or {}
+            names = arsc.get("id_to_name") or {}
+            for rid, tp in types.items():
+                if tp == "id" and rid in names:
+                    idmap[rid] = names[rid].split("/")[-1]
     return idmap
 
 
@@ -662,8 +865,17 @@ def build_string_map(app_root):
         except Exception:
             pass
     name2text = {}
-    sx = os.path.join(rdir, "values", "strings.xml")
-    if os.path.isfile(sx):
+    arsc = _load_arsc_cached(app_root)
+    if isinstance(arsc, dict) and arsc.get("strings"):
+        name2text.update(arsc["strings"])
+    if isinstance(arsc, dict) and not id2name:
+        types = arsc.get("id_to_type") or {}
+        names = arsc.get("id_to_name") or {}
+        for rid, tp in types.items():
+            if tp == "string" and rid in names:
+                id2name[rid] = names[rid].split("/")[-1]
+    sx = _find_res_file(rdir, "values", "strings.xml")
+    if sx and os.path.isfile(sx):
         try:
             t = ET.parse(sx)
             for el in t.getroot():
@@ -930,7 +1142,7 @@ def _resolve_refs(node, name2text, resolver=None):
     v = getattr(node, "text", None)
     if isinstance(v, str) and v.startswith("@string/"):
         node.text = _resolve_string_chain(v, name2text)
-    for pkey in ("hint", "desc"):
+    for pkey in ("hint", "desc", "tag"):
         hv = node.props.get(pkey)
         if isinstance(hv, str) and hv.startswith("@string/"):
             node.props[pkey] = _resolve_string_chain(hv, name2text)
@@ -1030,9 +1242,16 @@ def _expand_includes(app_root, node, depth=0):
                     with open(ipath, encoding="utf-8", errors="replace") as f:
                         inc_node = parse_layout_xml(f.read())
                     if inc_node is not None:
+                        _expand_includes(app_root, inc_node, depth + 1)
+                        if inc_node.cls == "merge":
+                            for _mc in list(inc_node.children):
+                                _mc._parent = node
+                                new_children.append(_mc)
+                            continue
                         if c.vid and not inc_node.vid:
                             inc_node.vid = c.vid
-                        _expand_includes(app_root, inc_node, depth + 1)
+                        if "tag" in c.props and "tag" not in inc_node.props:
+                            inc_node.props["tag"] = c.props["tag"]
                         inc_node._parent = node
                         new_children.append(inc_node)
                         continue
@@ -1045,7 +1264,7 @@ def _expand_includes(app_root, node, depth=0):
 
 
 def inflate_res(app_root, res_id, idmap=None, _depth=0):
-    """res_id(int) -> ViewNode-Baum aus res/layout/<name>.xml (oder None)."""
+    """res_id(int) -> ViewNode-Baum aus res/layout*/<name>.xml oder APK binary AXML."""
     if idmap is None:
         idmap = build_resmap(app_root)
     try:
@@ -1054,12 +1273,36 @@ def inflate_res(app_root, res_id, idmap=None, _depth=0):
         name = None
     if not name:
         return None
-    path = os.path.join(_res_dir(app_root), "layout", name + ".xml")
-    if not os.path.isfile(path):
+    rdir = _res_dir(app_root)
+    path = _find_res_file(rdir, "layout", name + ".xml")
+    raw = None
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except Exception:
+            raw = None
+    elif app_root and os.path.isfile(app_root) and str(app_root).lower().endswith(".apk"):
+        try:
+            import zipfile as _zf
+            with _zf.ZipFile(app_root, "r") as zf:
+                cand = f"res/layout/{name}.xml"
+                if cand in zf.namelist():
+                    raw = zf.read(cand)
+                else:
+                    for zn in sorted(zf.namelist()):
+                        if zn.startswith("res/layout-") and zn.endswith(f"/{name}.xml"):
+                            raw = zf.read(zn)
+                            break
+        except Exception:
+            raw = None
+    if not raw:
         return None
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            node = parse_layout_xml(f.read())
+        arsc = _load_arsc_cached(app_root)
+        id_to_name = arsc.get("id_to_name") if isinstance(arsc, dict) else None
+        styles = _collect_styles_map(app_root)
+        node = parse_layout_bytes(raw, id_to_name=id_to_name, styles=styles)
         if node is not None:
             _expand_includes(app_root, node, _depth)
             name2text = {}
@@ -1089,7 +1332,6 @@ def inflate_res(app_root, res_id, idmap=None, _depth=0):
                 resolver = None
             if name2text or resolver is not None:
                 _resolve_refs(node, name2text, resolver=resolver)
-            _propagate_card_button_labels(node)
         return node
     except Exception:
         return None
@@ -1191,3 +1433,222 @@ def build_pref_style_map(app_root):
     out = {"by_attr": by_attr, "by_layout_name": layout_by_name, "by_attr_name": attr_by_name}
     _PREF_STYLE_CACHE[app_root] = out
     return out
+
+
+_RES_EXTRA_CACHE = {}
+
+
+def build_font_map(app_root):
+    """font res_id(int) -> 'res/font/<name><ext>' via public.xml(type='font')."""
+    if not app_root:
+        return {}
+    ckey = ("font", app_root)
+    if ckey in _RES_EXTRA_CACHE:
+        return _RES_EXTRA_CACHE[ckey]
+    rdir, id2name = _public_type_map(app_root, "font")
+    fdir = os.path.join(rdir, "font")
+    out = {}
+    for rid, nm in id2name.items():
+        path_rel = f"res/font/{nm}.xml"
+        for ext in (".ttf", ".otf", ".ttc", ".xml"):
+            if os.path.isfile(os.path.join(fdir, nm + ext)):
+                path_rel = f"res/font/{nm}{ext}"
+                break
+        out[rid] = path_rel
+    _RES_EXTRA_CACHE[ckey] = out
+    return out
+
+
+def _parse_hex_argb(raw):
+    s = (raw or "").strip()
+    if not s.startswith("#"):
+        return None
+    hx = s[1:]
+    try:
+        if len(hx) == 3:
+            r, g, b = (int(c * 2, 16) for c in hx)
+            val = (0xFF << 24) | (r << 16) | (g << 8) | b
+        elif len(hx) == 4:
+            a, r, g, b = (int(c * 2, 16) for c in hx)
+            val = (a << 24) | (r << 16) | (g << 8) | b
+        elif len(hx) == 6:
+            val = 0xFF000000 | int(hx, 16)
+        elif len(hx) == 8:
+            val = int(hx, 16)
+        else:
+            return None
+        return val - 0x100000000 if val >= 0x80000000 else val
+    except Exception:
+        return None
+
+
+def build_color_map(app_root):
+    """(id2color, name2color): color res_id(int)->signed ARGB int via public.xml(type=color) + colors.xml."""
+    if not app_root:
+        return {}, {}
+    ckey = ("color", app_root)
+    if ckey in _RES_EXTRA_CACHE:
+        return _RES_EXTRA_CACHE[ckey]
+    rdir, id2name = _public_type_map(app_root, "color")
+    raw_map = {"white": "#ffffff", "black": "#000000", "transparent": "#00000000"}
+    cx = os.path.join(rdir, "values", "colors.xml")
+    if os.path.isfile(cx):
+        try:
+            for el in ET.parse(cx).getroot():
+                if (el.tag == "color" or (el.tag == "item" and el.get("type") == "color")) and el.get("name"):
+                    raw_map[el.get("name")] = (el.text or "").strip()
+        except Exception:
+            pass
+    name2col = {}
+    for k, val in raw_map.items():
+        cur = val
+        for _ in range(5):
+            if cur.startswith("@color/"):
+                nxt = raw_map.get(cur[len("@color/"):])
+                if nxt is None or nxt == cur:
+                    break
+                cur = nxt
+            elif cur.startswith("@android:color/"):
+                nxt = raw_map.get(cur[len("@android:color/"):])
+                if nxt is None or nxt == cur:
+                    break
+                cur = nxt
+            else:
+                break
+        parsed = _parse_hex_argb(cur)
+        if parsed is not None:
+            name2col[k] = parsed
+    id2col = {rid: name2col[nm] for rid, nm in id2name.items() if nm in name2col}
+    out = (id2col, name2col)
+    _RES_EXTRA_CACHE[ckey] = out
+    return out
+
+
+def build_dimen_map(app_root):
+    """(id2px, name2px): dimen res_id(int)->float px via public.xml(type=dimen) + dimens.xml."""
+    if not app_root:
+        return {}, {}
+    ckey = ("dimen", app_root)
+    if ckey in _RES_EXTRA_CACHE:
+        return _RES_EXTRA_CACHE[ckey]
+    rdir, id2name = _public_type_map(app_root, "dimen")
+    raw_map = {}
+    dx = os.path.join(rdir, "values", "dimens.xml")
+    if os.path.isfile(dx):
+        try:
+            for el in ET.parse(dx).getroot():
+                if (el.tag == "dimen" or (el.tag == "item" and el.get("type") == "dimen")) and el.get("name"):
+                    raw_map[el.get("name")] = (el.text or "").strip()
+        except Exception:
+            pass
+    name2px = {}
+    for k, val in raw_map.items():
+        cur = val
+        for _ in range(5):
+            if cur.startswith("@dimen/"):
+                nxt = raw_map.get(cur[len("@dimen/"):])
+                if nxt is None or nxt == cur:
+                    break
+                cur = nxt
+            else:
+                break
+        s = cur.strip().lower()
+        try:
+            if s.endswith("dip"):
+                name2px[k] = float(s[:-3]) * 2.75
+            elif s.endswith("dp") or s.endswith("sp"):
+                name2px[k] = float(s[:-2]) * 2.75
+            elif s.endswith("px"):
+                name2px[k] = float(s[:-2])
+            else:
+                name2px[k] = float(s)
+        except Exception:
+            pass
+    id2px = {rid: name2px[nm] for rid, nm in id2name.items() if nm in name2px}
+    out = (id2px, name2px)
+    _RES_EXTRA_CACHE[ckey] = out
+    return out
+
+
+def build_theme_attr_map(app_root):
+    """Parst res/values/styles.xml (+ Manifest-Theme) -> flache attr_name -> raw_value Map."""
+    if not app_root:
+        return {}
+    ckey = ("theme_attrs", app_root)
+    if ckey in _RES_EXTRA_CACHE:
+        return _RES_EXTRA_CACHE[ckey]
+    rdir = _res_dir(app_root)
+    styles = {}
+    for fname in ("styles.xml", "themes.xml"):
+        st_path = os.path.join(rdir, "values", fname)
+        if not os.path.isfile(st_path):
+            continue
+        try:
+            for st_el in ET.parse(st_path).getroot().findall("style"):
+                sname = st_el.get("name")
+                if not sname:
+                    continue
+                parent = st_el.get("parent") or ""
+                if parent.startswith("@style/"):
+                    parent = parent[len("@style/"):]
+                items = {}
+                for it in st_el.findall("item"):
+                    iname = it.get("name")
+                    ival = (it.text or "").strip()
+                    if iname and ival:
+                        items[iname] = ival
+                prev = styles.get(sname)
+                if prev:
+                    prev["items"].update(items)
+                    if parent:
+                        prev["parent"] = parent
+                else:
+                    styles[sname] = {"parent": parent, "items": items}
+        except Exception:
+            pass
+
+    app_themes = []
+    for mcand in (
+        os.path.join(app_root, "AndroidManifest.xml"),
+        os.path.join(app_root, "resources", "package_1", "AndroidManifest.xml"),
+    ):
+        if os.path.isfile(mcand):
+            try:
+                mroot = ET.parse(mcand).getroot()
+                ns_t = _NS + "theme"
+                app_el = mroot.find("application")
+                if app_el is not None and app_el.get(ns_t):
+                    app_themes.append(app_el.get(ns_t))
+                for act_el in mroot.findall(".//activity"):
+                    if act_el.get(ns_t):
+                        app_themes.append(act_el.get(ns_t))
+            except Exception:
+                pass
+            break
+
+    merged = {}
+
+    def _collect(sname, seen):
+        if not sname or sname in seen:
+            return
+        seen.add(sname)
+        entry = styles.get(sname)
+        if entry:
+            if entry["parent"]:
+                _collect(entry["parent"], seen)
+            elif "." in sname:
+                _collect(sname.rsplit(".", 1)[0], seen)
+            for k, v in entry["items"].items():
+                merged[k] = v
+                if k.startswith("android:"):
+                    merged.setdefault(k[len("android:"):], v)
+
+    # Zuerst App-Themes, danach sonstige AppTheme/Theme-Stile als Fallback
+    for raw_t in app_themes:
+        tname = raw_t[len("@style/"):] if raw_t.startswith("@style/") else raw_t
+        _collect(tname, set())
+    for sname in list(styles):
+        if "Theme" in sname or "AppTheme" in sname:
+            _collect(sname, set())
+    _RES_EXTRA_CACHE[ckey] = merged
+    return merged

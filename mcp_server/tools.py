@@ -1811,8 +1811,7 @@ def history_list(ctx, limit=20):
 
 
 def history_add(ctx, name, result, observation="", patches=None):
-    """Analyse-Ergebnis/Beobachtung als Historien-Eintrag sichern (JSON + Kippy_RE_Log.md) —
-    entspricht 'Session permanent sichern'."""
+    """Analyse-Ergebnis/Beobachtung als Historien-Eintrag sichern (RE_History.json + RE_Log.md)."""
     import datetime
     from services.history_service import HistoryManager
     if isinstance(patches, str):
@@ -1832,7 +1831,7 @@ def history_add(ctx, name, result, observation="", patches=None):
         "patches": patches or [],
     }
     h.add_record(rec)
-    return f"Historien-Eintrag {rec['id']} gesichert (RE_History.json + Kippy_RE_Log.md)."
+    return f"Historien-Eintrag {rec['id']} gesichert (RE_History.json)."
 
 
 def mcp_guide(ctx):
@@ -2515,15 +2514,11 @@ def _native_appsrc(ctx):
 
 
 def _native_registry(ctx):
-    """Lazy UnpackRegistry (Ordner-Scan native_plugins/). Prozess-weit gecacht."""
+    """Lazy UnpackRegistry (Schritt 4a: ohne automatischen Scan externer Entpacker)."""
     reg = _NATIVE_REG.get("reg")
     if reg is None:
         from core.native.unpack import UnpackRegistry
         reg = UnpackRegistry()
-        try:
-            reg.discover(os.path.join(_native_base(ctx), "native_plugins"))
-        except Exception:
-            pass
         _NATIVE_REG["reg"] = reg
     return reg
 
@@ -3633,10 +3628,10 @@ def native_resolveptr(ctx, path, addr=None, around=None, radius=64):
 
 
 # ---- M.xx native.dbg_* (O) — geteilte Debug-Sitzung GUI<->KI --------------------
-_DBG_SESSION_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "secrets", "probe", "out", "dbg")
-_STUDIO_SESSION_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "secrets", "probe", "out", "studio")
-_OS_SESSION_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "secrets", "probe", "out", "os")
-_RECIPES_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "secrets", "probe", "out", "workflow_recipes.json")
+_DBG_SESSION_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "debug_sync", "dbg")
+_STUDIO_SESSION_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "debug_sync", "studio")
+_OS_SESSION_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "debug_sync", "os")
+_RECIPES_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "debug_sync", "workflow_recipes.json")
 
 
 def _dbg_folder(folder):
@@ -3764,11 +3759,11 @@ def native_dbg_resume(ctx, folder=None, budget=4000, mode=None):
 
 
 def _jni_lib_path():
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "tools", "lib", "libdb0c.so")
+    # Schritt 4a: Kein zielspezifischer libdb0c.so-Default; Pfad explizit ueber `lib=` oder `active_lib` liefern.
+    return ""
 
 
-def native_jni_run(ctx, budget=400000, stop_at_rasp=True, lib=None):
+def native_jni_run(ctx, budget=400000, stop_at_rasp=False, lib=None):
     """JNI_OnLoad mit Fake-JNIEnv + Reloc + Import-Wiring emulieren (read-only Analyse).
     Fortschritt/Stop + JNI-Call-Map; stop_at_rasp haelt an den 4 RASP-Routinen an."""
     try:
@@ -3794,7 +3789,7 @@ def native_jni_run(ctx, budget=400000, stop_at_rasp=True, lib=None):
     entry = svc.resolve_entry("JNI_OnLoad", img)
     tr = NativeTraceService(publish=False)
     tr.begin(eng, entry, args=[Jm.VM_OBJ], faithful=True)
-    bps = [0x8e158, 0x3e7d8, 0x37cd4, 0x37b88] if stop_at_rasp else []
+    bps = []
     r = tr.run(eng, breakpoints=bps, maxins=int(budget), mode="block")
     globals()["_LAST_JNI"] = jni
     stop = ("rasp_bp" if r.get("paused") else "done" if r.get("done")
@@ -3815,7 +3810,7 @@ def native_jni_run(ctx, budget=400000, stop_at_rasp=True, lib=None):
 
 
 def native_dispatch_trace(ctx, budget=3000000, run_into_trap=True, lib=None,
-                          vt_base=0x137740, lo=0x136000, hi=0x13a000, cap=1200):
+                          vt_base=0, lo=0, hi=0, cap=1200):
     """CFF-2D-vtable Dispatch-Tracer: JNI_OnLoad emulieren und jeden vtable-Dispatch
     (Slot/idx1/col/Wert/leer/Taint/x19/x20) protokollieren. Liefert Summary + erste getaintete
     Divergenz + ersten leeren Slot (Trap) + Dispatch-Liste. read-only."""
@@ -3951,11 +3946,11 @@ def native_survive_run(ctx, budget=8000000, lib=None):
             "syscall_count": len(slog), "syscalls": syscalls, "jni": jni_out}
 
 
-# Plausible, geraetetypische /proc/self/maps-Stichprobe (Fake-Umgebung, WS-E3).
+# Plausible, generische /proc/self/maps-Stichprobe.
 _DEFAULT_FAKE_MAPS = (
     "12c00000-12e00000 rw-p 00000000 00:00 0 [anon:dalvik-main space]\n"
-    "7000000000-7000135000 r-xp 00000000 fd:00 1  /data/app/base.apk!/lib/arm64-v8a/libdb0c.so\n"
-    "7000135000-7000140000 rw-p 00135000 fd:00 1  /data/app/base.apk!/lib/arm64-v8a/libdb0c.so\n"
+    "7000000000-7000135000 r-xp 00000000 fd:00 1  /data/app/base.apk!/lib/arm64-v8a/libnative.so\n"
+    "7000135000-7000140000 rw-p 00135000 fd:00 1  /data/app/base.apk!/lib/arm64-v8a/libnative.so\n"
     "7fffffe000-8000000000 rw-p 00000000 00:00 0 [stack]\n"
 )
 
@@ -4104,7 +4099,7 @@ def native_os_attach(ctx, entry="JNI_OnLoad", maps=None, vfs=None, config=None,
 
 def native_os_summary(ctx):
     """Read-only: letzte OS-Substrat-Summary (coverage/trace/net/threads/signals/auxv/policy) aus der
-    letzten native.os_attach-Session lesen (secrets/probe/out/os/last_summary.json).
+    letzten native.os_attach-Session lesen (data/debug_sync/os/last_summary.json).
 
     POLICY-EBENEN (wichtig, zwei getrennte Schichten):
       1) Seed-Policy  — NR-NUMMERN-keyed {default_ret, by_nr}, geraeteechte svc-Rueckgaben
@@ -4152,7 +4147,7 @@ def native_os_config_set(ctx, config=None, base_seq=None, force=False):
 
 def _syscall_policy_path():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "secrets", "probe", "out", "syscall_policy.json")
+    return os.path.join(root, "data", "debug_sync", "syscall_policy.json")
 
 
 # geraeteechte Default-Policy (nicht-root, SELinux vorhanden, plausible IDs)
@@ -4212,10 +4207,10 @@ def native_syscall_policy_set(ctx, policy=None, preset=None):
     return {"ok": True, "path": path, "policy": pol}
 
 
-_DEVIRT_FUNCS = {"onSearchResult": 0x3ee94, "getOptionsList": 0x43a48}
+_DEVIRT_FUNCS = {}
 
 
-def native_devirt(ctx, entry="onSearchResult", budget=4000000, lib=None,
+def native_devirt(ctx, entry="JNI_OnLoad", budget=4000000, lib=None,
                   input_str="0123456789ABCDEF", max_unique=40, runs=1, lift_max=25000):
     """Devirtualizer (v2): eine OLLVM-control-flow-flattened Funktion entflachen. entry =
     'JNI_OnLoad' | 'onSearchResult' | 'getOptionsList' | Hex-Adresse. Fuer Unterfunktionen wird
@@ -4386,7 +4381,7 @@ _WORKFLOWS = {
                  "info": ("WAS: Laedt eine native .so (AArch64) ins Studio, baut den XREF/CallGraph-Index "
                           "und merkt sie als AKTIVE Lib fuer alle folgenden Workflows.\n"
                           "WIE: ELF parsen (Segmente/Symbole/Entry) + Index (SHA-gegatet gecacht); der Pfad "
-                          "wird nach secrets/probe/out/active_lib.txt geschrieben.\n"
+                          "wird nach data/debug_sync/active_lib.txt geschrieben.\n"
                           "ANWENDUNG: Feld 'Lib-Pfad' = Pfad zur .so (leer = zuletzt aktive, sonst Default "
                           "libdb0c). ZUERST ausfuehren, wenn du ein neues Ziel analysierst.\n"
                           "ERGEBNIS: ELF-Kurzinfo + Index-Status; danach arbeiten run_fn/devirt/gate2/jni "
@@ -4456,7 +4451,7 @@ _WORKFLOWS = {
 _WORKFLOW_ORDER = ["open_lib", "run_fn", "devirt", "gate2", "jni"]
 
 
-def native_devirt_hybrid(ctx, entry="onSearchResult", budget=4000000, lib=None,
+def native_devirt_hybrid(ctx, entry="JNI_OnLoad", budget=4000000, lib=None,
                          input_str="0123456789ABCDEF", max_blocks=400, max_unique=48):
     """Hybrid-Devirt (N5/M7): statischer Dispatch-Graph (`devirt_static`) ⊕ getracter Branch-Zustand
     (EIN Lauf mit `dispatch_trace`+`survive`). Loest register-abhaengige Branch-Points und statische
@@ -4527,7 +4522,7 @@ def native_devirt_hybrid(ctx, entry="onSearchResult", budget=4000000, lib=None,
     return out
 
 
-def native_devirt_static(ctx, entry="onSearchResult", max_blocks=400, lib=None):
+def native_devirt_static(ctx, entry="JNI_OnLoad", max_blocks=400, lib=None):
     """Statischer Devirtualizer: baut den Dispatch-Graphen einer OLLVM-geflachten Funktion
     **ohne Lauf der Zielfunktion** — rein aus Disasm + den (einmalig per Init gesetzten)
     .data-State-Keys. Loest 1D-madd-Tabellen (0x134f48) UND 2D-smaddl-Vtable (0x137740) auf;
@@ -4579,7 +4574,7 @@ def native_devirt_static(ctx, entry="onSearchResult", max_blocks=400, lib=None):
     return g
 
 
-_ACTIVE_LIB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "secrets", "probe", "out", "active_lib.txt")
+_ACTIVE_LIB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "debug_sync", "active_lib.txt")
 
 
 def _active_lib():
@@ -4818,18 +4813,18 @@ def native_jni_smali(ctx, cls, name, sig):
 
 def _ckpt_dir():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    d = os.path.join(root, "secrets", "probe", "out", "dbg_checkpoints")
+    d = os.path.join(root, "data", "debug_sync", "dbg_checkpoints")
     os.makedirs(d, exist_ok=True)
     return d
 
 
 def _dbg_live_dir():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "secrets", "probe", "out", "dbg")
+    return os.path.join(root, "data", "debug_sync", "dbg")
 
 
 def native_dbg_ckpt_list(ctx):
-    """Benannte Debug-Checkpoints auflisten (Ordner unter secrets/probe/out/dbg_checkpoints/)."""
+    """Benannte Debug-Checkpoints auflisten (Ordner unter data/debug_sync/dbg_checkpoints/)."""
     import json
     base = _ckpt_dir()
     out = []
@@ -5159,7 +5154,7 @@ def native_app_lifecycle_run(ctx, studio_root=None, zone="original", entry=None,
 
 # ===== Gläserner App-Lauf (MCP-Parität zum GUI-Gläsern-Lauf) =================
 _GLASS_SESSION_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                     "secrets", "probe", "out", "glass")
+                                     "data", "debug_sync", "glass")
 
 # In-memory Zustand der letzten gläsernen UI + Session: erlaubt MCP-Interaktion
 # (render/tap/key/clock/step/reverse_step/goto/inspect) ohne erneuten Lauf.
@@ -5444,16 +5439,17 @@ def _sync_headless_glass_outputs(ctx=None):
         elif isinstance(devs_obj, (list, tuple)):
             payload["deviations"] = list(devs_obj)
     try:
+        from core.util.redactor import redact_obj
         os.makedirs(out_dir, exist_ok=True)
         if net_log is not None:
             _atomic_write_json(
                 os.path.join(out_dir, "last_net_log.json"),
-                net_log.to_list(),
+                redact_obj(net_log.to_list()),
                 indent=1,
             )
         _atomic_write_json(
             os.path.join(out_dir, "live_state.json"),
-            payload,
+            redact_obj(payload),
             indent=1,
         )
     except Exception:
@@ -5487,8 +5483,9 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
                      action_points=None, net_replay=None, max_steps=400000,
                      seam_profile="self_cache", java_cutoffs=None, jni_cutoffs=None,
                      net_condition=None, instance_id=None, native_fusion=False,
-                     virtual_clock=None, net_mode="mock", record_timeline=False,
-                     persist_session=None, max_wall_s=30.0):
+                     virtual_clock=None, net_mode=None, record_timeline=False,
+                     persist_session=None, max_wall_s=30.0, watchpoints=None,
+                     keep_paused=False):
     """Gläserner App-Lauf über MCP via GlassAppRunner: Lifecycle durch JavaDebugger + View-/Netz-/Clock-Recorder
     + konfigurierbare 2-Ebenen-Seams + NetCondition (online/throttled/offline/timeout) + Instanz/Fork + explizitem persist_session Opt-In."""
     import json
@@ -5522,7 +5519,7 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
 
     for nm, raw in (("action_points", action_points), ("net_replay", net_replay),
                     ("java_cutoffs", java_cutoffs), ("jni_cutoffs", jni_cutoffs),
-                    ("net_condition", net_condition)):
+                    ("net_condition", net_condition), ("watchpoints", watchpoints)):
         parsed, err = _parse_json_arg(nm, raw)
         if err:
             return {"ok": False, "hinweis": err}
@@ -5531,6 +5528,7 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
         elif nm == "java_cutoffs": java_cutoffs = parsed
         elif nm == "jni_cutoffs": jni_cutoffs = parsed
         elif nm == "net_condition": net_condition = parsed
+        elif nm == "watchpoints": watchpoints = parsed
 
     vclock_spec, vclock_err = _parse_virtual_clock_arg(virtual_clock)
     if vclock_err:
@@ -5561,7 +5559,10 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
                 mapping[str(k)] = NetResponse(200, {}, v if isinstance(v, (str, bytes)) else str(v))
         responder = ReplayResponder(mapping)
 
-    eff_net_mode = str(net_mode or "mock").strip().lower()
+    if net_mode is None:
+        eff_net_mode = "replay" if net_replay else "offline"
+    else:
+        eff_net_mode = str(net_mode).strip().lower()
     api_db_svc = None
     if "db" in eff_net_mode:
         eff_net_mode = "db_replay"
@@ -5598,8 +5599,12 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
                 except Exception as exc:
                     return NetResponse(502, {"X-Glass-Source": "live-http-error"}, str(exc).encode("utf-8", "replace"), "Bad Gateway")
             responder = _live_http_resp
+    elif "ask" in eff_net_mode or "frag" in eff_net_mode:
+        eff_net_mode = "ask"
+    elif "replay" in eff_net_mode or "mock" in eff_net_mode:
+        eff_net_mode = "replay"
     else:
-        eff_net_mode = "mock"
+        eff_net_mode = "offline"
 
     prev_dbg = _LAST_GLASS.get("jdb")
     if prev_dbg is not None:
@@ -5633,6 +5638,15 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
     dbg = built["jdb"]
     dbg.max_steps = int(max_steps)
     dbg.record_timeline = bool(record_timeline)
+    if watchpoints is not None:
+        vm_wp = getattr(dbg, "vm", None)
+        devs_wp = getattr(vm_wp, "deviations", None) if vm_wp is not None else None
+        if devs_wp is not None and hasattr(devs_wp, "watchpoint_kinds"):
+            if isinstance(watchpoints, bool):
+                from core.java.engine_settings import DEFAULT_WATCHPOINT_KINDS
+                devs_wp.watchpoint_kinds = set(DEFAULT_WATCHPOINT_KINDS) if watchpoints else set()
+            elif isinstance(watchpoints, (list, tuple, set)):
+                devs_wp.watchpoint_kinds = {str(x).strip() for x in watchpoints if str(x).strip()}
 
     nc_obj = None
     if net_condition is not None and hasattr(stubs, "set_net_condition"):
@@ -5662,6 +5676,7 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
     wall_limit = max(0.2, float(max_wall_s or 30.0))
     deadline = time.monotonic() + wall_limit
     timed_out = False
+    stopped_on_watchpoint = False
     observations = []
     try:
         st = dbg.start_app(
@@ -5675,7 +5690,12 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
             if st.get("mode") == "paused":
                 observations.append({"step": st.get("step"), "pc": st.get("pc"),
                                      "cls": st.get("cls"), "name": st.get("name"),
+                                     "reason": st.get("reason"),
                                      "registers": dbg.registers()})
+                _rsn = str(st.get("reason") or "")
+                if bool(keep_paused) or _rsn.startswith("watchpoint:") or _rsn == "net_gate_first_request":
+                    stopped_on_watchpoint = True
+                    break
                 st = dbg.cont(wait_timeout=min(5.0, max(0.1, deadline - time.monotonic())))
             else:
                 thr = getattr(dbg, "_thread", None)
@@ -5687,22 +5707,36 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
                 st = dbg.state()
 
         thr = getattr(dbg, "_thread", None)
-        if getattr(dbg, "mode", None) not in ("run", "step", "over", "out", "paused") and thr is not None and thr.is_alive():
-            thr.join(timeout=0.5)
-        if getattr(dbg, "mode", None) in ("run", "step", "over", "out", "paused") or (
-            thr is not None and thr.is_alive()
-        ):
-            eng = (built.get("fusion") or {}).get("eng") if isinstance(built.get("fusion"), dict) else None
-            if eng is not None and getattr(eng, "cpu", None) is not None:
-                try:
-                    eng.cpu.stopped = True
-                except Exception:
-                    pass
-            dbg.stop(wait_timeout=2.0)
-            if thr is not None and thr.is_alive():
+        if stopped_on_watchpoint:
+            if bool(keep_paused):
+                st = dict(st)
+            else:
+                # Exakten paused-Status des Wachpunkts fuer den Aufrufer sichern, Worker danach aufraeumen
+                st_snap = dict(st)
+                if getattr(dbg, "mode", None) in ("run", "step", "over", "out", "paused") or (
+                    thr is not None and thr.is_alive()
+                ):
+                    dbg.stop(wait_timeout=1.0)
+                    if thr is not None and thr.is_alive():
+                        thr.join(timeout=0.5)
+                st = st_snap
+        else:
+            if getattr(dbg, "mode", None) not in ("run", "step", "over", "out", "paused") and thr is not None and thr.is_alive():
                 thr.join(timeout=0.5)
-            st = dbg.state()
-            timed_out = True
+            if getattr(dbg, "mode", None) in ("run", "step", "over", "out", "paused") or (
+                thr is not None and thr.is_alive()
+            ):
+                eng = (built.get("fusion") or {}).get("eng") if isinstance(built.get("fusion"), dict) else None
+                if eng is not None and getattr(eng, "cpu", None) is not None:
+                    try:
+                        eng.cpu.stopped = True
+                    except Exception:
+                        pass
+                dbg.stop(wait_timeout=2.0)
+                if thr is not None and thr.is_alive():
+                    thr.join(timeout=0.5)
+                st = dbg.state()
+                timed_out = True
     except (DalvikUnknownOpcode, DalvikException) as e:
         return {"ok": False, "hinweis": f"Laufzeitfehler: {e!r}", "net_log": net_log.to_list()}
     except Exception as e:
@@ -5714,7 +5748,7 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
 
     if tree is not None and getattr(tree, "root", None) is None:
         rec = getattr(stubs, "rn_mount_recorder", None)
-        if rec is not None and getattr(rec, "nodes", None):
+        if rec is not None and getattr(rec, "nodes", None) and getattr(rec, "_from_executed_jni", False):
             try:
                 rn_surf = rec.surface(relayout=not getattr(rec, "_has_layout", False))
                 if getattr(rn_surf, "tree", None) is not None and rn_surf.tree.root is not None:
@@ -5762,8 +5796,13 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
                     "texts": [n.text for n in nodes if getattr(n, "text", "")][:20]}
     vclock_state = payload.get("virtual_clock")
     app_state = payload.get("app_state")
+    vm_fin = getattr(dbg, "vm", None)
+    devs_fin = getattr(vm_fin, "deviations", None) if vm_fin is not None else None
+    dev_list = devs_fin.to_list() if devs_fin is not None and hasattr(devs_fin, "to_list") else []
+    dev_by_kind = devs_fin.counts_by_kind() if devs_fin is not None and hasattr(devs_fin, "counts_by_kind") else {}
     ret = {"ok": True, "studio_root": studio_root, "zone": zone, "entry": ent,
-           "mode": st.get("mode"), "step": st.get("step"), "view": view_summary,
+           "mode": st.get("mode"), "reason": st.get("reason"), "watchpoint": st.get("watchpoint"),
+           "step": st.get("step"), "view": view_summary,
            "seam_profile": scfg.unpack_mode, "instance_id": inst.instance_id,
            "persist_session": eff_persist,
            "net_mode": eff_net_mode,
@@ -5771,6 +5810,9 @@ def native_glass_run(ctx, studio_root=None, zone="original", entry=None,
            "virtual_clock": vclock_state,
            "app_state": app_state,
            "missing_count": len(missing),
+           "deviations_count": len(dev_list),
+           "deviations_by_kind": dev_by_kind,
+           "deviations": dev_list[:50],
            "timeline_count": len(getattr(dbg, "timeline", []) or []),
            "net_log": net_log.to_list(), "net_count": len(net_log),
            "action_points": len(action_points), "ap_errors": ap_errors,
@@ -5918,7 +5960,7 @@ def native_glass_clock(ctx, op="get", iso=None, epoch_ms=None, tz=None, frozen=N
 
 
 def native_glass_inspect(ctx, section="all", query="", limit=100):
-    """Tiefen-Inspektion des letzten Glass-Laufs (App-State, SharedPrefs, SQLite, Missing, Seams, Timeline, Heap, Befund)."""
+    """Tiefen-Inspektion des letzten Glass-Laufs (App-State, SharedPrefs, SQLite, Missing, Deviations, Seams, Hermes, Timeline, Heap, Befund)."""
     from core.java.glass_runner import extract_app_state_snapshot
     sec = str(section or "all").strip().lower()
     lim = max(1, int(limit or 100))
@@ -5959,6 +6001,58 @@ def native_glass_inspect(ctx, section="all", query="", limit=100):
         if q:
             miss = [m for m in miss if q.lower() in str(m).lower()]
         return {"ok": True, "section": "missing", "count": len(miss), "missing": miss[:lim]}
+
+    if sec == "deviations":
+        vm = getattr(dbg, "vm", None) if dbg is not None else None
+        devs_obj = getattr(vm, "deviations", None) if vm is not None else None
+        devs = (
+            devs_obj.to_list() if devs_obj is not None and hasattr(devs_obj, "to_list")
+            else list((disk_state or {}).get("deviations") or [])
+        )
+        by_kind = (
+            devs_obj.counts_by_kind() if devs_obj is not None and hasattr(devs_obj, "counts_by_kind")
+            else {}
+        )
+        if not by_kind and devs:
+            for item in devs:
+                k = str(item.get("kind", "?"))
+                rec = by_kind.setdefault(k, {"unique": 0, "total": 0})
+                rec["unique"] += 1
+                rec["total"] += int(item.get("count", 1) or 1)
+        if q:
+            devs = [d for d in devs if q.lower() in str(d).lower()]
+        return {"ok": True, "section": "deviations", "count": len(devs), "by_kind": by_kind, "deviations": devs[:lim]}
+
+    if sec == "hermes":
+        hd = fusion.get("hermes_dbg") if isinstance(fusion, dict) else None
+        eng = fusion.get("eng") if isinstance(fusion, dict) else None
+        if hd is None and eng is not None:
+            try:
+                from core.native.hermes_hbc_debug import HermesHbcDebugger
+                hd = HermesHbcDebugger(eng)
+                hd.discover_in_ram()
+                fusion["hermes_dbg"] = hd
+            except Exception:
+                hd = None
+        if hd is not None:
+            if not hd.modules():
+                hd.discover_in_ram()
+            snap = hd.snapshot()
+            mods = snap.get("modules") or []
+            funcs = []
+            disasm = []
+            if mods:
+                base_va = int(mods[0]["base_va"], 16)
+                funcs = hd.functions(base_va, query=q, limit=lim)
+                if q.isdigit():
+                    disasm = hd.disassemble_function(base_va, int(q), max_insns=min(lim, 256))
+                elif funcs:
+                    disasm = hd.disassemble_function(base_va, int(funcs[0]["func_id"]), max_insns=min(lim, 256))
+            return {"ok": True, "section": "hermes", **snap, "functions": funcs, "disassembly_preview": disasm}
+        disk_h = (disk_state or {}).get("hermes") if isinstance(disk_state, dict) else None
+        if isinstance(disk_h, dict):
+            return {"ok": True, "section": "hermes", **disk_h}
+        return {"ok": True, "section": "hermes", "modules": [], "breakpoints": [], "last_stop": None, "events": []}
 
     if sec == "seams":
         jni_entries = []
@@ -6001,10 +6095,19 @@ def native_glass_inspect(ctx, section="all", query="", limit=100):
                 if len(statics_out) >= lim:
                     break
         regs_out = []
+        objects_out = []
+        if dbg is not None and hasattr(dbg, "objects"):
+            try:
+                objects_out = dbg.objects(max_depth=3)[:40]
+            except Exception:
+                objects_out = []
         if dbg is not None and hasattr(dbg, "registers"):
             try:
                 for idx_r, rval in enumerate(dbg.registers()[:40]):
-                    item = {"reg": f"v{idx_r}", "val": str(rval)[:200]}
+                    if isinstance(rval, dict):
+                        item = {"reg": f"v{idx_r}", "val": str(rval)[:200], "raw": rval}
+                    else:
+                        item = {"reg": f"v{idx_r}", "val": str(rval)[:200]}
                     if hasattr(rval, "fields") and isinstance(rval.fields, dict):
                         item["cls"] = getattr(rval, "cls", None)
                         item["fields"] = {str(fk): str(fv)[:120] for fk, fv in list(rval.fields.items())[:20]}
@@ -6012,6 +6115,7 @@ def native_glass_inspect(ctx, section="all", query="", limit=100):
             except Exception:
                 pass
         return {"ok": True, "section": "heap", "statics": statics_out,
+                "objects": objects_out,
                 "registers": regs_out or (disk_state or {}).get("registers", [])}
 
     if sec == "befund":
@@ -6043,6 +6147,12 @@ def native_glass_inspect(ctx, section="all", query="", limit=100):
         lines += ["", "## Missing Stubs", f"- Anzahl: `{len(miss)}`"]
         for m in miss[:20]:
             lines.append(f"  - `{m}`")
+        vm_b = getattr(dbg, "vm", None) if dbg is not None else None
+        devs_b = getattr(vm_b, "deviations", None) if vm_b is not None else None
+        dev_rows = devs_b.to_list() if devs_b is not None and hasattr(devs_b, "to_list") else list((disk_state or {}).get("deviations") or [])
+        lines += ["", "## Abweichungen", f"- Anzahl: `{len(dev_rows)}`"]
+        for d in dev_rows[:20]:
+            lines.append(f"  - `{d.get('kind')}` @ `{d.get('site')}` x{d.get('count', 1)}")
         md = "\n".join(lines) + "\n"
         with open(bpath, "w", encoding="utf-8") as fh:
             fh.write(md)
@@ -6052,6 +6162,9 @@ def native_glass_inspect(ctx, section="all", query="", limit=100):
         app_st = (extract_app_state_snapshot(stubs, fusion=fusion, db_query=q)
                   if stubs is not None else (disk_state or {}).get("app_state"))
         miss = _collect_glass_missing(disk_state)
+        vm_a = getattr(dbg, "vm", None) if dbg is not None else None
+        devs_a = getattr(vm_a, "deviations", None) if vm_a is not None else None
+        dev_rows_a = devs_a.to_list() if devs_a is not None and hasattr(devs_a, "to_list") else list((disk_state or {}).get("deviations") or [])
         tl = list(getattr(dbg, "timeline", []) or []) if dbg is not None else list((disk_state or {}).get("timeline_tail") or [])
         return {
             "ok": True,
@@ -6060,11 +6173,13 @@ def native_glass_inspect(ctx, section="all", query="", limit=100):
             "app_state": app_st,
             "missing_count": len(miss),
             "missing": miss[:30],
+            "deviations_count": len(dev_rows_a),
+            "deviations": dev_rows_a[:30],
             "timeline_count": len(tl),
             "net_count": len(net_log) if net_log is not None else (disk_state or {}).get("net_count", 0),
         }
 
-    return {"ok": False, "hinweis": f"Unbekannte Sektion {section!r} (all|app_state|prefs|sqlite|missing|seams|timeline|heap|befund)"}
+    return {"ok": False, "hinweis": f"Unbekannte Sektion {section!r} (all|app_state|prefs|sqlite|missing|deviations|hermes|seams|timeline|heap|befund)"}
 
 
 def native_glass_control(ctx, cmd, params_json=None, target="gui"):
@@ -6171,11 +6286,69 @@ def native_glass_control(ctx, cmd, params_json=None, target="gui"):
             elif op == "cont":
                 st_res = dbg.cont()
             elif op == "set_bp":
-                dbg.add_breakpoint(entry.get("cls"), entry.get("name"), entry.get("sig", ""), entry.get("pc", 0))
-                st_res = {"bp_added": entry.get("pc", 0)}
+                pc_v = entry.get("pc", 0)
+                dbg.add_breakpoint(
+                    entry.get("cls"), entry.get("name"), entry.get("sig", ""), pc_v,
+                    cond=entry.get("cond"), hit=entry.get("hit"),
+                    one_shot=bool(entry.get("one_shot", False)),
+                    log_msg=str(entry.get("log_msg") or ""),
+                    on_exit=bool(entry.get("on_exit", False)),
+                )
+                st_res = {"bp_added": pc_v, "cond": entry.get("cond"), "log_msg": entry.get("log_msg") or ""}
             elif op == "clear_bps":
                 dbg.clear_breakpoints()
                 st_res = {"bps_cleared": True}
+            elif op == "set_reg":
+                reg_idx = int(str(entry.get("reg", entry.get("i", 0))).lstrip("vV"))
+                val = entry.get("value")
+                if isinstance(val, str) and len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                    from core.java.objects import JString as _JStr
+                    val = _JStr(val[1:-1])
+                ok_sr = dbg.set_register(reg_idx, val)
+                st_res = {"ok": bool(ok_sr), "reg": f"v{reg_idx}", "value": str(val)}
+            elif op == "set_field":
+                reg_idx = int(str(entry.get("reg", entry.get("obj_reg", 0))).lstrip("vV"))
+                ok_sf = dbg.set_field(reg_idx, str(entry.get("field") or ""), entry.get("value"))
+                st_res = {"ok": bool(ok_sf), "reg": f"v{reg_idx}", "field": entry.get("field")}
+            elif op == "set_static":
+                ok_ss = dbg.set_static(str(entry.get("cls") or ""), str(entry.get("field") or ""), entry.get("value"))
+                st_res = {"ok": bool(ok_ss), "cls": entry.get("cls"), "field": entry.get("field")}
+            elif op == "force_return":
+                st_res = dbg.force_return(entry.get("value"), pause_caller=bool(entry.get("pause_caller", True)))
+            elif op == "run_to_cursor":
+                st_res = dbg.run_to_cursor(entry.get("cls"), entry.get("name"), entry.get("sig", ""), int(entry.get("pc", 0)))
+            elif op == "add_field_wp":
+                wp = dbg.add_field_watchpoint(entry.get("cls", "*"), entry.get("field", "*"), access=entry.get("access", "rw"))
+                st_res = {"field_wp_added": wp}
+            elif op == "add_native_bp":
+                sess = _LAST_GLASS.get("session")
+                if sess is not None and hasattr(sess, "add_native_bp"):
+                    nb = sess.add_native_bp(addr=entry.get("addr"), lib=str(entry.get("lib") or ""), vaddr=entry.get("vaddr"), name=str(entry.get("name") or ""))
+                    st_res = {"native_bp_added": nb}
+                else:
+                    st_res = {"ok": False, "hinweis": "Keine DebugSession aktiv"}
+            elif op == "hermes_set_bp":
+                fus = _LAST_GLASS.get("fusion") or {}
+                eng = fus.get("eng")
+                hdbg = getattr(eng, "_hermes_dbg", None) if eng is not None else None
+                if hdbg is None and eng is not None and (getattr(eng, "backend", "") == "unicorn" or getattr(eng, "backend_name", "") == "unicorn"):
+                    from core.native.hermes_hbc_debug import HermesHbcDebugger
+                    hdbg = HermesHbcDebugger(eng)
+                    eng._hermes_dbg = hdbg
+                if hdbg is not None:
+                    bp = hdbg.set_breakpoint(int(entry.get("module_idx", 0)), int(entry.get("func_id", 0)), one_shot=bool(entry.get("one_shot", False)))
+                    st_res = {"ok": True, "bp_id": getattr(bp, "bp_id", None), "entry_va": hex(getattr(bp, "entry_va", 0))}
+                else:
+                    st_res = {"ok": False, "hinweis": "HermesHbcDebugger benoetigt aktives Unicorn-Backend"}
+            elif op == "hermes_clear_bps":
+                fus = _LAST_GLASS.get("fusion") or {}
+                eng = fus.get("eng")
+                hdbg = getattr(eng, "_hermes_dbg", None) if eng is not None else None
+                if hdbg is not None and hasattr(hdbg, "clear_breakpoints"):
+                    hdbg.clear_breakpoints()
+                    st_res = {"ok": True, "cleared": True}
+                else:
+                    st_res = {"ok": False, "hinweis": "Kein aktiver HermesHbcDebugger"}
             elif op == "add_action_point":
                 dbg.add_action_point(
                     entry.get("cls"), entry.get("name"), entry.get("sig", ""), entry.get("pc", 0),
@@ -7194,3 +7367,17 @@ def libcarve_compile(ctx, file, abi="arm64-v8a"):
         _REPO, pkg, abi or "arm64-v8a", bn, img.data, plist, cfg=cfg
     )
     return {"ok": ok, "out_path": out_path, "reports": reports}
+
+
+# Re-Exports Gruppe O (Hardware-Bus, BLE Studio, System-Events & Snapshots)
+from mcp_server.hw_tools import (  # noqa: E402, F401
+    ble_studio,
+    hw_camera,
+    hw_location_sensors,
+    hw_media,
+    hw_rules_replay,
+    hw_status,
+    hw_wifi,
+    snapshot_manage,
+    sys_events,
+)

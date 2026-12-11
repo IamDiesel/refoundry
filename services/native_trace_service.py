@@ -191,36 +191,16 @@ class NativeTraceService:
                         "steps": steps, "pc": pc, "pc_hex": f"0x{pc:x}"}
             if pc == _SENT:
                 return {"ok": True, "done": True, "steps": steps, "pc": pc, "pc_hex": f"0x{pc:x}"}
-            _sv = getattr(eng, "_survive", None)
-            if _sv is not None and pc < _sv["min"]:
-                lr = int(eng.cpu.lr) & _M64
-                _sv["log"].append({"dead_pc": f"0x{pc:x}", "ret_to": f"0x{lr:x}", "steps": steps})
-                if len(_sv["log"]) >= _sv["cap"]:
-                    return {"ok": True, "survive_cap": True, "steps": steps,
-                            "pc": pc, "pc_hex": f"0x{pc:x}"}
-                if lr == pc or lr < _sv["min"] or lr == _SENT:
-                    return {"ok": True, "done": True, "survived_end": True, "steps": steps,
-                            "pc": lr, "pc_hex": f"0x{lr:x}"}
-                eng.cpu.pc = lr
-                continue
             if pc in bps and not (first and skip_first_bp):
                 return {"ok": True, "paused": True, "bp": pc, "steps": steps,
                         "pc": pc, "pc_hex": f"0x{pc:x}"}
             r = tick(eng)
             first = False
             if not r.get("ok"):
-                _sv2 = getattr(eng, "_survive", None)
-                if _sv2 is not None and len(_sv2["log"]) < _sv2["cap"]:
-                    _lr = int(eng.cpu.lr) & _M64
-                    _pc = int(eng.cpu.pc) & _M64
-                    _sv2["log"].append({"err": r.get("error"), "at": f"0x{_pc:x}",
-                                        "ret_to": f"0x{_lr:x}", "steps": steps})
-                    if _lr >= _sv2["min"] and _lr != _SENT and _lr != _pc:
-                        eng.cpu.pc = _lr
-                        continue
-                    return {"ok": True, "done": True, "survived_end": True, "steps": steps,
-                            "pc": _lr, "pc_hex": f"0x{_lr:x}"}
                 r["steps"] = steps
+                r.setdefault("pc", pc)
+                r.setdefault("pc_hex", f"0x{pc:x}")
+                r.setdefault("lr", int(eng.cpu.lr) & _M64)
                 return r
             steps += 1
             if getattr(eng.cpu, "stopped", False):
@@ -375,14 +355,11 @@ class NativeTraceService:
                 "first_tainted": hexify(tainted[0] if tainted else None),
                 "first_empty": hexify(empties[0] if empties else None)}
 
-    # ---- RASP Survival Mode (tote Anti-Tamper-Dispatches überleben) ------
+    # ---- RASP Survival Mode (Schritt 4g: im Debugger abgeklemmt) ----------
     def survive_enable(self, eng, min_pc: int = 0x1000, cap: int = 50000) -> dict:
-        """Sprünge auf tote Ziele (pc < min_pc, z.B. leere Vtable-Lücke -> 0) werden
-        protokolliert und per Rücksprung nach lr übersprungen statt zu crashen. So läuft der
-        Code HINTER der Anti-Tamper-Trap weiter und wird über FFI-/JNI-/Dispatch-Logs sichtbar.
-        Additiv; disable() schaltet zurück."""
-        eng._survive = {"min": int(min_pc), "cap": int(cap), "log": []}
-        return {"ok": True, "min": hex(min_pc), "cap": int(cap)}
+        """Abgeklemmt (Schritt 4g): Faults duerfen im Debugger nicht auf lr umgebogen werden."""
+        eng._survive = None
+        return {"ok": False, "disabled": True, "reason": "survive_disabled_in_debugger"}
 
     def survive_get(self, eng) -> list:
         st = getattr(eng, "_survive", None)

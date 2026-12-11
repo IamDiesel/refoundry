@@ -22,6 +22,7 @@ Zeit kommt aus der fixierbaren ``env``-Uhr.
 from __future__ import annotations
 
 import struct
+import zlib
 
 from . import iface
 from . import linux_abi as _abi
@@ -95,6 +96,8 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
             NR_LSEEK: self._lseek,
             NR_READ: self._read,
             NR_WRITE: self._write,
+            _abi.NR_READV: self._readv,
+            _abi.NR_WRITEV: self._writev,
             NR_READLINKAT: self._readlinkat,
             NR_NEWFSTATAT: self._newfstatat,
             NR_FSTAT: self._fstat,
@@ -171,8 +174,31 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
             _abi.NR_IOCTL: self._ioctl,
             _abi.NR_FCNTL: self._fcntl,
             _abi.NR_DUP: self._dup,
-            _abi.NR_DUP3: self._dup,
+            _abi.NR_DUP3: self._dup3,
             _abi.NR_GETCWD: self._getcwd,
+            _abi.NR_FTRUNCATE: self._ftruncate,
+            47: self._fallocate,
+            _abi.NR_PREAD64: self._pread64,
+            _abi.NR_PWRITE64: self._pwrite64,
+            32: self._flock,
+            _abi.NR_FSYNC: self._fsync_like,
+            _abi.NR_FDATASYNC: self._fsync_like,
+            _abi.NR_MSYNC: self._fsync_like,
+            38: self._renameat,
+            276: self._renameat,
+            43: self._statfs,
+            44: self._statfs,
+            _abi.NR_EVENTFD2: self._eventfd2,
+            _abi.NR_EPOLL_CREATE1: self._epoll_create1,
+            _abi.NR_EPOLL_CTL: self._epoll_ctl,
+            _abi.NR_EPOLL_PWAIT: self._epoll_pwait,
+            _abi.NR_PIPE2: self._pipe2,
+            _abi.NR_PPOLL: self._ppoll,
+            _abi.NR_SIGNALFD4: self._signalfd4,
+            _abi.NR_TIMERFD_CREATE: self._timerfd_create,
+            _abi.NR_TIMERFD_SETTIME: self._timerfd_settime,
+            _abi.NR_TIMERFD_GETTIME: self._timerfd_gettime,
+            _abi.NR_MEMFD_CREATE: self._memfd_create,
         }
 
     # ---- Vertrag -----------------------------------------------------------
@@ -293,6 +319,11 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
 
     def _rand_bytes(self, n: int) -> bytes:
         out = bytearray()
+        if not getattr(self, "_det_rng_initialized", False):
+            dseed = self.state.config.get("deterministic_seed")
+            if dseed is not None:
+                self.state.rng = int(dseed) & _M64
+            self._det_rng_initialized = True
         s = self.state.rng
         while len(out) < n:
             val, s = _splitmix64(s)
@@ -327,14 +358,71 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
                 cpu.x[0] = _abi.errno(_abi.ENOENT)
                 return
         elif (flags & _O_TRUNC) and ino.kind == "file":
-            ino.data = b""                         # existierende Datei bei O_TRUNC leeren
+            self._sync_ino_fds(ino, b"")           # existierende Datei bei O_TRUNC leeren
         is_dev = (ino.kind == "dev")
+        if not is_dev:
+            self._sync_shared_mmaps(cpu, ino)
         data = b"" if is_dev else fs.read(ino)
         fd = st.next_fd
         st.next_fd += 1
         st.fds[fd] = {"path": path, "ino": ino, "data": data, "pos": 0,
                       "dir": (ino.kind == "dir"), "dev": is_dev}
         cpu.x[0] = fd & _M64
+
+    def _sync_ino_fds(self, ino, new_bytes: bytes) -> None:
+        if ino is None:
+            return
+        ino.data = new_bytes
+        for fd_ent in self.state.fds.values():
+            if isinstance(fd_ent, dict) and fd_ent.get("ino") is ino:
+                fd_ent["data"] = new_bytes
+
+    def _sync_shared_mmaps(self, cpu, ino=None) -> None:
+        if cpu is None or not getattr(self.state, "mmaps", None):
+            return
+        for m in self.state.mmaps:
+            if not isinstance(m, dict):
+                continue
+            flags = int(m.get("flags", 0) or 0)
+            m_ino = m.get("ino")
+            if (flags & 0x01) == 0 or (flags & 0x20) != 0 or m_ino is None:
+                continue
+            if ino is not None and m_ino is not ino:
+                continue
+            ln = min(max(0, int(m.get("length", 0) or 0)), 16 * 1024 * 1024)
+            off = max(0, int(m.get("off", 0) or 0))
+            if ln <= 0:
+                continue
+            try:
+                raw = bytes(cpu.m.rb(int(m["base"]), ln))
+            except Exception:
+                continue
+            cur = bytearray(getattr(m_ino, "data", b"") or b"")
+            if off + ln > len(cur):
+                cur.extend(b"\x00" * (off + ln - len(cur)))
+            cur[off : off + ln] = raw
+            self._sync_ino_fds(m_ino, bytes(cur))
+
+    def _write_shared_mmaps(self, cpu, ino, pos: int, data: bytes) -> None:
+        if cpu is None or ino is None or not data or not getattr(self.state, "mmaps", None):
+            return
+        pend = pos + len(data)
+        for m in self.state.mmaps:
+            if not isinstance(m, dict):
+                continue
+            flags = int(m.get("flags", 0) or 0)
+            if (flags & 0x01) == 0 or (flags & 0x20) != 0 or m.get("ino") is not ino:
+                continue
+            moff = max(0, int(m.get("off", 0) or 0))
+            mlen = max(0, int(m.get("length", 0) or 0))
+            mend = moff + mlen
+            ov_s = max(pos, moff)
+            ov_e = min(pend, mend)
+            if ov_e > ov_s:
+                try:
+                    cpu.m.wb(int(m["base"]) + (ov_s - moff), data[ov_s - pos : ov_e - pos])
+                except Exception:
+                    pass
 
     def _read(self, cpu, mem, env):
         fd = int(cpu.x[0])
@@ -347,6 +435,77 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         if f.get("sock") is not None:
             cpu.x[0] = self._sock_recv(cpu, fd, buf, cnt)
             return
+        kind = f.get("kind")
+        if kind == "pipe_r":
+            pst = f.get("pipe") or {}
+            pbuf = pst.get("buf")
+            if pbuf:
+                n = min(max(0, cnt), len(pbuf))
+                chunk = bytes(pbuf[:n])
+                del pbuf[:n]
+                if chunk and buf:
+                    cpu.m.wb(buf, chunk)
+                cpu.x[0] = len(chunk) & _M64
+            elif not pst.get("w_open", True):
+                cpu.x[0] = 0
+            else:
+                cpu.x[0] = _abi.errno(_abi.EAGAIN)
+            return
+        if kind == "eventfd":
+            if cnt < 8:
+                cpu.x[0] = _abi.errno(_abi.EINVAL)
+                return
+            cval = int(f.get("counter", 0))
+            if cval == 0:
+                cpu.x[0] = _abi.errno(_abi.EAGAIN)
+                return
+            if int(f.get("flags", 0)) & _abi.EFD_SEMAPHORE:
+                out_v = 1
+                f["counter"] = cval - 1
+            else:
+                out_v = cval
+                f["counter"] = 0
+            if buf:
+                cpu.m.wb(buf, struct.pack("<Q", out_v & _M64))
+            cpu.x[0] = 8
+            return
+        if kind == "timerfd":
+            if cnt < 8:
+                cpu.x[0] = _abi.errno(_abi.EINVAL)
+                return
+            now_ns = self._env_now_ns(env)
+            exps = int(f.get("expirations", 0))
+            if exps == 0 and f.get("armed") and now_ns >= int(f.get("deadline_ns", 0)):
+                iv = int(f.get("interval_ns", 0))
+                dl = int(f.get("deadline_ns", 0))
+                if iv > 0:
+                    exps = 1 + max(0, (now_ns - dl) // iv)
+                    f["deadline_ns"] = dl + exps * iv
+                else:
+                    exps = 1
+                    f["armed"] = False
+            if exps == 0:
+                cpu.x[0] = _abi.errno(_abi.EAGAIN)
+                return
+            f["expirations"] = 0
+            if buf:
+                cpu.m.wb(buf, struct.pack("<Q", exps & _M64))
+            cpu.x[0] = 8
+            return
+        if kind == "signalfd":
+            pend = f.get("pending") or []
+            if not pend:
+                cpu.x[0] = _abi.errno(_abi.EAGAIN)
+                return
+            sig_n = int(pend.pop(0))
+            if cnt >= 128 and buf:
+                si = bytearray(128)
+                struct.pack_into("<III", si, 0, sig_n, 0, 0)
+                cpu.m.wb(buf, bytes(si))
+                cpu.x[0] = 128
+            else:
+                cpu.x[0] = min(cnt, 128) & _M64
+            return
         ino = f.get("ino")
         if f.get("dev") and ino is not None:
             chunk = self._fs().read(ino, cnt) if cnt > 0 else b""
@@ -354,6 +513,8 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
                 cpu.m.wb(buf, bytes(chunk))
             cpu.x[0] = len(chunk) & _M64
             return
+        if ino is not None:
+            self._sync_shared_mmaps(cpu, ino)
         data = f["data"]
         pos = f["pos"]
         chunk = data[pos:pos + cnt] if cnt > 0 else b""
@@ -373,23 +534,61 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         if f.get("sock") is not None:
             cpu.x[0] = self._sock_send(cpu, fd, buf, cnt)
             return
+        kind = f.get("kind")
+        if kind == "pipe_w":
+            pst = f.get("pipe") or {}
+            if not pst.get("r_open", True):
+                cpu.x[0] = _abi.errno(_abi.EPIPE)
+                return
+            if data:
+                pst.setdefault("buf", bytearray()).extend(data)
+            cpu.x[0] = len(data) & _M64
+            return
+        if kind == "eventfd":
+            if cnt < 8 or len(data) < 8:
+                cpu.x[0] = _abi.errno(_abi.EINVAL)
+                return
+            add_v = struct.unpack("<Q", data[:8])[0]
+            if add_v == _M64:
+                cpu.x[0] = _abi.errno(_abi.EINVAL)
+                return
+            f["counter"] = (int(f.get("counter", 0)) + add_v) & _M64
+            cpu.x[0] = 8
+            return
         ino = f.get("ino")
         if ino is not None and ino.kind == "dev":
             if ino.write_fn is not None:
                 try: ino.write_fn(self._fs(), data)
                 except Exception: pass
             cpu.x[0] = cnt & _M64; return
+        if ino is not None:
+            self._sync_shared_mmaps(cpu, ino)
         # Datei: an Position schreiben; fd + Inode aktualisieren (Unpack-Pattern)
         pos = int(f.get("pos", 0))
         cur = bytearray(f.get("data", b""))
         if pos > len(cur): cur += b"\x00" * (pos - len(cur))
         cur[pos:pos + len(data)] = data
-        f["data"] = bytes(cur); f["pos"] = pos + len(data)
-        if ino is not None: ino.data = f["data"]
+        new_b = bytes(cur)
+        f["data"] = new_b; f["pos"] = pos + len(data)
+        self._sync_ino_fds(ino, new_b)
+        self._write_shared_mmaps(cpu, ino, pos, data)
         cpu.x[0] = cnt & _M64
 
     def _close(self, cpu, mem, env):
-        self.state.fds.pop(int(cpu.x[0]), None)
+        fd = int(cpu.x[0])
+        f = self.state.fds.get(fd)
+        if f is not None:
+            if f.get("ino") is not None:
+                self._sync_shared_mmaps(cpu, f.get("ino"))
+            kind = f.get("kind")
+            if kind == "pipe_r" and isinstance(f.get("pipe"), dict):
+                f["pipe"]["r_open"] = False
+            elif kind == "pipe_w" and isinstance(f.get("pipe"), dict):
+                f["pipe"]["w_open"] = False
+        self.state.fds.pop(fd, None)
+        for _other in self.state.fds.values():
+            if isinstance(_other, dict) and _other.get("kind") == "epoll":
+                _other.get("interests", {}).pop(fd, None)
         cpu.x[0] = 0
 
     def _mkdirat(self, cpu, mem, env):
@@ -433,6 +632,14 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         buf = int(cpu.x[2]) & _M64
         bufsiz = int(cpu.x[3])
         target = self.state.config.get("links", {}).get(path)
+        if target is None and path.startswith("/proc/self/fd/"):
+            try:
+                fnum = int(path.rsplit("/", 1)[-1])
+                fent = self.state.fds.get(fnum)
+                if isinstance(fent, dict) and fent.get("path"):
+                    target = str(fent["path"])
+            except Exception:
+                pass
         if target is None:
             ino = self._fs().lookup(path, follow=False)
             if ino is not None and ino.kind == "symlink":
@@ -451,6 +658,7 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         ino = fs.lookup(path)
         if ino is None:
             cpu.x[0] = _abi.errno(_abi.ENOENT); return
+        self._sync_shared_mmaps(cpu, ino)
         cpu.m.wb(statbuf, fs.stat_bytes(ino, path))
         cpu.x[0] = 0
 
@@ -460,7 +668,151 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         f = self.state.fds.get(fd)
         fs = self._fs()
         ino = f.get("ino") if f else None
-        cpu.m.wb(statbuf, fs.stat_bytes(ino, f.get("path", "") if f else ""))
+        if ino is not None:
+            self._sync_shared_mmaps(cpu, ino)
+            cpu.m.wb(statbuf, fs.stat_bytes(ino, f.get("path", "") if f else ""))
+        elif f is not None and f.get("kind") == "memfd":
+            sz = len(f.get("data", b"") or b"")
+            sb = bytearray(128)
+            struct.pack_into("<Q", sb, 8, fd + 100)
+            struct.pack_into("<I", sb, 16, _abi.S_IFREG | 0o600)
+            struct.pack_into("<I", sb, 20, 1)
+            struct.pack_into("<Q", sb, 48, sz)
+            struct.pack_into("<I", sb, 56, 0x1000)
+            cpu.m.wb(statbuf, bytes(sb))
+        else:
+            cpu.m.wb(statbuf, fs.stat_bytes(None, f.get("path", "") if f else ""))
+        cpu.x[0] = 0
+
+    def _ftruncate(self, cpu, mem, env):
+        fd = int(cpu.x[0])
+        raw_len = int(cpu.x[1]) & _M64
+        if raw_len >= (1 << 63):
+            cpu.x[0] = _abi.errno(_abi.EINVAL); return
+        f = self.state.fds.get(fd)
+        if f is None:
+            cpu.x[0] = _errno(9); return
+        length = min(raw_len, 64 * 1024 * 1024)
+        ino = f.get("ino")
+        self._sync_shared_mmaps(cpu, ino)
+        cur = bytes(f.get("data", b"") or b"")
+        new_b = cur[:length] if length <= len(cur) else (cur + b"\x00" * (length - len(cur)))
+        f["data"] = new_b
+        if ino is not None:
+            self._sync_ino_fds(ino, new_b)
+            for m in self.state.mmaps:
+                if isinstance(m, dict) and m.get("ino") is ino and (int(m.get("flags", 0) or 0) & 0x01) and not (int(m.get("flags", 0) or 0) & 0x20):
+                    moff = max(0, int(m.get("off", 0) or 0))
+                    m["length"] = min(int(m.get("length", 0) or 0), max(0, length - moff))
+        cpu.x[0] = 0
+
+    def _fallocate(self, cpu, mem, env):
+        fd = int(cpu.x[0])
+        mode = int(cpu.x[1])
+        raw_off = int(cpu.x[2]) & _M64
+        raw_ln = int(cpu.x[3]) & _M64
+        if raw_off >= (1 << 63) or raw_ln >= (1 << 63):
+            cpu.x[0] = _abi.errno(_abi.EINVAL); return
+        f = self.state.fds.get(fd)
+        if f is None:
+            cpu.x[0] = _errno(9); return
+        ino = f.get("ino")
+        self._sync_shared_mmaps(cpu, ino)
+        end = min(raw_off + raw_ln, 64 * 1024 * 1024)
+        cur = bytes(f.get("data", b"") or b"")
+        if (mode & 0x01) == 0 and len(cur) < end:
+            new_b = cur + b"\x00" * (end - len(cur))
+            f["data"] = new_b
+            if ino is not None:
+                self._sync_ino_fds(ino, new_b)
+        cpu.x[0] = 0
+
+    def _pread64(self, cpu, mem, env):
+        fd = int(cpu.x[0])
+        buf = int(cpu.x[1]) & _M64
+        cnt = max(0, min(int(cpu.x[2]), 32 * 1024 * 1024))
+        raw_pos = int(cpu.x[3]) & _M64
+        if raw_pos >= (1 << 63):
+            cpu.x[0] = _abi.errno(_abi.EINVAL); return
+        f = self.state.fds.get(fd)
+        if f is None:
+            cpu.x[0] = _errno(9); return
+        ino = f.get("ino")
+        if ino is not None:
+            self._sync_shared_mmaps(cpu, ino)
+        data = f.get("data", b"") or b""
+        chunk = data[raw_pos : raw_pos + cnt] if cnt > 0 else b""
+        if chunk and buf:
+            cpu.m.wb(buf, bytes(chunk))
+        cpu.x[0] = len(chunk) & _M64
+
+    def _pwrite64(self, cpu, mem, env):
+        fd = int(cpu.x[0])
+        buf = int(cpu.x[1]) & _M64
+        cnt = max(0, min(int(cpu.x[2]), 32 * 1024 * 1024))
+        raw_pos = int(cpu.x[3]) & _M64
+        if raw_pos >= (1 << 63):
+            cpu.x[0] = _abi.errno(_abi.EINVAL); return
+        f = self.state.fds.get(fd)
+        if f is None:
+            cpu.x[0] = _errno(9); return
+        data = bytes(cpu.m.rb(buf, cnt)) if (cnt > 0 and buf) else b""
+        ino = f.get("ino")
+        if ino is not None:
+            self._sync_shared_mmaps(cpu, ino)
+        cur = bytearray(f.get("data", b"") or b"")
+        if raw_pos > len(cur):
+            cur.extend(b"\x00" * (raw_pos - len(cur)))
+        cur[raw_pos : raw_pos + len(data)] = data
+        new_b = bytes(cur)
+        f["data"] = new_b
+        if ino is not None:
+            self._sync_ino_fds(ino, new_b)
+            self._write_shared_mmaps(cpu, ino, raw_pos, data)
+        cpu.x[0] = len(data) & _M64
+
+    def _flock(self, cpu, mem, env):
+        self._sync_shared_mmaps(cpu)
+        cpu.x[0] = 0
+
+    def _fsync_like(self, cpu, mem, env):
+        self._sync_shared_mmaps(cpu)
+        cpu.x[0] = 0
+
+    def _renameat(self, cpu, mem, env):
+        oldp = self._cstr(cpu, cpu.x[1])
+        newp = self._cstr(cpu, cpu.x[3])
+        fs = self._fs()
+        ino = fs.lookup(oldp)
+        if ino is None:
+            cpu.x[0] = _abi.errno(_abi.ENOENT); return
+        self._sync_shared_mmaps(cpu, ino)
+        data = fs.read(ino)
+        fs.add_file(newp, data)
+        new_ino = fs.lookup(newp)
+        if new_ino is not None:
+            for fd_ent in self.state.fds.values():
+                if isinstance(fd_ent, dict) and fd_ent.get("ino") is ino:
+                    fd_ent["ino"] = new_ino
+                    fd_ent["path"] = fs._norm(newp)
+                    fd_ent["data"] = data
+            for m in self.state.mmaps:
+                if isinstance(m, dict) and m.get("ino") is ino:
+                    m["ino"] = new_ino
+                    m["path"] = fs._norm(newp)
+        fs.unlink(oldp)
+        cpu.x[0] = 0
+
+    def _statfs(self, cpu, mem, env):
+        buf = int(cpu.x[1]) & _M64
+        if buf:
+            # AArch64 struct statfs (120 Bytes): f_type=0xEF53, f_bsize=4096, ...
+            stfs = struct.pack(
+                "<qqqqqqqIIqqq",
+                0xEF53, 4096, 1048576, 524288, 524288, 65536, 32768,
+                1, 0, 255, 4096, 0,
+            ) + (b"\x00" * 32)
+            cpu.m.wb(buf, stfs)
         cpu.x[0] = 0
 
     def _getdents64(self, cpu, mem, env):
@@ -480,7 +832,7 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
             if len(out) + reclen > cnt:
                 break
             rec = bytearray(reclen)
-            struct.pack_into("<Q", rec, 0, (abs(hash(nm)) & 0xffff) + 1)   # d_ino
+            struct.pack_into("<Q", rec, 0, (zlib.crc32(nm.encode("utf-8", "replace")) & 0xffff) + 1)  # d_ino
             struct.pack_into("<q", rec, 8, i + 1)                          # d_off
             struct.pack_into("<H", rec, 16, reclen)                        # d_reclen
             rec[18] = kmap.get(kind, _abi.DT_REG) & 0xff                   # d_type
@@ -511,7 +863,26 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         cpu.x[0] = 0            # generischer Erfolg (bekannte Spezialfaelle spaeter)
 
     def _fcntl(self, cpu, mem, env):
-        cpu.x[0] = 0            # F_GETFL/F_SETFD/... -> 0
+        fd = int(cpu.x[0]); cmd = int(cpu.x[1]) & 0xFFFFFFFF; arg = int(cpu.x[2]) & _M64
+        f = self.state.fds.get(fd)
+        if f is None:
+            cpu.x[0] = _abi.errno(_abi.EBADF); return
+        if cmd in (0, 1030):  # F_DUPFD / F_DUPFD_CLOEXEC
+            nfd = max(int(arg), self.state.next_fd)
+            while nfd in self.state.fds:
+                nfd += 1
+            self.state.next_fd = max(self.state.next_fd, nfd + 1)
+            self.state.fds[nfd] = dict(f)
+            cpu.x[0] = nfd & _M64; return
+        if cmd == 3:  # F_GETFL
+            cpu.x[0] = int(f.get("flags", 0)) & _M64; return
+        if cmd == 4:  # F_SETFL
+            f["flags"] = int(arg)
+            sock = self._socket_of(fd)
+            if sock is not None:
+                sock["nonblock"] = bool(int(arg) & 0x800)  # O_NONBLOCK
+            cpu.x[0] = 0; return
+        cpu.x[0] = 0
 
     def _dup(self, cpu, mem, env):
         fd = int(cpu.x[0]); st = self.state
@@ -519,6 +890,70 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         nfd = st.next_fd; st.next_fd += 1
         st.fds[nfd] = dict(f) if f else {"path": "", "data": b"", "pos": 0}
         cpu.x[0] = nfd & _M64
+
+    def _dup3(self, cpu, mem, env):
+        oldfd = int(cpu.x[0]); newfd = int(cpu.x[1]); st = self.state
+        f = st.fds.get(oldfd)
+        if f is None or newfd < 0:
+            cpu.x[0] = _abi.errno(_abi.EBADF); return
+        st.fds[newfd] = dict(f)
+        if newfd in st.sockets or oldfd in st.sockets:
+            if oldfd in st.sockets:
+                st.sockets[newfd] = st.sockets[oldfd]
+        st.next_fd = max(st.next_fd, newfd + 1)
+        cpu.x[0] = newfd & _M64
+
+    def _readv(self, cpu, mem, env):
+        fd = int(cpu.x[0]); iov = int(cpu.x[1]) & _M64; cnt = max(0, min(int(cpu.x[2]), 64))
+        total = 0
+        for b_addr, ln in self._iov_list(cpu, iov, cnt):
+            if ln <= 0:
+                continue
+            if self._socket_of(fd) is not None:
+                r = self._sock_recv(cpu, fd, b_addr, int(ln))
+                got = r if r < (1 << 63) else -((1 << 64) - r)
+            else:
+                f = self.state.fds.get(fd)
+                if f is None:
+                    cpu.x[0] = _abi.errno(_abi.EBADF); return
+                data = self._resolve_fd_bytes(f)
+                pos = int(f.get("pos", 0) or 0)
+                chunk = data[pos:pos + int(ln)]
+                if chunk:
+                    cpu.m.wb(b_addr, chunk)
+                f["pos"] = pos + len(chunk)
+                got = len(chunk)
+            if got < 0:
+                cpu.x[0] = total if total > 0 else (got & _M64)
+                return
+            total += got
+            if got < ln:
+                break
+        cpu.x[0] = total & _M64
+
+    def _writev(self, cpu, mem, env):
+        fd = int(cpu.x[0]); iov = int(cpu.x[1]) & _M64; cnt = max(0, min(int(cpu.x[2]), 64))
+        total = 0
+        for b_addr, ln in self._iov_list(cpu, iov, cnt):
+            if ln <= 0:
+                continue
+            if self._socket_of(fd) is not None:
+                r = self._sock_send(cpu, fd, b_addr, int(ln))
+                sent = r if r < (1 << 63) else 0
+            else:
+                chunk = bytes(cpu.m.rb(b_addr, int(ln)))
+                f = self.state.fds.get(fd)
+                if f is not None and f.get("ino") is not None and f.get("path"):
+                    cur = bytearray(self._resolve_fd_bytes(f))
+                    pos = int(f.get("pos", 0) or 0)
+                    if pos + len(chunk) > len(cur):
+                        cur.extend(b"\x00" * (pos + len(chunk) - len(cur)))
+                    cur[pos:pos + len(chunk)] = chunk
+                    f["ino"].data = cur
+                    f["pos"] = pos + len(chunk)
+                sent = len(chunk)
+            total += sent
+        cpu.x[0] = total & _M64
 
     def _getcwd(self, cpu, mem, env):
         buf = int(cpu.x[0]) & _M64; size = int(cpu.x[1])
@@ -542,6 +977,10 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         cpu.x[0] = int(self.state.config.get("uid", 10234)) & _M64
 
     def _gettid(self, cpu, mem, env):
+        sched = getattr(getattr(self, "eng", None), "_thread_sched", None)
+        if sched is not None:
+            cpu.x[0] = int(sched.active_tid) & _M64
+            return
         cpu.x[0] = int(self.state.config.get("tid", self.state.config.get("pid", 1234))) & _M64
 
     # ---- OS-4: Threads / Futex / prctl / Signale-nahe -----------------------
@@ -553,7 +992,14 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         st = self.state
         if getattr(st, "syscall_trace", None) is not None and st.config.get("trace_futex"):
             st.syscall_trace.append(("futex", hex(uaddr), op, val))
+        eng = getattr(self, "eng", None)
+        sched = getattr(eng, "_thread_sched", None) if eng is not None else None
         if op in (0, 9):                     # FUTEX_WAIT / WAIT_BITSET
+            if int(getattr(cpu, "_in_coop_pthread", 0) or 0) > 0:
+                cpu.stopped = True
+                cpu.stop_reason = "pthread_yield"
+                cpu.x[0] = 0
+                return
             cur = struct.unpack("<I", bytes(cpu.m.rb(uaddr, 4)))[0]
             spins = getattr(st, "_futex_spins", None)
             if spins is None:
@@ -564,19 +1010,32 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
                 for k in [kk for kk in spins if kk[1] == uaddr]:
                     spins.pop(k, None)
                 cpu.x[0] = _abi.errno(_abi.EAGAIN)   # Wert bereits geaendert
+                return
+            if sched is not None and (sched.in_loop or sched.has_runnable_worker()):
+                for k in [kk for kk in spins if kk[1] == uaddr]:
+                    spins.pop(k, None)
+                woken = sched.schedule_until(
+                    cpu,
+                    "WAIT_FUTEX",
+                    wait_key=uaddr,
+                    is_ready_fn=lambda: struct.unpack("<I", bytes(cpu.m.rb(uaddr, 4)))[0] != val,
+                    svc_pc_fixup=True,
+                )
+                cpu.x[0] = 0 if (woken or sched.in_loop) else _abi.errno(_abi.ETIMEDOUT)
+                return
+            cnt = spins.get(skey, 0) + 1
+            spins[skey] = cnt
+            if cnt >= 8:
+                spins.pop(skey, None)
+                cpu.stopped = True
+                cpu.stop_reason = f"futex_stall@0x{int(getattr(cpu, 'pc', 0) or 0) & _M64:x}"
+                cpu.x[0] = _abi.errno(_abi.ETIMEDOUT)
             else:
-                cnt = spins.get(skey, 0) + 1
-                spins[skey] = cnt
-                if cnt >= 8:
-                    spins.pop(skey, None)
-                    cpu.stopped = True
-                    cpu.stop_reason = f"futex_stall@0x{int(getattr(cpu, 'pc', 0) or 0) & _M64:x}"
-                    cpu.x[0] = _abi.errno(_abi.ETIMEDOUT)
-                else:
-                    cpu.x[0] = 0             # einthreadig: sofort "geweckt"
+                cpu.x[0] = 0             # einthreadig: sofort "geweckt"
             return
         if op in (1, 10):                    # FUTEX_WAKE / WAKE_BITSET
-            cpu.x[0] = 0                      # keine Warter
+            woken = sched.wake(("WAIT_FUTEX",), uaddr, max_wake=max(1, val)) if sched is not None else 0
+            cpu.x[0] = int(woken) & _M64
             return
         if op == 5:                          # FUTEX_WAKE_OP: Op auf uaddr2 ausfuehren
             uaddr2 = int(cpu.x[4]) & _M64
@@ -607,13 +1066,23 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
     def _clone(self, cpu, mem, env):
         st = self.state
         flags = int(cpu.x[0])
+        cstack = int(cpu.x[1]) & _M64
         ptid = int(cpu.x[2]) & _M64
+        ctls = int(cpu.x[3]) & _M64
         ctid = int(cpu.x[4]) & _M64
         base = int(st.config.get("pid", 1234))
         st.next_tid += 1
         child = base + st.next_tid
-        st.threads[child] = {"flags": flags, "stack": int(cpu.x[1]) & _M64,
-                             "tls": int(cpu.x[3]) & _M64}
+        st.threads[child] = {"flags": flags, "stack": cstack, "tls": ctls}
+        eng = getattr(self, "eng", None)
+        if eng is not None and (flags & 0x00010000):  # CLONE_THREAD
+            from core.native.thread_scheduler import get_thread_scheduler
+            sched = get_thread_scheduler(eng)
+            entry_pc = (int(getattr(cpu, "pc", 0) or 0) + 4) & _M64
+            cctx = sched.spawn(entry_pc, 0, stack_ptr=cstack, tls_ptr=ctls, tid=child)
+            cctx.x = [int(v) & _M64 for v in cpu.x[:31]]
+            cctx.x[0] = 0
+            cctx.lr = int(getattr(cpu, "lr", 0xDEAD0000) or 0xDEAD0000) & _M64
         if (flags & 0x00100000) and ptid:    # CLONE_PARENT_SETTID
             try: cpu.m.wb(ptid, struct.pack("<i", child))
             except Exception: pass
@@ -680,6 +1149,10 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         cpu.x[0] = 8                          # geschriebene Bytes
 
     def _sched_yield(self, cpu, mem, env):
+        eng = getattr(self, "eng", None)
+        sched = getattr(eng, "_thread_sched", None) if eng is not None else None
+        if sched is not None and (sched.in_loop or sched.has_runnable_worker()):
+            sched.schedule_until(cpu, "READY", 0, svc_pc_fixup=True)
         cpu.x[0] = 0
 
     def _rseq(self, cpu, mem, env):
@@ -979,14 +1452,53 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         self._sock_preload(sock)
         cpu.x[0] = 0
 
+    def _record_tls_socket_event(self, sock, data: bytes):
+        """Erkennt TLS-Records auf Sockets (SNI + verschluesselte Byteanzahl ohne Klartext-Fakes)."""
+        if not data:
+            return
+        try:
+            from .tls_passive_tap import looks_like_tls_record, parse_tls_client_hello_sni
+        except Exception:
+            return
+        if not looks_like_tls_record(data):
+            return
+        sni = parse_tls_client_hello_sni(data)
+        if sni:
+            sock["tls_sni"] = sni
+        peer = sock.get("peer") or ("0.0.0.0", 0)
+        target = sock.get("tls_sni") or peer[0] or "0.0.0.0"
+        port = int(peer[1] or 0) if len(peer) > 1 else 0
+        summary = f"TLS -> {target}:{port} ({len(data)} Bytes verschlüsselt)"
+        self._net()["log"].append(("tls_encrypted", summary, len(data)))
+        nlog = getattr(self, "net_log", None) or getattr(self.state, "net_log", None)
+        if nlog is not None and hasattr(nlog, "record"):
+            try:
+                from core.java.net_recorder import NetRequest, NetResponse
+                nlog.record(
+                    NetRequest(
+                        "TLS",
+                        f"tls://{target}:{port}",
+                        {"X-TLS-Summary": summary},
+                        b"",
+                        origin="native_socket",
+                    ),
+                    NetResponse(0, {}, b"", summary),
+                )
+            except Exception:
+                pass
+
     def _sock_send(self, cpu, fd, buf, length):
         sock = self._socket_of(fd)
         if sock is None:
             return _abi.errno(_abi.EBADF)
         data = bytes(cpu.m.rb(buf, length)) if length > 0 else b""
         sock["tx"].extend(data)
+        peer_sock = sock.get("pair_peer")
+        if isinstance(peer_sock, dict) and isinstance(peer_sock.get("rx"), bytearray):
+            peer_sock["rx"].extend(data)
         net = self._net()
         net["log"].append(("send", fd, bytes(data)))
+        self._record_tls_socket_event(sock, data)
         # optionales Request->Response-Replay
         rr = net.get("req_replay")
         if rr:
@@ -1003,7 +1515,10 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         if n > 0:
             chunk = bytes(sock["rx"][:n]); del sock["rx"][:n]
             cpu.m.wb(buf, chunk)
-        return n & _M64
+            return n & _M64
+        if sock.get("nonblock") or sock.get("pair_peer") is not None:
+            return _abi.errno(_abi.EAGAIN)
+        return 0
 
     def _sendto(self, cpu, mem, env):
         cpu.x[0] = self._sock_send(cpu, int(cpu.x[0]), int(cpu.x[1]) & _M64, int(cpu.x[2]))
@@ -1030,7 +1545,10 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
             cpu.x[0] = _abi.errno(_abi.EBADF); return
         for base, ln in self._iov_list(cpu, iov, iovlen):
             if ln:
-                sock["tx"].extend(bytes(cpu.m.rb(base, ln))); total += ln
+                chunk = bytes(cpu.m.rb(base, ln))
+                sock["tx"].extend(chunk)
+                self._record_tls_socket_event(sock, chunk)
+                total += ln
         self._net()["log"].append(("sendmsg", fd, total))
         cpu.x[0] = total & _M64
 
@@ -1098,12 +1616,15 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
     def _socketpair(self, cpu, mem, env):
         st = self.state; sv = int(cpu.x[3]) & _M64
         fds = []
+        socks = []
         for _ in range(2):
             fd = st.next_fd; st.next_fd += 1
             sock = {"domain": int(cpu.x[0]), "type": int(cpu.x[1]), "proto": 0,
                     "peer": None, "rx": bytearray(), "tx": bytearray(), "connected": True}
             st.fds[fd] = {"path": "<socketpair>", "sock": sock, "pos": 0, "dev": False}
-            st.sockets[fd] = sock; fds.append(fd)
+            st.sockets[fd] = sock; fds.append(fd); socks.append(sock)
+        socks[0]["pair_peer"] = socks[1]
+        socks[1]["pair_peer"] = socks[0]
         if sv:
             try: cpu.m.wb(sv, struct.pack("<ii", fds[0], fds[1]))
             except Exception: pass
@@ -1193,6 +1714,11 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         st = self.state
         if (flags & 0x10) and addr:        # MAP_FIXED
             base = addr & ~(_PAGE - 1)
+        elif size >= 0x0400_0000 or (st.mmap_next + size) >= 0x7900_0000:
+            cur_large = int(getattr(st, "large_mmap_next", 0x20_0000_0000) or 0x20_0000_0000)
+            align = max(_PAGE, min(size, 0x0400_0000)) if (size & (size - 1)) == 0 else _PAGE
+            base = (cur_large + align - 1) & ~(align - 1)
+            st.large_mmap_next = base + size
         else:
             base = st.mmap_next
             st.mmap_next += size
@@ -1205,12 +1731,14 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
         if not (flags & 0x20) and fd >= 0:
             f = st.fds.get(fd)
             if f is not None:
+                self._sync_shared_mmaps(cpu, f.get("ino"))
                 data = f.get("data", b"") or b""
                 seg = data[off:off + length]
                 if seg:
                     try: cpu.m.wb(base, bytes(seg))
                     except Exception: pass
                 rec["fd"] = fd; rec["off"] = off; rec["path"] = f.get("path")
+                rec["ino"] = f.get("ino"); rec["length"] = length
         st.mmaps.append(rec)
         cpu.x[0] = base & _M64
 
@@ -1252,6 +1780,7 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
 
     def _munmap(self, cpu, mem, env):
         addr = int(cpu.x[0]) & _M64
+        self._sync_shared_mmaps(cpu)
         st = self.state
         st.mmaps = [m for m in st.mmaps if m["base"] != addr]
         cpu.x[0] = 0
@@ -1275,6 +1804,330 @@ class LinuxArm64SyscallHandler(iface.SyscallHandler):
                 except Exception:
                     pass
         cpu.x[0] = 0
+
+    def _alloc_fd(self, rec: dict) -> int:
+        st = self.state
+        fd = st.next_fd
+        st.next_fd += 1
+        st.fds[fd] = rec
+        return fd
+
+    @staticmethod
+    def _env_now_ns(env) -> int:
+        if env is not None and hasattr(env, "clock_ns"):
+            try:
+                return int(env.clock_ns())
+            except Exception:
+                pass
+        return 0
+
+    def _pipe2(self, cpu, mem, env):
+        fds_ptr = int(cpu.x[0]) & _M64
+        flags = int(cpu.x[1]) & 0xFFFFFFFF
+        pst = {"buf": bytearray(), "r_open": True, "w_open": True}
+        rfd = self._alloc_fd({"path": "<pipe:r>", "kind": "pipe_r", "pipe": pst, "flags": flags, "pos": 0, "dev": False})
+        wfd = self._alloc_fd({"path": "<pipe:w>", "kind": "pipe_w", "pipe": pst, "flags": flags, "pos": 0, "dev": False})
+        if fds_ptr:
+            try:
+                cpu.m.wb(fds_ptr, struct.pack("<ii", rfd, wfd))
+            except Exception:
+                cpu.x[0] = _abi.errno(_abi.EFAULT)
+                return
+        cpu.x[0] = 0
+
+    def _eventfd2(self, cpu, mem, env):
+        initval = int(cpu.x[0]) & _M64
+        flags = int(cpu.x[1]) & 0xFFFFFFFF
+        fd = self._alloc_fd({
+            "path": "<eventfd>",
+            "kind": "eventfd",
+            "counter": initval,
+            "flags": flags,
+            "pos": 0,
+            "dev": False,
+        })
+        cpu.x[0] = fd & _M64
+
+    def _timerfd_create(self, cpu, mem, env):
+        clk = int(cpu.x[0]) & 0xFFFFFFFF
+        flags = int(cpu.x[1]) & 0xFFFFFFFF
+        fd = self._alloc_fd({
+            "path": "<timerfd>",
+            "kind": "timerfd",
+            "clockid": clk,
+            "flags": flags,
+            "interval_ns": 0,
+            "deadline_ns": 0,
+            "armed": False,
+            "expirations": 0,
+            "pos": 0,
+            "dev": False,
+        })
+        cpu.x[0] = fd & _M64
+
+    def _timerfd_curr_spec(self, f: dict, now_ns: int) -> bytes:
+        iv = int(f.get("interval_ns", 0))
+        if not f.get("armed"):
+            rem = 0
+        else:
+            rem = max(0, int(f.get("deadline_ns", 0)) - now_ns)
+        return struct.pack("<qqqq", iv // 1_000_000_000, iv % 1_000_000_000,
+                           rem // 1_000_000_000, rem % 1_000_000_000)
+
+    def _timerfd_settime(self, cpu, mem, env):
+        fd = int(cpu.x[0])
+        flags = int(cpu.x[1]) & 0xFFFFFFFF
+        new_ptr = int(cpu.x[2]) & _M64
+        old_ptr = int(cpu.x[3]) & _M64
+        f = self.state.fds.get(fd)
+        if f is None or f.get("kind") != "timerfd":
+            cpu.x[0] = _abi.errno(_abi.EBADF if f is None else _abi.EINVAL)
+            return
+        now_ns = self._env_now_ns(env)
+        if old_ptr:
+            try:
+                cpu.m.wb(old_ptr, self._timerfd_curr_spec(f, now_ns))
+            except Exception:
+                pass
+        if not new_ptr:
+            cpu.x[0] = _abi.errno(_abi.EFAULT)
+            return
+        try:
+            int_s, int_ns, val_s, val_ns = struct.unpack("<qqqq", bytes(cpu.m.rb(new_ptr, 32)))
+        except Exception:
+            cpu.x[0] = _abi.errno(_abi.EFAULT)
+            return
+        interval_ns = max(0, int_s * 1_000_000_000 + int_ns)
+        value_ns = max(0, val_s * 1_000_000_000 + val_ns)
+        f["interval_ns"] = interval_ns
+        f["expirations"] = 0
+        if value_ns == 0:
+            f["armed"] = False
+            f["deadline_ns"] = 0
+        else:
+            f["armed"] = True
+            f["deadline_ns"] = value_ns if (flags & _abi.TFD_TIMER_ABSTIME) else (now_ns + value_ns)
+            eng_ref = getattr(self, "_eng", None) or getattr(env, "eng", None) or getattr(self.state, "eng", None)
+            ndk_st = getattr(eng_ref, "_ndk_android_state", None) if eng_ref is not None else None
+            if ndk_st is not None and hasattr(ndk_st, "notify_fd_ready"):
+                try:
+                    ndk_st.notify_fd_ready(fd)
+                except Exception:
+                    pass
+        cpu.x[0] = 0
+
+    def _timerfd_gettime(self, cpu, mem, env):
+        fd = int(cpu.x[0])
+        cur_ptr = int(cpu.x[1]) & _M64
+        f = self.state.fds.get(fd)
+        if f is None or f.get("kind") != "timerfd":
+            cpu.x[0] = _abi.errno(_abi.EBADF if f is None else _abi.EINVAL)
+            return
+        if cur_ptr:
+            try:
+                cpu.m.wb(cur_ptr, self._timerfd_curr_spec(f, self._env_now_ns(env)))
+            except Exception:
+                cpu.x[0] = _abi.errno(_abi.EFAULT)
+                return
+        cpu.x[0] = 0
+
+    def _signalfd4(self, cpu, mem, env):
+        ufd = int(cpu.x[0])
+        mask_ptr = int(cpu.x[1]) & _M64
+        flags = int(cpu.x[3]) & 0xFFFFFFFF
+        mask_v = 0
+        if mask_ptr:
+            try:
+                mask_v = struct.unpack("<Q", bytes(cpu.m.rb(mask_ptr, 8)))[0]
+            except Exception:
+                mask_v = 0
+        if ufd == 0xFFFFFFFF or ufd < 0 or ufd not in self.state.fds:
+            fd = self._alloc_fd({
+                "path": "<signalfd>",
+                "kind": "signalfd",
+                "mask": mask_v,
+                "pending": [],
+                "flags": flags,
+                "pos": 0,
+                "dev": False,
+            })
+            cpu.x[0] = fd & _M64
+        else:
+            self.state.fds[ufd]["mask"] = mask_v
+            cpu.x[0] = ufd & _M64
+
+    def _memfd_create(self, cpu, mem, env):
+        nm = self._cstr(cpu, cpu.x[0]) or "anon"
+        flags = int(cpu.x[1]) & 0xFFFFFFFF
+        fd = self._alloc_fd({
+            "path": f"/memfd:{nm}",
+            "kind": "memfd",
+            "data": b"",
+            "pos": 0,
+            "flags": flags,
+            "dev": False,
+        })
+        cpu.x[0] = fd & _M64
+
+    def _epoll_create1(self, cpu, mem, env):
+        flags = int(cpu.x[0]) & 0xFFFFFFFF
+        fd = self._alloc_fd({
+            "path": "<epoll>",
+            "kind": "epoll",
+            "interests": {},
+            "flags": flags,
+            "pos": 0,
+            "dev": False,
+        })
+        cpu.x[0] = fd & _M64
+
+    def _epoll_ctl(self, cpu, mem, env):
+        epfd = int(cpu.x[0])
+        op = int(cpu.x[1])
+        fd = int(cpu.x[2])
+        ev_ptr = int(cpu.x[3]) & _M64
+        ep = self.state.fds.get(epfd)
+        if ep is None or ep.get("kind") != "epoll":
+            cpu.x[0] = _abi.errno(_abi.EBADF if ep is None else _abi.EINVAL)
+            return
+        if fd not in self.state.fds or fd == epfd:
+            cpu.x[0] = _abi.errno(_abi.EBADF if fd not in self.state.fds else _abi.EINVAL)
+            return
+        interests = ep.setdefault("interests", {})
+        if op == _abi.EPOLL_CTL_DEL:
+            if fd not in interests:
+                cpu.x[0] = _abi.errno(_abi.ENOENT)
+                return
+            interests.pop(fd, None)
+            cpu.x[0] = 0
+            return
+        if not ev_ptr:
+            cpu.x[0] = _abi.errno(_abi.EFAULT)
+            return
+        try:
+            events, _pad, data_u64 = struct.unpack("<IIQ", bytes(cpu.m.rb(ev_ptr, 16)))
+        except Exception:
+            cpu.x[0] = _abi.errno(_abi.EFAULT)
+            return
+        if op == _abi.EPOLL_CTL_ADD:
+            if fd in interests:
+                cpu.x[0] = _abi.errno(_abi.EEXIST)
+                return
+            interests[fd] = (events, data_u64)
+            cpu.x[0] = 0
+        elif op == _abi.EPOLL_CTL_MOD:
+            if fd not in interests:
+                cpu.x[0] = _abi.errno(_abi.ENOENT)
+                return
+            interests[fd] = (events, data_u64)
+            cpu.x[0] = 0
+        else:
+            cpu.x[0] = _abi.errno(_abi.EINVAL)
+
+    def _fd_ready_mask(self, fd: int, now_ns: int) -> int:
+        f = self.state.fds.get(fd)
+        if f is None:
+            return 0
+        kind = f.get("kind")
+        if kind == "pipe_r":
+            pst = f.get("pipe") or {}
+            mask = 0
+            if pst.get("buf"):
+                mask |= _abi.EPOLLIN
+            if not pst.get("w_open", True):
+                mask |= _abi.EPOLLHUP
+            return mask
+        if kind == "pipe_w":
+            pst = f.get("pipe") or {}
+            return _abi.EPOLLOUT if pst.get("r_open", True) else _abi.EPOLLERR
+        if kind == "eventfd":
+            cval = int(f.get("counter", 0))
+            mask = 0
+            if cval > 0:
+                mask |= _abi.EPOLLIN
+            if cval < (_M64 - 1):
+                mask |= _abi.EPOLLOUT
+            return mask
+        if kind == "timerfd":
+            if int(f.get("expirations", 0)) > 0 or (
+                f.get("armed") and now_ns >= int(f.get("deadline_ns", 0))
+            ):
+                return _abi.EPOLLIN
+            return 0
+        if kind == "signalfd":
+            return _abi.EPOLLIN if (f.get("pending") or []) else 0
+        sock = f.get("sock")
+        if isinstance(sock, dict):
+            mask = _abi.EPOLLOUT
+            if sock.get("rx"):
+                mask |= _abi.EPOLLIN
+            return mask
+        return _abi.EPOLLIN | _abi.EPOLLOUT
+
+    def _epoll_pwait(self, cpu, mem, env):
+        epfd = int(cpu.x[0])
+        ev_ptr = int(cpu.x[1]) & _M64
+        maxev = int(cpu.x[2])
+        ep = self.state.fds.get(epfd)
+        if ep is not None and ep.get("kind") == "epoll" and maxev > 0:
+            now_ns = self._env_now_ns(env)
+            ready = []
+            for tfd, (want_ev, udata) in list(ep.get("interests", {}).items()):
+                rmask = self._fd_ready_mask(tfd, now_ns)
+                hit = rmask & (want_ev | _abi.EPOLLERR | _abi.EPOLLHUP)
+                if hit:
+                    ready.append((hit, udata))
+                    if len(ready) >= maxev:
+                        break
+            if ready:
+                if ev_ptr:
+                    buf = b"".join(struct.pack("<IIQ", ev, 0, udata) for ev, udata in ready)
+                    try:
+                        cpu.m.wb(ev_ptr, buf)
+                    except Exception:
+                        cpu.x[0] = _abi.errno(_abi.EFAULT)
+                        return
+                cpu.x[0] = len(ready) & _M64
+                return
+        if int(getattr(cpu, "_in_coop_pthread", 0) or 0) > 0:
+            cpu.stopped = True
+            cpu.stop_reason = "pthread_yield"
+        cpu.x[0] = 0
+
+    def _ppoll(self, cpu, mem, env):
+        fds_ptr = int(cpu.x[0]) & _M64
+        nfds = max(0, min(int(cpu.x[1]), 1024))
+        if not fds_ptr or nfds == 0:
+            if int(getattr(cpu, "_in_coop_pthread", 0) or 0) > 0:
+                cpu.stopped = True
+                cpu.stop_reason = "pthread_yield"
+            cpu.x[0] = 0
+            return
+        try:
+            raw = bytes(cpu.m.rb(fds_ptr, nfds * 8))
+        except Exception:
+            cpu.x[0] = _abi.errno(_abi.EFAULT)
+            return
+        now_ns = self._env_now_ns(env)
+        out = bytearray(raw)
+        nready = 0
+        for i in range(nfds):
+            pfd, events, _rev = struct.unpack_from("<ihh", raw, i * 8)
+            rev = 0
+            if pfd >= 0:
+                rmask = self._fd_ready_mask(pfd, now_ns)
+                rev = rmask & (events | _abi.EPOLLERR | _abi.EPOLLHUP)
+                if rev:
+                    nready += 1
+            struct.pack_into("<h", out, i * 8 + 6, rev)
+        try:
+            cpu.m.wb(fds_ptr, bytes(out))
+        except Exception:
+            pass
+        if nready == 0 and int(getattr(cpu, "_in_coop_pthread", 0) or 0) > 0:
+            cpu.stopped = True
+            cpu.stop_reason = "pthread_yield"
+        cpu.x[0] = nready & _M64
 
     def _madvise(self, cpu, mem, env):
         cpu.x[0] = 0

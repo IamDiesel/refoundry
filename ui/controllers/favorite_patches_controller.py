@@ -296,7 +296,7 @@ class FavoritePatchesController:
                 self.ws.add_patch_row()
                 last_row = self.ws.patch_rows[-1]
                 last_row["file"].delete(0, tk.END)
-                last_row["file"].insert(0, current_patch.get("file", "libflutter.so"))
+                last_row["file"].insert(0, current_patch.get("file", ""))
                 last_row["ram"].delete(0, tk.END)
                 last_row["ram"].insert(0, current_patch.get("ram", ""))
                 last_row["base"].delete(0, tk.END)

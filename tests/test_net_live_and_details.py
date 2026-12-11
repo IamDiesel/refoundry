@@ -30,8 +30,13 @@ class _DummyNetCtrl:
         self._mock_hint_urls = set()
         self._logs = []
 
+        self._stubs = None
+
     def _log(self, msg):
         self._logs.append(msg)
+
+    def _refresh(self):
+        pass
 
     set_net_mode = DebuggerController.set_net_mode
     _match_net_mock = DebuggerController._match_net_mock
@@ -73,24 +78,32 @@ def test_set_net_mode_parses_mock_replay_correctly():
     c.set_net_mode("Live-HTTP")
     assert c.net_mode == "live"
     c.set_net_mode("Mock/Replay")
-    assert c.net_mode == "mock"
+    assert c.net_mode == "replay"
+    c.set_net_mode("Offline")
+    assert c.net_mode == "offline"
+    c.set_net_mode("Fragen (ask)")
+    assert c.net_mode == "ask"
     c.set_net_mode("DB-Replay")
     assert c.net_mode == "db_replay"
 
 
 def test_dynamic_net_mode_switching_without_reinstall(monkeypatch):
+    import pytest
+    from core.java.dalvik import DalvikException
     c = _DummyNetCtrl()
+    c.net_mode = "replay"
     vm = DalvikVM()
     stubs = AndroidStubs(vm=vm)
     log = NetLog()
-    install_net_stubs(stubs, responder=c._dispatch_net_request, net_log=log)
+    install_net_stubs(stubs, responder=c._dispatch_net_request, net_log=log, net_mode="replay")
 
-    # 1) Default mock mode without rule -> 200 (0B) + X-Glass-Source mock-default
-    r1 = stubs.net_fire("GET", "https://api.example.com/user/current?api_key=abc", {}, b"")
-    assert r1.code == 200
-    assert r1.body == b""
-    assert "mock-default" in r1.headers.get("X-Glass-Source", "")
-    assert any("Live-HTTP" in m for m in c._logs)
+    # 1) Replay mode without matching rule -> ehrlich ConnectException + replay-miss in Log (kein 200 OK 0B!)
+    with pytest.raises(DalvikException, match="ConnectException"):
+        stubs.net_fire("GET", "https://api.example.com/user/current?api_key=abc", {}, b"")
+    assert len(log.entries) == 1
+    assert log.entries[0]["resp"].code == 0
+    assert "replay-miss" in log.entries[0]["resp"].headers.get("X-Glass-Source", "")
+    assert any("Replay-Miss" in m for m in c._logs)
 
     # 2) Switch live mid-session without calling install_net_stubs again
     captured = {}
@@ -239,6 +252,9 @@ def test_debugger_tab_net_split_view_displays_request_response_details():
             self.ctrl = ctrl
             self.app = _App()
             self.os_model = None
+
+        def _add_tooltip(self, *_a, **_kw):
+            pass
 
     tab = _StubTab()
     frame = DebuggerTab._v_net(tab, root)

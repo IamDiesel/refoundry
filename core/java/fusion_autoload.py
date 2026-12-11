@@ -69,9 +69,14 @@ def run_jni_onload(svc, eng, addr, javavm=0, maxins=2000000, max_wall_s=2.5):
         ensure_tls_page(eng)
         cpu.stopped = False
         cpu.stop_reason = None
+    det = getattr(eng, "_deterministic_seed", None) is not None
+    eff_wall = None if det else max_wall_s
     try:
-        res = svc.run(eng, int(addr) & _M64, (int(javavm) & _M64, 0), None, None,
-                      int(maxins), max_wall_s=max_wall_s)
+        if eff_wall is not None:
+            res = svc.run(eng, int(addr) & _M64, (int(javavm) & _M64, 0), None, None,
+                          int(maxins), max_wall_s=eff_wall)
+        else:
+            res = svc.run(eng, int(addr) & _M64, (int(javavm) & _M64, 0), None, None, int(maxins))
     except TypeError:
         res = svc.run(eng, int(addr) & _M64, (int(javavm) & _M64, 0), None, None, int(maxins))
     if cpu is not None:
@@ -88,9 +93,13 @@ def _run_ctor_bounded(svc, eng, addr: int, maxins: int, wall_s: float) -> str:
     if cpu is not None:
         cpu.stopped = False
         cpu.stop_reason = None
+    det = getattr(eng, "_deterministic_seed", None) is not None
     try:
-        res = svc.run(eng, int(addr) & _M64, (0, 0, 0), None, None,
-                      int(maxins), max_wall_s=max(0.05, float(wall_s)))
+        if not det and wall_s and float(wall_s) > 0:
+            res = svc.run(eng, int(addr) & _M64, (0, 0, 0), None, None,
+                          int(maxins), max_wall_s=max(0.05, float(wall_s)))
+        else:
+            res = svc.run(eng, int(addr) & _M64, (0, 0, 0), None, None, int(maxins))
     except TypeError:
         res = svc.run(eng, int(addr) & _M64, (0, 0, 0), None, None, int(maxins))
     except Exception:
@@ -113,7 +122,7 @@ def _run_ctor_bounded(svc, eng, addr: int, maxins: int, wall_s: float) -> str:
     return "ok"
 
 
-def run_init_funcs(svc, eng, img, maxins=250000, max_wall_s=1.5, load_bias=None):
+def run_init_funcs(svc, eng, img, maxins=250000, max_wall_s=2.5, load_bias=None):
     """Fuehrt DT_INIT + DT_INIT_ARRAY reloziert & budgetiert aus.
 
     Ein einzelner haengender Konstruktor (z. B. Go-/Watchdog-Scheduler-Spin oder Futex-Wait)
@@ -125,7 +134,8 @@ def run_init_funcs(svc, eng, img, maxins=250000, max_wall_s=1.5, load_bias=None)
     ensure_tls_page(eng)
     bias = _img_bias(img, load_bias)
     out = {"init": 0, "init_array": 0, "stalled": 0, "errors": 0, "budget_exhausted": False}
-    deadline = time.monotonic() + float(max_wall_s) if (max_wall_s and float(max_wall_s) > 0) else 0.0
+    det = getattr(eng, "_deterministic_seed", None) is not None
+    deadline = 0.0 if det else (time.monotonic() + float(max_wall_s) if (max_wall_s and float(max_wall_s) > 0) else 0.0)
 
     def _call(addr: int, budget_frac: float = 0.4) -> bool:
         rem = (deadline - time.monotonic()) if deadline else float(budget_frac)
@@ -249,18 +259,32 @@ def harvest_static_jni(img, table, default_ret="int", load_bias=None):
     return n
 
 
+_ONLOAD_CACHE_VERSION = 2
+
+
+def _is_valid_onload_cache_entry(d: object, sha: str) -> bool:
+    return (
+        isinstance(d, dict)
+        and d.get("sha256") == sha
+        and d.get("cache_version") == _ONLOAD_CACHE_VERSION
+        and d.get("writable_unchanged") is True
+        and bool(d.get("natives"))
+    )
+
+
 def _load_onload_cache(sha: str, cache_dir: Optional[str]) -> Optional[dict]:
     if not sha:
         return None
-    if sha in _RAM_ONLOAD_CACHE:
-        return _RAM_ONLOAD_CACHE[sha]
+    cached_ram = _RAM_ONLOAD_CACHE.get(sha)
+    if _is_valid_onload_cache_entry(cached_ram, sha):
+        return cached_ram
     if cache_dir:
         fp = os.path.join(cache_dir, f"{sha[:16]}.json")
         if os.path.isfile(fp):
             try:
                 with open(fp, "r", encoding="utf-8") as fh:
                     d = json.load(fh)
-                if isinstance(d, dict) and d.get("sha256") == sha:
+                if _is_valid_onload_cache_entry(d, sha):
                     _RAM_ONLOAD_CACHE[sha] = d
                     return d
             except Exception:
@@ -268,18 +292,18 @@ def _load_onload_cache(sha: str, cache_dir: Optional[str]) -> Optional[dict]:
     return None
 
 
-def _hash_exec_segments(eng, img, bias: int) -> str:
+def _hash_segments(eng, img, bias: int, flag_mask: int, max_seg_bytes: int) -> Optional[str]:
     cpu = getattr(eng, "cpu", None)
     mem = getattr(cpu, "m", None) if cpu is not None else None
     if mem is None:
-        return ""
+        return None
     h = hashlib.sha256()
     any_seg = False
     for sg in (getattr(img, "segments", None) or ()):
-        if (int(getattr(sg, "flags", 0) or 0) & 0x1) == 0:
+        if (int(getattr(sg, "flags", 0) or 0) & flag_mask) == 0:
             continue
         va = (bias + int(getattr(sg, "vaddr", 0) or 0)) & _M64
-        sz = min(max(int(getattr(sg, "memsz", 0) or 0), int(getattr(sg, "filesz", 0) or 0)), 4 * 1024 * 1024)
+        sz = min(max(int(getattr(sg, "memsz", 0) or 0), int(getattr(sg, "filesz", 0) or 0)), max_seg_bytes)
         if sz <= 0:
             continue
         any_seg = True
@@ -288,6 +312,14 @@ def _hash_exec_segments(eng, img, bias: int) -> str:
         except Exception:
             pass
     return h.hexdigest() if any_seg else ""
+
+
+def _hash_exec_segments(eng, img, bias: int) -> str:
+    return _hash_segments(eng, img, bias, 0x1, 4 * 1024 * 1024) or ""
+
+
+def _hash_writable_segments(eng, img, bias: int) -> Optional[str]:
+    return _hash_segments(eng, img, bias, 0x2, 8 * 1024 * 1024)
 
 
 def _save_onload_cache(sha: str, entry: dict, cache_dir: Optional[str]) -> None:
@@ -306,7 +338,7 @@ def _save_onload_cache(sha: str, entry: dict, cache_dir: Optional[str]) -> None:
 
 def autoload_library(svc, eng, jni, img, table, run_onload=True, apply_relocs=True, ffi=None,
                      *, name="", path="", use_linker=True, lazy_init=False,
-                     init_wall_s=1.5, onload_wall_s=2.5, use_onload_cache=False,
+                     init_wall_s=2.5, onload_wall_s=2.5, use_onload_cache=False,
                      cache_dir=None):
     """Volle Multi-SO-Ladekette fuer eine echte Library:
 
@@ -358,6 +390,21 @@ def autoload_library(svc, eng, jni, img, table, run_onload=True, apply_relocs=Tr
             except Exception:
                 pass
             try:
+                from core.native.gles_host_bridge import install_gles_host_stubs
+                install_gles_host_stubs(eng, ffi, stubs=getattr(eng, "_stubs", None))
+            except Exception:
+                pass
+            try:
+                from core.native.vulkan_host_bridge import install_vulkan_host_stubs
+                install_vulkan_host_stubs(eng, ffi, stubs=getattr(eng, "_stubs", None))
+            except Exception:
+                pass
+            try:
+                from core.native.ndk_android_stubs import install_ndk_android_stubs
+                install_ndk_android_stubs(eng, ffi, stubs=getattr(eng, "_stubs", None))
+            except Exception:
+                pass
+            try:
                 _w = ffi.wire_imports(eng, img, load_bias=bias)
                 out["wired"] = int(_w.get("count", 0)) if isinstance(_w, dict) else 0
             except TypeError:
@@ -365,6 +412,12 @@ def autoload_library(svc, eng, jni, img, table, run_onload=True, apply_relocs=Tr
                 out["wired"] = int(_w.get("count", 0)) if isinstance(_w, dict) else 0
             except Exception:
                 out["wired"] = 0
+            if (getattr(eng, "backend", None) or getattr(eng, "backend_name", "")) == "unicorn":
+                try:
+                    from core.native.libc_stubs import install_unicorn_leaf_trampolines
+                    install_unicorn_leaf_trampolines(eng, ffi)
+                except Exception:
+                    pass
     else:
         bias = mod.load_bias
 
@@ -376,9 +429,10 @@ def autoload_library(svc, eng, jni, img, table, run_onload=True, apply_relocs=Tr
     if lazy_init:
         return out
 
+    det = getattr(eng, "_deterministic_seed", None) is not None
     raw_bytes = bytes(getattr(img, "data", b"") or b"")
     sha = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else ""
-    if (use_onload_cache or cache_dir is not None) and sha:
+    if not det and use_onload_cache and sha:
         hit = _load_onload_cache(sha, cache_dir)
         if hit is not None:
             reg_n = 0
@@ -402,6 +456,7 @@ def autoload_library(svc, eng, jni, img, table, run_onload=True, apply_relocs=Tr
             return out
 
     exec_before = _hash_exec_segments(eng, img, bias)
+    writable_before = _hash_writable_segments(eng, img, bias)
     _t_init0 = time.monotonic()
 
     # DT_INIT / DT_INIT_ARRAY (budgetiert + stall-isoliert)
@@ -438,6 +493,7 @@ def autoload_library(svc, eng, jni, img, table, run_onload=True, apply_relocs=Tr
 
     elapsed_init = time.monotonic() - _t_init0
     exec_after = _hash_exec_segments(eng, img, bias)
+    writable_after = _hash_writable_segments(eng, img, bias)
 
     out["registered"] = harvest_registered_natives(jni, table, start_index=before_n)
     if mod is not None:
@@ -447,7 +503,7 @@ def autoload_library(svc, eng, jni, img, table, run_onload=True, apply_relocs=Tr
         mod.registered_count = out["registered"]
         mod.static_jni_count = out["static_jni"]
 
-    if (use_onload_cache or cache_dir is not None) and sha and run_onload and out["onload_ret"] is not None:
+    if use_onload_cache and sha and run_onload and out["onload_ret"] is not None:
         segs = list(getattr(img, "segments", None) or ())
         if segs:
             mod_lo = bias + min(int(getattr(s, "vaddr", 0) or 0) for s in segs)
@@ -477,11 +533,14 @@ def autoload_library(svc, eng, jni, img, table, run_onload=True, apply_relocs=Tr
                 "rva": rva,
             })
         exec_unchanged = (exec_before == exec_after)
+        writable_unchanged = (writable_before is not None and writable_before == writable_after)
         worth_caching = (out["init_stalled"] > 0 or elapsed_init >= 0.20)
-        if exec_unchanged and all_in_module and worth_caching:
+        if exec_unchanged and writable_unchanged and all_in_module and worth_caching and len(cached_natives) > 0:
             _save_onload_cache(sha, {
+                "cache_version": _ONLOAD_CACHE_VERSION,
                 "sha256": sha,
                 "onload_ret": out["onload_ret"],
+                "writable_unchanged": True,
                 "natives": cached_natives,
             }, cache_dir)
 

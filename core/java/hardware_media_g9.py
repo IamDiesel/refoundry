@@ -38,7 +38,7 @@ def _hw(stubs: Any) -> Dict[str, Any]:
             }},
         ],
         "nsd_services": [
-            {"name": "BabyCam-LivingRoom", "type": "_http._tcp.", "host": "192.168.1.42", "port": 8080},
+            {"name": "SimDevice-HTTP", "type": "_http._tcp.", "host": "192.168.1.42", "port": 8080},
         ],
         "sensors": {"accelerometer": [0.0, 9.81, 0.0]},
     })
@@ -82,18 +82,25 @@ def _make_location(stubs: Any) -> JObject:
 
 
 def install_g9_stubs(stubs: Any) -> None:
-    """Registriert BLE/GATT, Location, BiometricPrompt, NSD & ExoPlayer Stubs additiv."""
+    """Registriert BLE/GATT, Location, BiometricPrompt, NSD, Kamera, Wi-Fi & Sensoren via HardwareBus."""
     if stubs is None or getattr(stubs, "_g9_installed", False):
         return
     stubs._g9_installed = True
+    from core.hw.bus import attach_hw_bus
+
+    bus0 = attach_hw_bus(stubs)
     _hw(stubs)
+    bus0.ble._sync_legacy_hw()
+
+    def _cur_bus():
+        return getattr(stubs, "_hw_bus", None) or bus0
     stubs.__dict__.setdefault("_location_listeners", [])
     stubs.__dict__.setdefault("_ble_log", [])
     stubs.__dict__.setdefault("_media_events", [])
     stubs.__dict__.setdefault("_hw_log", [])
 
-    def _add(cls: str, name: str, sig: str, fn) -> None:
-        if (cls, name, sig) not in stubs._stubs:
+    def _add(cls: str, name: str, sig: str, fn, *, override: bool = False) -> None:
+        if override or (cls, name, sig) not in stubs._stubs:
             stubs.register(cls, name, sig, fn)
 
     # ---- 1. Bluetooth / BLE / GATT -----------------------------------------
@@ -115,8 +122,17 @@ def install_g9_stubs(stubs: Any) -> None:
     def _make_ble_dev(dinfo: dict) -> JObject:
         return JObject(BD, {"_name": dinfo.get("name", "BLE-Device"), "_addr": dinfo.get("address", "AA:BB:CC:DD:EE:01"), "_services": dinfo.get("services") or {}})
 
+    def _lookup_ble_dict(addr: str) -> dict:
+        vdev = _cur_bus().ble.get_device(addr)
+        if vdev is not None:
+            return vdev.to_legacy_dict()
+        for d in _hw(stubs).get("ble_devices", ()):
+            if str(d.get("address", "")).upper() == str(addr).upper():
+                return d
+        return {"name": "BLE-Device", "address": addr or "AA:BB:CC:DD:EE:01", "services": {}}
+
     _add(BA, "getRemoteDevice", f"(Ljava/lang/String;){BD}",
-         lambda a: _make_ble_dev(next((d for d in _hw(stubs)["ble_devices"] if d.get("address") == _txt(a[1])), {"name": "BLE-Device", "address": _txt(a[1]) if len(a) > 1 else "AA:BB:CC:DD:EE:01"})))
+         lambda a: _make_ble_dev(_lookup_ble_dict(_txt(a[1]) if len(a) > 1 else "AA:BB:CC:DD:EE:01")))
     _add(BD, "getName", "()Ljava/lang/String;", lambda a: JString(a[0].fields.get("_name", "BLE-Device")) if a and isinstance(a[0], JObject) else JString(""))
     _add(BD, "getAddress", "()Ljava/lang/String;", lambda a: JString(a[0].fields.get("_addr", "")) if a and isinstance(a[0], JObject) else JString(""))
     _add(SR, "getDevice", f"(){BD}", lambda a: a[0].fields.get("_dev") if a and isinstance(a[0], JObject) else None)
@@ -125,14 +141,15 @@ def install_g9_stubs(stubs: Any) -> None:
     def _ble_scan(a):
         cb = a[-1] if a else None
         vm = getattr(stubs, "vm", None)
+        devs = _cur_bus().ble.scan_devices() or list(_hw(stubs).get("ble_devices", ()))
         if isinstance(cb, JObject) and vm is not None and hasattr(vm, "invoke_virtual"):
-            for dinfo in _hw(stubs).get("ble_devices", ()):
+            for dinfo in devs:
                 sr = JObject(SR, {"_dev": _make_ble_dev(dinfo), "_rssi": int(dinfo.get("rssi", -54))})
                 try:
                     vm.invoke_virtual(cb, "onScanResult", f"(I{SR})V", (cb, 1, sr))
                 except Exception:
                     pass
-        stubs._ble_log.append({"op": "startScan", "devices": len(_hw(stubs).get("ble_devices", ()))})
+        stubs._ble_log.append({"op": "startScan", "devices": len(devs)})
         return None
 
     _add(BLS, "startScan", "(Landroid/bluetooth/le/ScanCallback;)V", _ble_scan)
@@ -141,14 +158,21 @@ def install_g9_stubs(stubs: Any) -> None:
 
     def _connect_gatt(a):
         dev = a[0] if a and isinstance(a[0], JObject) else _make_ble_dev(_hw(stubs)["ble_devices"][0])
+        addr = dev.fields.get("_addr", "")
         cb = next((x for x in a[1:] if isinstance(x, JObject) and x.cls not in ("Landroid/content/Context;", "Landroid/os/Handler;")), None)
-        svcs_raw = dev.fields.get("_services") or (_hw(stubs)["ble_devices"][0].get("services") if _hw(stubs)["ble_devices"] else {})
+        vdev = _cur_bus().ble.get_device(addr)
+        if vdev is not None:
+            svcs_raw = vdev.to_legacy_dict().get("services") or {}
+        else:
+            svcs_raw = dev.fields.get("_services") or (_hw(stubs)["ble_devices"][0].get("services") if _hw(stubs)["ble_devices"] else {})
         svcs = {}
         for suuid, chars in svcs_raw.items():
-            clist = [JObject(BGC, {"_uuid": cu, "_val": bytes(cv), "_svc_uuid": su}) for cu, cv in chars.items()]
+            clist = [JObject(BGC, {"_uuid": cu, "_val": bytes(cv), "_svc_uuid": suuid, "_props": 0x1A}) for cu, cv in chars.items()]
             svcs[suuid] = JObject(BGS, {"_uuid": suuid, "_chars": {c.fields["_uuid"]: c for c in clist}})
         gatt = JObject(BG, {"_dev": dev, "_cb": cb, "_svcs": svcs})
-        stubs._ble_log.append({"op": "connectGatt", "addr": dev.fields.get("_addr", "")})
+        _cur_bus().ble.register_gatt_session(addr, gatt, stubs)
+        _cur_bus().ble._record_pkt("info", addr, "connectGatt", "", b"")
+        stubs._ble_log.append({"op": "connectGatt", "addr": addr})
         vm = getattr(stubs, "vm", None)
         if isinstance(cb, JObject) and vm is not None and hasattr(vm, "invoke_virtual"):
             try:
@@ -164,6 +188,9 @@ def install_g9_stubs(stubs: Any) -> None:
         if not a or not isinstance(a[0], JObject):
             return 1
         cb = a[0].fields.get("_cb")
+        dev = a[0].fields.get("_dev")
+        addr = dev.fields.get("_addr", "") if isinstance(dev, JObject) else ""
+        _cur_bus().ble._record_pkt("info", addr, "discoverServices", "", b"")
         vm = getattr(stubs, "vm", None)
         if isinstance(cb, JObject) and vm is not None and hasattr(vm, "invoke_virtual"):
             try:
@@ -172,11 +199,27 @@ def install_g9_stubs(stubs: Any) -> None:
                 pass
         return 1
 
+    BGD = "Landroid/bluetooth/BluetoothGattDescriptor;"
     _add(BG, "discoverServices", "()Z", _gatt_discover)
     _add(BG, "getServices", "()Ljava/util/List;", lambda a: JObject("Ljava/util/ArrayList;", {"__items": list((a[0].fields.get("_svcs") or {}).values())}) if a and isinstance(a[0], JObject) else JObject("Ljava/util/ArrayList;", {"__items": []}))
     _add(BG, "getService", f"(Ljava/util/UUID;){BGS}", lambda a: (a[0].fields.get("_svcs") or {}).get(_txt(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(BG, "requestMtu", "(I)Z", lambda a: (
+        (lambda cb, vm, mtu: vm.invoke_virtual(cb, "onMtuChanged", f"({BG}II)V", (cb, a[0], mtu, 0)) if isinstance(cb, JObject) and vm is not None and hasattr(vm, "invoke_virtual") else None)(
+            a[0].fields.get("_cb"), getattr(stubs, "vm", None), int(a[1]) if len(a) > 1 else 247
+        ) if a and isinstance(a[0], JObject) else None, 1)[1])
+    _add(BG, "writeDescriptor", f"({BGD})Z", lambda a: (
+        (lambda cb, vm: vm.invoke_virtual(cb, "onDescriptorWrite", f"({BG}{BGD}I)V", (cb, a[0], a[1], 0)) if isinstance(cb, JObject) and vm is not None and hasattr(vm, "invoke_virtual") else None)(
+            a[0].fields.get("_cb"), getattr(stubs, "vm", None)
+        ) if len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JObject) else None, 1)[1])
     _add(BGS, "getUuid", "()Ljava/util/UUID;", lambda a: JObject("Ljava/util/UUID;", {"text": a[0].fields.get("_uuid", "")}) if a and isinstance(a[0], JObject) else None)
     _add(BGS, "getCharacteristic", f"(Ljava/util/UUID;){BGC}", lambda a: (a[0].fields.get("_chars") or {}).get(_txt(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    _add(BGC, "getUuid", "()Ljava/util/UUID;", lambda a: JObject("Ljava/util/UUID;", {"text": a[0].fields.get("_uuid", "")}) if a and isinstance(a[0], JObject) else None)
+    _add(BGC, "getProperties", "()I", lambda a: int(a[0].fields.get("_props", 0x1A)) if a and isinstance(a[0], JObject) else 0x1A)
+    _add(BGC, "setWriteType", "(I)V", lambda a: None)
+    _add(BGC, "getDescriptor", f"(Ljava/util/UUID;){BGD}", lambda a: JObject(BGD, {"_uuid": _txt(a[1]) if len(a) > 1 else "", "_val": b"\x01\x00"}))
+    _add(BGD, "getUuid", "()Ljava/util/UUID;", lambda a: JObject("Ljava/util/UUID;", {"text": a[0].fields.get("_uuid", "")}) if a and isinstance(a[0], JObject) else None)
+    _add(BGD, "getValue", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_val", b"\x01\x00"))) if a and isinstance(a[0], JObject) else JArray("[B", []))
+    _add(BGD, "setValue", "([B)Z", lambda a: (a[0].fields.__setitem__("_val", _bytes_from(a[1])), 1)[1] if len(a) > 1 and isinstance(a[0], JObject) else 1)
     _add(BGC, "getValue", "()[B", lambda a: JArray("[B", list(a[0].fields.get("_val", b""))) if a and isinstance(a[0], JObject) else JArray("[B", []))
     _add(BGC, "setValue", "([B)Z", lambda a: (a[0].fields.__setitem__("_val", _bytes_from(a[1])), 1)[1] if len(a) > 1 and isinstance(a[0], JObject) else 1)
 
@@ -184,12 +227,23 @@ def install_g9_stubs(stubs: Any) -> None:
         if len(a) < 2 or not isinstance(a[0], JObject) or not isinstance(a[1], JObject):
             return 1
         cb = a[0].fields.get("_cb")
+        dev = a[0].fields.get("_dev")
+        addr = dev.fields.get("_addr", "") if isinstance(dev, JObject) else ""
+        suuid = a[1].fields.get("_svc_uuid", "")
+        cuuid = a[1].fields.get("_uuid", "")
+        cur_val = bytes(a[1].fields.get("_val", b""))
         vm = getattr(stubs, "vm", None)
-        stubs._ble_log.append({"op": "writeChar" if is_write else "readChar", "uuid": a[1].fields.get("_uuid", ""), "val": bytes(a[1].fields.get("_val", b""))})
+        if is_write:
+            status = _cur_bus().ble.on_gatt_write(addr, suuid, cuuid, cur_val)
+        else:
+            new_val, status = _cur_bus().ble.on_gatt_read(addr, suuid, cuuid, cur_val)
+            a[1].fields["_val"] = new_val
+            cur_val = new_val
+        stubs._ble_log.append({"op": "writeChar" if is_write else "readChar", "uuid": cuuid, "val": cur_val})
         if isinstance(cb, JObject) and vm is not None and hasattr(vm, "invoke_virtual"):
             m = "onCharacteristicWrite" if is_write else "onCharacteristicRead"
             try:
-                vm.invoke_virtual(cb, m, f"({BG}{BGC}I)V", (cb, a[0], a[1], 0))
+                vm.invoke_virtual(cb, m, f"({BG}{BGC}I)V", (cb, a[0], a[1], int(status)))
             except Exception:
                 pass
         return 1
@@ -199,6 +253,11 @@ def install_g9_stubs(stubs: Any) -> None:
     _add(BG, "setCharacteristicNotification", f"({BGC}Z)Z", lambda a: 1)
 
     # ---- 2. GPS / Location & FusedLocationProviderClient -------------------
+    def _live_loc():
+        g = _cur_bus().location_sensors.get_current_location()
+        _hw(stubs)["gps"].update(g)
+        return _make_location(stubs)
+
     LOC = "Landroid/location/Location;"
     _add(LOC, "getLatitude", "()D", lambda a: float(a[0].fields.get("_lat", 48.137154)) if a and isinstance(a[0], JObject) else 48.137154)
     _add(LOC, "getLongitude", "()D", lambda a: float(a[0].fields.get("_lon", 11.576124)) if a and isinstance(a[0], JObject) else 11.576124)
@@ -208,15 +267,15 @@ def install_g9_stubs(stubs: Any) -> None:
 
     LM = "Landroid/location/LocationManager;"
     _add(LM, "isProviderEnabled", "(Ljava/lang/String;)Z", lambda a: 1)
-    _add(LM, "getLastKnownLocation", f"(Ljava/lang/String;){LOC}", lambda a: _make_location(stubs))
+    _add(LM, "getLastKnownLocation", f"(Ljava/lang/String;){LOC}", lambda a: _live_loc())
     _add(LM, "requestLocationUpdates", "(Ljava/lang/String;JFLandroid/location/LocationListener;)V",
-         lambda a: (stubs._location_listeners.append(a[4]), push_location_update(stubs, _hw(stubs)["gps"]["lat"], _hw(stubs)["gps"]["lon"])) if len(a) > 4 and isinstance(a[4], JObject) else None)
+         lambda a: (stubs._location_listeners.append(a[4]), push_location_update(stubs, _cur_bus().location_sensors.get_current_location()["lat"], _cur_bus().location_sensors.get_current_location()["lon"])) if len(a) > 4 and isinstance(a[4], JObject) else None)
 
     FLC = "Lcom/google/android/gms/location/FusedLocationProviderClient;"
     _add("Lcom/google/android/gms/location/LocationServices;", "getFusedLocationProviderClient", f"(Landroid/content/Context;){FLC}", lambda a: JObject(FLC, {}))
     _add("Lcom/google/android/gms/location/LocationServices;", "getFusedLocationProviderClient", f"(Landroid/app/Activity;){FLC}", lambda a: JObject(FLC, {}))
     _add(FLC, "getLastLocation", "()Lcom/google/android/gms/tasks/Task;",
-         lambda a: JObject("Lcom/google/android/gms/tasks/Task;", {"$done": True, "$res": _make_location(stubs)}))
+         lambda a: JObject("Lcom/google/android/gms/tasks/Task;", {"$done": True, "$res": _live_loc()}))
     _add(FLC, "requestLocationUpdates", "(Lcom/google/android/gms/location/LocationRequest;Lcom/google/android/gms/location/LocationCallback;Landroid/os/Looper;)Lcom/google/android/gms/tasks/Task;",
          lambda a: (stubs._location_listeners.append(a[2]) if len(a) > 2 and isinstance(a[2], JObject) else None, JObject("Lcom/google/android/gms/tasks/Task;", {"$done": True, "$res": None}))[1])
     _add("Lcom/google/android/gms/location/LocationResult;", "getLastLocation", f"(){LOC}",
@@ -281,8 +340,12 @@ def install_g9_stubs(stubs: Any) -> None:
         stype = _txt(a[1]) if len(a) > 1 else "_http._tcp."
         lst = a[-1] if a else None
         vm = getattr(stubs, "vm", None)
+        svcs = list(_cur_bus().wifi.discover_nsd(stype) or ())
+        for legacy_svc in _hw(stubs).get("nsd_services", ()):
+            if not any(s.get("name") == legacy_svc.get("name") for s in svcs):
+                svcs.append(legacy_svc)
         if isinstance(lst, JObject) and vm is not None and hasattr(vm, "invoke_virtual"):
-            for svc in _hw(stubs).get("nsd_services", ()):
+            for svc in svcs:
                 info = JObject(NSI, {"_name": svc.get("name", "Device"), "_type": svc.get("type", stype), "_host": svc.get("host", "192.168.1.42"), "_port": int(svc.get("port", 8080))})
                 try:
                     vm.invoke_virtual(lst, "onServiceFound", f"({NSI})V", (lst, info))
@@ -327,3 +390,16 @@ def install_g9_stubs(stubs: Any) -> None:
         _add(_exo, "isPlaying", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_playing")) else 0)
         _add(_exo, "getPlaybackState", "()I", lambda a: int(a[0].fields.get("_state", 1)) if a and isinstance(a[0], JObject) else 1)
         _add(_exo, "release", "()V", lambda a: None)
+
+    # ---- 5. Modulare Hardware-Provider (Camera2, Wi-Fi, Sensoren/NFC, Audio/CameraX) -------
+    from core.hw.camera_provider import install_camera_stubs
+    from core.hw.wifi_provider import install_wifi_stubs
+    from core.hw.location_sensors_provider import install_location_sensors_stubs
+    from core.hw.media_provider import install_media_stubs
+    from core.hw.system_events_provider import install_system_events_stubs
+
+    install_camera_stubs(stubs, _cur_bus())
+    install_wifi_stubs(stubs, _cur_bus())
+    install_location_sensors_stubs(stubs, _cur_bus())
+    install_media_stubs(stubs, _cur_bus())
+    install_system_events_stubs(stubs, _cur_bus())

@@ -56,7 +56,11 @@ class SeamConfig:
     self_cache_dir: str = "data/vfs_selfcache"
     appdata_dir: str = "data/vfs_appdata"
     persist_appdata: bool = True
-    auto_finish_empty_onboarding: bool = True
+    auto_finish_empty_onboarding: bool = False
+    allow_reconstructed_producers: bool = False
+    persist_request_bodies: bool = False
+    net_mode_default: str = "ask"
+    arm64_backend: str = "arm64mini"
     java_cutoffs: List[Dict[str, Any]] = field(default_factory=list)
     jni_cutoffs: List[Dict[str, Any]] = field(default_factory=list)
     native_preload_libs: Optional[List[str]] = None  # None = alle JNI_OnLoad erlauben; Liste = Filter
@@ -84,6 +88,8 @@ class SeamConfig:
     def __post_init__(self):
         if self.unpack_mode not in ("faithful", "self_cache", "noop_native"):
             self.unpack_mode = "self_cache"
+        b = str(getattr(self, "arm64_backend", "arm64mini") or "arm64mini").strip().lower()
+        self.arm64_backend = b if b in ("arm64mini", "unicorn") else "arm64mini"
         self.PROFILES = copy.deepcopy(self._PROFILES)
 
     @classmethod
@@ -107,6 +113,10 @@ class SeamConfig:
             "appdata_dir": self.appdata_dir,
             "persist_appdata": bool(self.persist_appdata),
             "auto_finish_empty_onboarding": bool(self.auto_finish_empty_onboarding),
+            "allow_reconstructed_producers": bool(self.allow_reconstructed_producers),
+            "persist_request_bodies": bool(self.persist_request_bodies),
+            "net_mode_default": str(self.net_mode_default),
+            "arm64_backend": str(self.arm64_backend),
             "java_cutoffs": copy.deepcopy(self.java_cutoffs),
             "jni_cutoffs": copy.deepcopy(self.jni_cutoffs),
             "native_preload_libs": (list(self.native_preload_libs)
@@ -123,7 +133,11 @@ class SeamConfig:
             self_cache_dir=str(d.get("self_cache_dir", "data/vfs_selfcache")),
             appdata_dir=str(d.get("appdata_dir", "data/vfs_appdata")),
             persist_appdata=bool(d.get("persist_appdata", True)),
-            auto_finish_empty_onboarding=bool(d.get("auto_finish_empty_onboarding", True)),
+            auto_finish_empty_onboarding=bool(d.get("auto_finish_empty_onboarding", False)),
+            allow_reconstructed_producers=bool(d.get("allow_reconstructed_producers", False)),
+            persist_request_bodies=bool(d.get("persist_request_bodies", False)),
+            net_mode_default=str(d.get("net_mode_default", "ask")),
+            arm64_backend=str(d.get("arm64_backend", "arm64mini")),
             java_cutoffs=copy.deepcopy(d.get("java_cutoffs") or []),
             jni_cutoffs=copy.deepcopy(d.get("jni_cutoffs") or []),
             native_preload_libs=(list(d["native_preload_libs"])
@@ -159,13 +173,15 @@ class SeamConfig:
                     except Exception:
                         pass
 
+            _user_ov = getattr(vm, "user_method_overrides", None)
+            _target_ov = _user_ov if isinstance(_user_ov, dict) else vm.method_overrides
             for jc in self.java_cutoffs:
                 if not isinstance(jc, dict) or not jc.get("enabled", True):
                     continue
                 c, n, s = jc.get("cls"), jc.get("name"), jc.get("sig")
                 if not (c and n and s):
                     continue
-                vm.method_overrides[(c, n, s)] = _wrap_java_ret(jc.get("ret"), s)
+                _target_ov[(c, n, s)] = _wrap_java_ret(jc.get("ret"), s)
                 stats["java_cutoffs"] += 1
 
         if jni_hook is not None and hasattr(jni_hook, "add_action_point"):

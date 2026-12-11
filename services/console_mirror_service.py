@@ -101,7 +101,9 @@ class ConsoleMirrorService:
 
     # ---------- Schreiben ----------
     def _write(self, path: str, tag: str, text) -> None:
-        line = f"[{time.strftime('%H:%M:%S')}] [{tag}] {text}\n"
+        from core.util.redactor import sanitize_text_line
+        safe_txt = sanitize_text_line(text)
+        line = f"[{time.strftime('%H:%M:%S')}] [{tag}] {safe_txt}\n"
         with self._lock:
             try:
                 with open(path, "a", encoding="utf-8", errors="replace") as f:

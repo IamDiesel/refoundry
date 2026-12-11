@@ -190,7 +190,7 @@ def discover_app_urls(app_root: str, web_events=None) -> list[dict]:
             if isinstance(parsed, dict) and isinstance(parsed.get("urls"), dict):
                 wbase = _infer_webapp_base(parsed)
                 urls_sec = parsed["urls"]
-                pref_keys = ("shop", "support", "kippy_support", "tutorial_support", "live_tracking", "geo", "activity_history")
+                pref_keys = ("shop", "support", "tutorial_support", "live_tracking", "geo", "activity_history")
                 ordered_keys = [k for k in pref_keys if k in urls_sec] + [k for k in urls_sec if k not in pref_keys]
                 for uk in ordered_keys:
                     uv = str(urls_sec.get(uk) or "").strip()

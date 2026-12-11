@@ -11,13 +11,15 @@ _M64 = (1 << 64) - 1
 
 # ---- Syscall-Nummern (generische AArch64-ABI) -------------------------------
 NR = {
-    17: "getcwd", 19: "eventfd2", 23: "dup", 24: "dup3", 25: "fcntl", 29: "ioctl",
+    17: "getcwd", 19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait",
+    23: "dup", 24: "dup3", 25: "fcntl", 29: "ioctl",
     34: "mkdirat", 35: "unlinkat", 36: "symlinkat", 37: "linkat", 38: "renameat",
     46: "ftruncate", 48: "faccessat", 49: "chdir", 53: "fchmodat", 54: "fchownat",
     56: "openat", 57: "close", 59: "pipe2", 61: "getdents64", 62: "lseek",
     63: "read", 64: "write", 65: "readv", 66: "writev", 67: "pread64", 68: "pwrite64",
     71: "sendfile", 72: "pselect6", 73: "ppoll", 74: "signalfd4",
     78: "readlinkat", 79: "newfstatat", 80: "fstat", 82: "fsync", 83: "fdatasync",
+    85: "timerfd_create", 86: "timerfd_settime", 87: "timerfd_gettime",
     93: "exit", 94: "exit_group", 96: "set_tid_address", 98: "futex",
     99: "set_robust_list", 101: "nanosleep", 103: "setitimer", 113: "clock_gettime",
     114: "clock_getres", 115: "clock_nanosleep", 117: "ptrace",
@@ -45,12 +47,14 @@ NR = {
 NAME_TO_NR = {v: k for k, v in NR.items()}
 
 # Named constants (die, die Handler direkt brauchen)
-NR_GETCWD = 17; NR_EVENTFD2 = 19; NR_DUP = 23; NR_DUP3 = 24; NR_FCNTL = 25; NR_IOCTL = 29
+NR_GETCWD = 17; NR_EVENTFD2 = 19; NR_EPOLL_CREATE1 = 20; NR_EPOLL_CTL = 21; NR_EPOLL_PWAIT = 22
+NR_DUP = 23; NR_DUP3 = 24; NR_FCNTL = 25; NR_IOCTL = 29
 NR_MKDIRAT = 34; NR_UNLINKAT = 35; NR_FTRUNCATE = 46; NR_FACCESSAT = 48
 NR_OPENAT = 56; NR_CLOSE = 57; NR_PIPE2 = 59; NR_GETDENTS64 = 61; NR_LSEEK = 62
 NR_READ = 63; NR_WRITE = 64; NR_READV = 65; NR_WRITEV = 66; NR_PREAD64 = 67; NR_PWRITE64 = 68
-NR_PPOLL = 73; NR_READLINKAT = 78; NR_NEWFSTATAT = 79; NR_FSTAT = 80
+NR_PPOLL = 73; NR_SIGNALFD4 = 74; NR_READLINKAT = 78; NR_NEWFSTATAT = 79; NR_FSTAT = 80
 NR_FSYNC = 82; NR_FDATASYNC = 83
+NR_TIMERFD_CREATE = 85; NR_TIMERFD_SETTIME = 86; NR_TIMERFD_GETTIME = 87
 NR_EXIT = 93; NR_EXIT_GROUP = 94; NR_SET_TID_ADDRESS = 96; NR_FUTEX = 98
 NR_SET_ROBUST_LIST = 99; NR_NANOSLEEP = 101; NR_CLOCK_GETTIME = 113; NR_CLOCK_GETRES = 114
 NR_CLOCK_NANOSLEEP = 115; NR_PTRACE = 117
@@ -124,6 +128,12 @@ AT_NULL = 0; AT_PHDR = 3; AT_PHENT = 4; AT_PHNUM = 5; AT_PAGESZ = 6; AT_BASE = 7
 AT_FLAGS = 8; AT_ENTRY = 9; AT_UID = 11; AT_EUID = 12; AT_GID = 13; AT_EGID = 14
 AT_HWCAP = 16; AT_CLKTCK = 17; AT_SECURE = 23; AT_RANDOM = 25; AT_HWCAP2 = 26
 AT_EXECFN = 31; AT_PLATFORM = 15; AT_PAGESZ_VAL = 0x1000
+# epoll / eventfd / timerfd
+EPOLL_CTL_ADD = 1; EPOLL_CTL_DEL = 2; EPOLL_CTL_MOD = 3
+EPOLLIN = 0x001; EPOLLPRI = 0x002; EPOLLOUT = 0x004; EPOLLERR = 0x008; EPOLLHUP = 0x010
+EPOLLRDHUP = 0x2000; EPOLLONESHOT = (1 << 30); EPOLLET = (1 << 31)
+EFD_SEMAPHORE = 1; EFD_NONBLOCK = 0o4000; EFD_CLOEXEC = 0o2000000
+TFD_TIMER_ABSTIME = 1; TFD_CLOEXEC = 0o2000000; TFD_NONBLOCK = 0o4000
 
 
 def name(num: int) -> str:

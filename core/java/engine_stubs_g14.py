@@ -261,7 +261,17 @@ def install_g14_stubs(stubs: Any) -> None:
             except Exception:
                 a[0].fields["$jmap"] = {}
         elif isinstance(a[1], JObject):
-            a[0].fields["$jmap"] = dict(_wrap_json_to_py(a[1]) or {})
+            py_v = _wrap_json_to_py(a[1])
+            if isinstance(py_v, dict):
+                a[0].fields["$jmap"] = dict(py_v)
+            elif isinstance(py_v, str) and py_v.strip():
+                try:
+                    parsed = json.loads(py_v)
+                    a[0].fields["$jmap"] = dict(parsed) if isinstance(parsed, dict) else {}
+                except Exception:
+                    a[0].fields["$jmap"] = {}
+            else:
+                a[0].fields["$jmap"] = {}
         else:
             a[0].fields["$jmap"] = {}
         return a[0]
@@ -426,7 +436,7 @@ def install_g14_stubs(stubs: Any) -> None:
     _add(UUID, "equals", "(Ljava/lang/Object;)Z",
          lambda a: 1 if (len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JObject) and a[0].fields.get("text") == a[1].fields.get("text")) else 0)
     _add(UUID, "hashCode", "()I",
-         lambda a: hash(a[0].fields.get("text", "")) & 0x7FFFFFFF if a and isinstance(a[0], JObject) else 0)
+         lambda a: stubs._java_strhash(a[0].fields.get("text", "")) & 0x7FFFFFFF if a and isinstance(a[0], JObject) else 0)
     _add(UUID, "getMostSignificantBits", "()J",
          lambda a: int(_py_uuid.UUID(a[0].fields.get("text", "00000000-0000-4000-8000-000000000001")).int >> 64) if a and isinstance(a[0], JObject) else 0)
     _add(UUID, "getLeastSignificantBits", "()J",
@@ -713,6 +723,8 @@ def install_g14_stubs(stubs: Any) -> None:
             pub_dir = app_info.get("publicSourceDir") or src_dir
             data_dir = app_info.get("dataDir") or f"/data/user/0/{pkg_eff}"
             nat_dir = app_info.get("nativeLibraryDir") or f"/data/app/{pkg_eff}/lib/arm64"
+            sdk_fn = getattr(stubs, "_apk_sdk_info", None)
+            tgt_sdk, min_sdk = sdk_fn() if callable(sdk_fn) else (34, 24)
             return JObject("Landroid/content/pm/ApplicationInfo;", {
                 "packageName": JString(pkg_eff),
                 "sourceDir": JString(src_dir),
@@ -720,11 +732,19 @@ def install_g14_stubs(stubs: Any) -> None:
                 "dataDir": JString(data_dir),
                 "nativeLibraryDir": JString(nat_dir),
                 "flags": 0,
-                "targetSdkVersion": 34,
+                "targetSdkVersion": int(tgt_sdk),
+                "minSdkVersion": int(min_sdk),
                 "uid": 10123,
                 "metaData": bd,
             })
         _add(_pm_cls, "getApplicationInfo", "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;", _get_app_info)
+        AIF = "Landroid/content/pm/PackageManager$ApplicationInfoFlags;"
+        _add(AIF, "of", f"(J){AIF}",
+             lambda a: JObject(AIF, {"flags": int(a[0]) if a and a[0] is not None else 0}))
+        _add(AIF, "getValue", "()J",
+             lambda a: int(a[0].fields.get("flags", 0)) if a and isinstance(a[0], JObject) else 0)
+        _add(_pm_cls, "getApplicationInfo",
+             f"(Ljava/lang/String;{AIF})Landroid/content/pm/ApplicationInfo;", _get_app_info)
 
     # ---- 8. Android Animators, ListAdapter, Bitmap, Rect, Toast, Clipboard --
     VA = "Landroid/animation/ValueAnimator;"
@@ -823,6 +843,12 @@ def install_g14_stubs(stubs: Any) -> None:
         lst = list((a[1].fields.get("__items") if len(a) > 1 and isinstance(a[1], JObject) else ()) or ())
         a[0].fields["_current_list"] = lst
         vm_cur = getattr(stubs, "vm", None)
+        if "__rv_recv" in a[0].fields and vm_cur is not None:
+            try:
+                if hasattr(vm_cur, "invoke_virtual"):
+                    vm_cur.invoke_virtual(a[0], "notifyDataSetChanged", "()V", (a[0],))
+            except Exception:
+                pass
         if len(a) > 2 and isinstance(a[2], JObject) and vm_cur is not None and hasattr(vm_cur, "invoke_virtual"):
             try:
                 vm_cur.invoke_virtual(a[2], "run", "()V", (a[2],))
@@ -945,14 +971,22 @@ def install_g14_stubs(stubs: Any) -> None:
         if isinstance(raw_meta, dict) and hasattr(stubs, "_bundle_map"):
             bm = stubs._bundle_map(bnd)
             bm.update(_resolve_meta_map(raw_meta))
+        fs_ai = getattr(stubs, "_app_info", None) or {}
+        src_dir = fs_ai.get("sourceDir") or "/data/app/base.apk"
+        pub_dir = fs_ai.get("publicSourceDir") or src_dir
+        nat_dir = fs_ai.get("nativeLibraryDir") or f"/data/app/{cur_p}/lib/arm64"
+        dat_dir = fs_ai.get("dataDir") or f"/data/data/{cur_p}"
+        sdk_fn = getattr(stubs, "_apk_sdk_info", None)
+        tgt_sdk, min_sdk = sdk_fn() if callable(sdk_fn) else (34, 24)
         return JObject("Landroid/content/pm/ApplicationInfo;", {
             "packageName": JString(cur_p),
-            "sourceDir": JString(f"/data/app/{cur_p}/base.apk"),
-            "publicSourceDir": JString(f"/data/app/{cur_p}/base.apk"),
-            "nativeLibraryDir": JString(f"/data/app/{cur_p}/lib/arm64"),
-            "dataDir": JString(f"/data/user/0/{cur_p}"),
-            "flags": 0,
-            "targetSdkVersion": 34,
+            "sourceDir": JString(src_dir),
+            "publicSourceDir": JString(pub_dir),
+            "nativeLibraryDir": JString(nat_dir),
+            "dataDir": JString(dat_dir),
+            "flags": int(fs_ai.get("flags", 0)),
+            "targetSdkVersion": int(tgt_sdk),
+            "minSdkVersion": int(min_sdk),
             "metaData": bnd,
         })
 
@@ -1403,7 +1437,8 @@ def _install_g15_offline_audit_stubs(stubs: Any, _add) -> None:
              lambda a: 1 if (len(a) > 1 and isinstance(a[0], JObject) and isinstance(a[1], JObject)
                              and a[0].fields.get("first") == a[1].fields.get("first")
                              and a[0].fields.get("second") == a[1].fields.get("second")) else 0)
-        _add(_pair_cls, "hashCode", "()I", lambda a: hash((id(a[0].fields.get("first")), id(a[0].fields.get("second")))) & 0x7fffffff if a and isinstance(a[0], JObject) else 0)
+        _add(_pair_cls, "hashCode", "()I",
+             lambda a: ((stubs._identity_hash(a[0].fields.get("first")) * 31) ^ stubs._identity_hash(a[0].fields.get("second"))) & 0x7fffffff if a and isinstance(a[0], JObject) else 0)
         _add(_pair_cls, "toString", "()Ljava/lang/String;", lambda a: JString(f"Pair{{{a[0].fields.get('first')} {a[0].fields.get('second')}}}") if a and isinstance(a[0], JObject) else JString("Pair{}"))
 
     for _lsa_cls in ("Landroid/util/LongSparseArray;", "Landroidx/collection/LongSparseArray;"):
@@ -1560,16 +1595,27 @@ def _install_g15_offline_audit_stubs(stubs: Any, _add) -> None:
 
     for _ucls in ("Lsun/misc/Unsafe;", "Ljdk/internal/misc/Unsafe;"):
         _u_inst = JObject(_ucls, {})
+        if getattr(stubs, "vm", None) is not None and hasattr(stubs.vm, "statics"):
+            _u_inst = stubs.vm.statics.setdefault(_ucls, {}).setdefault("theUnsafe", _u_inst)
+            stubs.vm.statics[_ucls].setdefault("THE_ONE", _u_inst)
         _add(_ucls, "<init>", "()V", lambda a: None)
         _add(_ucls, "getUnsafe", f"(){_ucls}", lambda a, _u=_u_inst: _u)
         _add(_ucls, "objectFieldOffset", "(Ljava/lang/reflect/Field;)J", _unsafe_field_offset)
+        _add(_ucls, "staticFieldOffset", "(Ljava/lang/reflect/Field;)J", _unsafe_field_offset)
+        _add(_ucls, "staticFieldBase", "(Ljava/lang/reflect/Field;)Ljava/lang/Object;",
+             lambda a: (a[1].fields.get("owner") if len(a) > 1 and isinstance(a[1], JObject) else None))
         _add(_ucls, "arrayBaseOffset", "(Ljava/lang/Class;)I", lambda a: 0)
         _add(_ucls, "arrayIndexScale", "(Ljava/lang/Class;)I", lambda a: 4)
         _add(_ucls, "addressSize", "()I", lambda a: 8)
         _add(_ucls, "pageSize", "()I", lambda a: 4096)
-        for _gm in ("getObject", "getObjectVolatile"):
+        _add(_ucls, "park", "(ZJ)V", lambda a: (stubs._tick_ms(max(1, min(120_000, (int(a[2] or 0) // 1_000_000) if (len(a) > 2 and a[1] == 0 and a[2]) else 10))), None)[1])
+        _add(_ucls, "unpark", "(Ljava/lang/Object;)V", lambda a: None)
+        _add(_ucls, "loadFence", "()V", lambda a: None)
+        _add(_ucls, "storeFence", "()V", lambda a: None)
+        _add(_ucls, "fullFence", "()V", lambda a: None)
+        for _gm in ("getObject", "getObjectVolatile", "getObjectAcquire"):
             _add(_ucls, _gm, "(Ljava/lang/Object;J)Ljava/lang/Object;", lambda a: _unsafe_get(a, None))
-        for _pm in ("putObject", "putObjectVolatile", "putOrderedObject"):
+        for _pm in ("putObject", "putObjectVolatile", "putOrderedObject", "putObjectRelease"):
             _add(_ucls, _pm, "(Ljava/lang/Object;JLjava/lang/Object;)V", _unsafe_put)
         for _gm in ("getInt", "getIntVolatile"):
             _add(_ucls, _gm, "(Ljava/lang/Object;J)I", lambda a: int(_unsafe_get(a, 0) or 0))
@@ -1579,13 +1625,22 @@ def _install_g15_offline_audit_stubs(stubs: Any, _add) -> None:
             _add(_ucls, _gm, "(Ljava/lang/Object;J)J", lambda a: int(_unsafe_get(a, 0) or 0))
         for _pm in ("putLong", "putLongVolatile", "putOrderedLong"):
             _add(_ucls, _pm, "(Ljava/lang/Object;JJ)V", _unsafe_put)
+        for _gm in ("getBoolean", "getBooleanVolatile"):
+            _add(_ucls, _gm, "(Ljava/lang/Object;J)Z", lambda a: 1 if _unsafe_get(a, 0) else 0)
+        for _pm in ("putBoolean", "putBooleanVolatile"):
+            _add(_ucls, _pm, "(Ljava/lang/Object;JZ)V", _unsafe_put)
         _add(_ucls, "compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
              lambda a: _unsafe_cas(a, None))
+        _add(_ucls, "compareAndSetObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
+             lambda a: _unsafe_cas(a, None))
         _add(_ucls, "compareAndSwapInt", "(Ljava/lang/Object;JII)Z", lambda a: _unsafe_cas(a, 0))
+        _add(_ucls, "compareAndSetInt", "(Ljava/lang/Object;JII)Z", lambda a: _unsafe_cas(a, 0))
         _add(_ucls, "compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z", lambda a: _unsafe_cas(a, 0))
+        _add(_ucls, "compareAndSetLong", "(Ljava/lang/Object;JJJ)Z", lambda a: _unsafe_cas(a, 0))
         _add(_ucls, "getAndSetObject", "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;",
              lambda a: _unsafe_get_and_set(a, None))
         _add(_ucls, "getAndSetInt", "(Ljava/lang/Object;JI)I", lambda a: int(_unsafe_get_and_set(a, 0) or 0))
+        _add(_ucls, "getAndSetLong", "(Ljava/lang/Object;JJ)J", lambda a: int(_unsafe_get_and_set(a, 0) or 0))
         _add(_ucls, "getAndAddInt", "(Ljava/lang/Object;JI)I", _unsafe_get_and_add)
         _add(_ucls, "getAndAddLong", "(Ljava/lang/Object;JJ)J", _unsafe_get_and_add)
 
@@ -1759,10 +1814,23 @@ def _install_g15_offline_audit_stubs(stubs: Any, _add) -> None:
     _add(RES, "getResourceTypeName", "(I)Ljava/lang/String;", lambda a: JString("raw"))
     _add(RES, "openRawResource", "(I)Ljava/io/InputStream;", _open_raw)
 
+    def _bind_service(a):
+        intent = a[1] if len(a) > 1 else None
+        if isinstance(intent, JObject):
+            pkg = _txt(intent.fields.get("$package") or intent.fields.get("package")) or ""
+            if not pkg:
+                comp = intent.fields.get("component") or intent.fields.get("$component")
+                if isinstance(comp, JObject):
+                    pkg = _txt(comp.fields.get("pkg") or comp.fields.get("package")) or ""
+            cur_pkg = getattr(getattr(stubs, "profile", None), "package", None) or "com.example.app"
+            if pkg and pkg != cur_pkg:
+                return 0
+        return 1
+
     _add("Landroid/os/Process;", "isIsolated", "()Z", lambda a: 0)
     for _c_cls in ("Landroid/content/Context;", "Landroid/content/ContextWrapper;", "Landroid/app/Activity;", "Landroid/app/Application;"):
-        _add(_c_cls, "bindService", "(Landroid/content/Intent;Landroid/content/ServiceConnection;I)Z", lambda a: 1)
-        _add(_c_cls, "bindService", "(Landroid/content/Intent;ILjava/util/concurrent/Executor;Landroid/content/ServiceConnection;)Z", lambda a: 1)
+        _add(_c_cls, "bindService", "(Landroid/content/Intent;Landroid/content/ServiceConnection;I)Z", _bind_service)
+        _add(_c_cls, "bindService", "(Landroid/content/Intent;ILjava/util/concurrent/Executor;Landroid/content/ServiceConnection;)Z", _bind_service)
         _add(_c_cls, "unbindService", "(Landroid/content/ServiceConnection;)V", lambda a: None)
 
     _add("Landroid/content/Intent;", "setPackage", "(Ljava/lang/String;)Landroid/content/Intent;",
@@ -1795,6 +1863,7 @@ def _install_g15_offline_audit_stubs(stubs: Any, _add) -> None:
         return a[2] if len(a) > 2 else None
 
     for _b_cls in ("Landroid/os/Bundle;", "Landroid/os/BaseBundle;"):
+        _add(_b_cls, "getString", "(Ljava/lang/String;)Ljava/lang/String;", _bundle_get_str_default)
         _add(_b_cls, "getString", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", _bundle_get_str_default)
 
 
@@ -2149,13 +2218,7 @@ def attach_g14_vm_hook(stubs: Any, vm: Any) -> None:
         return fn_obj
 
     def _g14_hook(rcls, cls, name, sig, args, static, _vm):
-        if cls.startswith("Lio/realm/") or (
-            not static and args and isinstance(args[0], JObject)
-            and ((args[0].cls or "").startswith("Lio/realm/") or any(k in args[0].fields for k in ("$synth_realm", "$synth_rq", "$synth_rr", "$synth_tq", "$synth_rl", "$synth_schema")))
-        ):
-            handled_r, res_r = _handle_realm_hook(stubs, rcls, cls, name, sig, args, static, _vm)
-            if handled_r:
-                return True, res_r
+        # Schritt 4f: R8/io.realm.*-Mock (_handle_realm_hook) ist abgeklemmt.
         # Derived state dynamic evaluation on getValue()
         if not static and args and isinstance(args[0], JObject) and "$derived_fn" in args[0].fields and name == "getValue":
             fn = _unwrap(args[0].fields["$derived_fn"])

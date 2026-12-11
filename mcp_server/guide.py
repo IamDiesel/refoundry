@@ -8,8 +8,8 @@ das Tool `mcp.guide` (on demand). Kurz halten — der Text liegt beim Client im 
 AGENT_GUIDE = """\
 RE-Patch-Framework — MCP-Bedienung (fuer KI-Clients)
 
-ZWECK: Zugriff auf ein Android-RE-Framework (LibForge native Libs, Smali-Analyse,
-Build-Pipelines, Geraet/ADB, Logs) fuer das LibreLinkUp-Glukose-RE-Projekt.
+ZWECK: Zugriff auf ein Android-RE-Framework (ARM64-/Dalvik-Debugger, Smali-Analyse,
+Build-Pipelines, Geraet/ADB, Logs) fuer generische Android-Apps.
 
 BETRIEBSMODELL — WICHTIG:
 - Du BEREITEST VOR und BEOBACHTEST. Der NUTZER baut, flasht und startet selbst in der GUI.
@@ -94,4 +94,16 @@ VERSIONIERUNG (Libs, Patch-Favoriten & Frida) — PFLICHT:\n- Jede Lib und jeder
    - native_ui_tap(x, y, forward_to_gui=true) / native_ui_key(text, forward_to_gui=true) sowie native_glass_control(cmd='ui_scroll'|'open_browser'|'toggle_pw_mask') steuern auch die laufende Desktop-GUI fern.
    - native.webview_inspect entdeckt App-URLs & inspiziert HTTP/HTML-Assets im DOM-Parser.
    - app.list_local / app.import / app.pull_apk (gated) / workspace.renew_id / app.manifest_info / smali.callgraph / patch.fuzzy_match / lib.import_so / lib.set_active / logcat.capture / app.start+app.stop (gated: app_start) schliessen die Studio-Paritaet.
+
+12. HARDWARE-BUS, BLUETOOTH STUDIO, SYSTEM-EVENTS & SNAPSHOTS (Gruppe O)
+   - Alle 9 Gruppe-O-Tools arbeiten auf derselben HardwareBus- und AppSnapshotManager-Quelle wie
+     Geraete-Panel, BLE Studio und das Debugger HW-Quick-Dock; ueber target='both'|'gui'|'headless'
+     werden Aenderungen bei Bedarf automatisch auch live in die laufende Desktop-GUI gespiegelt.
+   - hw.status: Gesamtzustand (Modi, Kamera, WiFi/NSD, GPS/Sensoren/NFC, BLE, Audio/Media, System-Events, Regeln).
+   - hw.camera / hw.wifi / hw.location_sensors / hw.media: Kamera-Quelle & QR-Frame-Push, virtuelle/Host-WiFi-APs & NSD,
+     GPS-Presets/Routen/Sensoren/NFC sowie Mikrofon-Sinuston/WAV/CameraX steuern.
+   - hw.rules_replay: HW-Modi ('simulated'|'replay'|'rules'|'host_hw'), Regeln (Override/Delay/Error/Auto-Notify) & JSONL-Record/Replay.
+   - ble.studio: Virtuelle/Host-BLE-Geraete, GATT-Read/Write, aktive Notifications an BluetoothGattCallback & Paket-Sniffer.
+   - sys.events: Dynamische Permissions, Deeplink-/Broadcast-Injektion, FCM-Push & Play-Billing Szenarien/Purchase-Updates.
+   - snapshot.manage: App-State (SharedPreferences, SQLite, Keystore, HW-Bus) als benannte Snapshots sichern, wiederherstellen oder resetten.
 """

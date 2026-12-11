@@ -52,8 +52,27 @@ _RUNTIME_EXPLANATIONS = {
 }
 
 
+_DETECT_CACHE = {}
+_ENGINE_DETAILS_CACHE = {}
+
+
+def _manifest_sig(root):
+    if not root:
+        return ("", -1)
+    ap = os.path.abspath(root)
+    man = os.path.join(ap, "AndroidManifest.xml")
+    try:
+        st = os.stat(man)
+        return (ap, int(st.st_mtime_ns))
+    except OSError:
+        return (ap, -1 if not os.path.isdir(ap) else 0)
+
+
 def detect_runtime(root):
     """(label, erklaerung). label == '' = klassische android.view-App (oder unbekannt)."""
+    key = _manifest_sig(root)
+    if key[0] and key in _DETECT_CACHE:
+        return _DETECT_CACHE[key]
     try:
         from core.java.runtime_detect import RUNTIME_PRIORITY
 
@@ -90,53 +109,23 @@ def detect_runtime(root):
             "nativescript": lambda: has("assets", "app") or lib("libNativeScript.so") or smali("com/tns"),
             "jetpack compose": lambda: smali("androidx/compose/runtime") or smali("androidx/activity/compose"),
         }
-        for key in RUNTIME_PRIORITY:
-            fn = checks.get(key)
+        res = ("", "")
+        for k_rt in RUNTIME_PRIORITY:
+            fn = checks.get(k_rt)
             if fn is not None and fn():
-                return _RUNTIME_EXPLANATIONS[key]
-        return ("", "")
+                res = _RUNTIME_EXPLANATIONS[k_rt]
+                break
+        if key[0] and len(_DETECT_CACHE) < 128:
+            _DETECT_CACHE[key] = res
+        return res
     except Exception:
         return ("", "")
 
 
 def mount_inphone_runtime_if_needed(tree, app_root, stubs=None, on_async_update=None) -> tuple[bool, str]:
-    """Montiert bei leerer/unrendered Engine-Shell die passende In-Phone-UI und markiert `render_source`."""
-    if tree is None or not app_root:
-        return (False, "")
-    existing_ctrl = (
-        getattr(tree, "_flutter_ctrl", None)
-        or getattr(tree, "_rn_ctrl", None)
-        or getattr(tree, "_hybrid_ctrl", None)
-    )
-    if not is_unrendered_surface_shell(tree):
-        if existing_ctrl is not None and on_async_update is not None and hasattr(existing_ctrl, "set_async_updater"):
-            existing_ctrl.set_async_updater(on_async_update)
-        return (False, "")
-    label, _why = detect_runtime(app_root)
-    if not label:
-        return (False, "")
-    ctrl = None
-    if label == "Flutter":
-        from core.java.flutter_app_producer import mount_flutter_app_into_tree
-        ctrl = mount_flutter_app_into_tree(
-            tree, app_root, stubs=stubs, on_async_update=on_async_update,
-        )
-    elif label == "React Native":
-        from core.java.rn_app_producer import mount_rn_app_into_tree
-        ctrl = mount_rn_app_into_tree(
-            tree, app_root, stubs=stubs, on_async_update=on_async_update,
-        )
-    elif label == "Hybrid Web":
-        from core.java.hybrid_web_producer import mount_hybrid_web_app_into_tree
-        ctrl = mount_hybrid_web_app_into_tree(
-            tree, app_root, stubs=stubs, on_async_update=on_async_update,
-        )
-    else:
-        return (False, label)
-    if ctrl is not None and on_async_update is not None and hasattr(ctrl, "set_async_updater"):
-        ctrl.set_async_updater(on_async_update)
-    tree.render_source = "reconstructed"
-    return (True, label)
+    """Deaktiviert (Schritt 2a): montiert keine aus Assets rekonstruierten Producer-UIs mehr."""
+    _ = (tree, app_root, stubs, on_async_update)
+    return (False, "")
 
 
 _ENGINE_HOST_CLS = frozenset({
@@ -176,10 +165,13 @@ def is_unrendered_surface_shell(tree) -> bool:
 
 
 def inspect_engine_details(root) -> list[str]:
-    """Liest generische Hinweise zu Native-Engine-Libs, Manifest-WebViews und Endpunkt-Configs."""
+    """Liest generische Hinweise zu Native-Engine-Libs, Manifest-WebViews und Endpunkt-Configs (gecacht)."""
     out: list[str] = []
     if not root or not os.path.isdir(root):
         return out
+    key = _manifest_sig(root)
+    if key[0] and key in _ENGINE_DETAILS_CACHE:
+        return list(_ENGINE_DETAILS_CACHE[key])
     try:
         libs = sorted({os.path.basename(p) for p in glob.glob(os.path.join(root, "lib", "*", "*.so"))})
         if libs:
@@ -236,4 +228,7 @@ def inspect_engine_details(root) -> list[str]:
             out.append("Statische Asset-URLs (0 Live-Calls): " + "; ".join(dict.fromkeys(endpoints))[:110])
     except Exception:
         pass
-    return out[:4]
+    res = out[:4]
+    if key[0] and len(_ENGINE_DETAILS_CACHE) < 128:
+        _ENGINE_DETAILS_CACHE[key] = tuple(res)
+    return res

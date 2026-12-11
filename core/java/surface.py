@@ -70,8 +70,7 @@ class SceneGraphSurface(SurfaceSource):
         return self.tree.clickable_at(x, y) if self.tree is not None else None
 
     def dispatch(self, event):
-        node = self.hit(event.get("x", 0), event.get("y", 0)) if event else None
-        if node is None:
+        if not event or self.tree is None:
             return False
         stubs = getattr(self.vm, "_stubs_ref", None) if self.vm is not None else None
         if stubs is not None and hasattr(stubs, "_tick_ms"):
@@ -100,6 +99,45 @@ class SceneGraphSurface(SurfaceSource):
                     dr()
                 except Exception:
                     pass
+
+        etype = str(event.get("type") or "click").lower()
+        if etype == "key":
+            txt = str(event.get("text") or "")
+            nodes = self.tree.nodes()
+            target = next((n for n in nodes if n.visible and n.props.get("$focused") and n.cls in ("EditText", "AutoCompleteTextView", "MultiAutoCompleteTextView")), None)
+            if target is None:
+                target = next((n for n in nodes if n.visible and n.cls in ("EditText", "AutoCompleteTextView", "MultiAutoCompleteTextView")), None)
+            if target is None:
+                return False
+            if txt in ("\n", "\r", "KEYCODE_ENTER", "ENTER"):
+                ea_fn = target.props.get("$editor_action_fn")
+                if callable(ea_fn):
+                    ea_fn(6)
+                    self.tree.touch()
+                    _post_dispatch()
+                    return True
+                return True
+            cur_t = str(target.text or "")
+            new_t = cur_t[:-1] if txt in ("\b", "KEYCODE_DEL", "BACKSPACE") else (cur_t + txt)
+            target.text = new_t
+            oc_fn = target.props.get("$on_change_fn")
+            if callable(oc_fn):
+                oc_fn(new_t)
+            self.tree.touch()
+            _post_dispatch()
+            return True
+
+        node = self.hit(event.get("x", 0), event.get("y", 0))
+        if node is None:
+            return False
+        if etype == "long_click":
+            lc_fn = node.props.get("$long_click_fn")
+            if callable(lc_fn):
+                lc_fn()
+                self.tree.touch()
+                _post_dispatch()
+                return True
+            return False
 
         cb = getattr(node, "on_click", None)
         if callable(cb):

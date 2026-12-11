@@ -189,7 +189,6 @@ class WorkspaceTab(ttk.Frame):
         lbl_file = ttk.Label(row_frame, text="Lib:")
         lbl_file.pack(side="left", padx=2)
         ent_file = ttk.Entry(row_frame, width=16)
-        ent_file.insert(0, "libflutter.so")
         ent_file.pack(side="left", padx=2)
 
         lbl_ram = ttk.Label(row_frame, text="RAM:")
@@ -547,7 +546,7 @@ class WorkspaceTab(ttk.Frame):
                 self.add_patch_row()
                 last_row = self.patch_rows[-1]
                 last_row["file"].delete(0, tk.END)
-                last_row["file"].insert(0, pt.get("file", "libflutter.so"))
+                last_row["file"].insert(0, pt.get("file", ""))
                 last_row["ram"].insert(0, pt.get("ram", ""))
                 last_row["base"].delete(0, tk.END)
                 last_row["base"].insert(0, pt.get("base", "00100000"))

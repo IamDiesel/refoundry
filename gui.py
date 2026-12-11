@@ -20,6 +20,8 @@ from ui.tabs.workspace_tab import WorkspaceTab
 from ui.tabs.history_tab import HistoryTab
 from ui.tabs.settings_tab import SettingsTab
 from ui.tabs.device_file_manager_tab import DeviceFileManagerTab
+from ui.tabs.device_panel_tab import DevicePanelTab
+from ui.tabs.bluetooth_studio_tab import BluetoothStudioTab
 from ui.tabs.mcp_settings_tab import MCPSettingsTab
 from core.application.ki_exchange_model import KiExchangeModel
 
@@ -70,7 +72,7 @@ class ReFrameworkApp(tk.Tk):
         self.native_bridge = None
         try:
             from services.native_bridge import build_chain
-            self.native_bridge = build_chain(include_plugins=True)
+            self.native_bridge = build_chain(include_plugins=False)
         except Exception as _e:
             print(f"[NativeBridge] nicht initialisiert: {_e}")
 
@@ -927,7 +929,13 @@ class ReFrameworkApp(tk.Tk):
         self.history_tab = HistoryTab(self.notebook, self)
         self.settings_tab = SettingsTab(self.notebook, self)
         self.device_file_tab = DeviceFileManagerTab(self.notebook, self)
+        from core.hw.bus import get_global_hw_bus
+        self.hw_bus = get_global_hw_bus()
+        self.device_panel_tab = DevicePanelTab(self.notebook, self, hw_bus=self.hw_bus)
+        self.bluetooth_studio_tab = BluetoothStudioTab(self.notebook, self, hw_bus=self.hw_bus)
         self.mcp_settings_tab = MCPSettingsTab(self.notebook, self)
+        from ui.tabs.engine_settings_tab import EngineSettingsTab
+        self.engine_settings_tab = EngineSettingsTab(self.notebook, self)
 
         # Tabs zum Notebook hinzufügen
         self.notebook.add(self.app_manager_tab, text="📱 App Manager")
@@ -935,9 +943,12 @@ class ReFrameworkApp(tk.Tk):
         self.notebook.add(self.native_studio, text="🧬 Native Studio")
         self.notebook.add(self.debugger_tab, text="🐞 Debugger")
         self.notebook.add(self.display_tab, text="📺 Anzeige")
+        self.notebook.add(self.device_panel_tab, text="📡 Geräte-Panel")
+        self.notebook.add(self.bluetooth_studio_tab, text="🔵 Bluetooth Studio")
         self.notebook.add(self.api_tab, text="🌐 API Inspector")
         self.notebook.add(self.device_file_tab, text="📂 File Explorer")
         self.notebook.add(self.history_tab, text="📊 Test Management")
+        self.notebook.add(self.engine_settings_tab, text="🎛️ Engine & Seams")
         self.notebook.add(self.settings_tab, text="⚙️ Einstellungen")
         self.notebook.add(self.mcp_settings_tab, text="🔌 MCP")
         self._ki_register_providers()
@@ -1001,6 +1012,24 @@ class ReFrameworkApp(tk.Tk):
             self.notebook.select(dbg)
         elif op == "set_bp" and ctrl is not None:
             ctrl.add_app_bp(cmd.get("cls"), cmd.get("name"), cmd.get("sig", ""), cmd.get("pc", 0))
+            if ctrl._jdb is not None and any(cmd.get(k) for k in ("cond", "hit", "one_shot", "log_msg", "on_exit")):
+                ctrl._jdb.add_breakpoint(
+                    cmd.get("cls"), cmd.get("name"), cmd.get("sig", ""), cmd.get("pc", 0),
+                    cond=cmd.get("cond"), hit=cmd.get("hit"),
+                    one_shot=bool(cmd.get("one_shot", False)),
+                    log_msg=str(cmd.get("log_msg") or ""),
+                    on_exit=bool(cmd.get("on_exit", False)),
+                )
+        elif op == "set_reg" and ctrl is not None:
+            ctrl.set_reg(cmd.get("reg", cmd.get("i", 0)), cmd.get("value"))
+        elif op == "set_field" and ctrl is not None:
+            ctrl.set_field_live(cmd.get("reg", cmd.get("obj_reg", 0)), cmd.get("field", ""), cmd.get("value"))
+        elif op == "force_return" and ctrl is not None:
+            ctrl.force_return_live(cmd.get("value", ""))
+        elif op == "add_field_wp" and ctrl is not None:
+            ctrl.add_field_watchpoint(cmd.get("cls", "*"), cmd.get("field", "*"), access=cmd.get("access", "rw"))
+        elif op == "add_native_bp" and ctrl is not None:
+            ctrl.add_native_bp(cmd.get("lib", ""), cmd.get("vaddr", cmd.get("addr", 0)), name=str(cmd.get("name") or ""))
         elif op == "set_net_condition" and ctrl is not None:
             ctrl.set_net_condition(cmd.get("mode"), cmd.get("latency_ms"), cmd.get("kbps"))
         elif op == "load_fork" and ctrl is not None and getattr(ctrl, "snapshot_service", None) is not None:
@@ -1141,6 +1170,26 @@ class ReFrameworkApp(tk.Tk):
                     if va_int is not None and lc.controller.image is not None:
                         lc.controller.navigate_to(va_int, add_to_history=True)
                     _apply_focus_draft()
+        elif op == "hw_cmd":
+            from mcp_server.hw_tools import dispatch_hw_command
+            hw_op = str(cmd.get("hw_op") or "").strip()
+            params = cmd.get("params") or {}
+            bdir = self.cfg.config.get("BASE_DIR", os.getcwd())
+            if hw_op:
+                dispatch_hw_command(hw_op, params, base_dir=bdir)
+            dp = getattr(self, "device_panel_tab", None)
+            if dp is not None and hasattr(dp, "refresh_all"):
+                dp.refresh_all()
+            bt = getattr(self, "bluetooth_studio_tab", None)
+            if bt is not None and hasattr(bt, "refresh_devices"):
+                bt.refresh_devices()
+            dt = getattr(self, "display_tab", None)
+            if dt is not None and hasattr(dt, "render"):
+                dt.render()
+            dbg = getattr(self, "debugger_tab", None)
+            sv = getattr(dbg, "screen_view", None) if dbg is not None else None
+            if sv is not None and hasattr(sv, "render"):
+                sv.render()
 
     def _poll_gui_cmd_queue(self):
         """Verarbeitet asynchrone UI-Steuerkommandos von MCP (`data/gui_cmd_queue.json`) mit Lock & Busy-Requeue."""
@@ -1289,6 +1338,10 @@ class ReFrameworkApp(tk.Tk):
             nat_ctrl.on_app_changed(pkg)
         if hasattr(self, "device_file_tab") and hasattr(self.device_file_tab, "on_app_changed"):
             self.device_file_tab.on_app_changed(pkg)
+        if hasattr(self, "device_panel_tab") and hasattr(self.device_panel_tab, "on_app_changed"):
+            self.device_panel_tab.on_app_changed(pkg)
+        if hasattr(self, "bluetooth_studio_tab") and hasattr(self.bluetooth_studio_tab, "on_app_changed"):
+            self.bluetooth_studio_tab.on_app_changed(pkg)
         EventBus.publish("APP_IMPORTED", {"package": pkg})
         self._update_context_bar()
 

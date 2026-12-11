@@ -45,13 +45,17 @@ class TurboModuleRouter:
     """Routet TurboModule-/NativeModules-Aufrufe. Minimalmenge als Konstanten; alles andere optional
     ueber die DalvikVM (jni_boundary-faehig). Glaesern (Log) + manipulierbar (Override)."""
 
-    def __init__(self, vm=None, boundary=None, device=None):
+    def __init__(self, vm=None, boundary=None, device=None, stubs=None):
         self.vm = vm
         self.boundary = boundary          # optional: JniBoundaryHook (Beobachtung/Manipulation)
+        self.stubs = stubs
         self.log = []                     # [{module,method,args,value,source}]
         self.overrides = {}               # (module,method) -> value
         self.module_map = {}              # WP4: (module,method) -> (cls,name,sig) registrierte Java-Methode
         self._vm_errors = []              # WP4: abgefangene vm.invoke-Fehler (glaesern, kein Fake-Ergebnis)
+        self.opened_urls = []
+        self.initial_url = ""
+        self._local_storage = {}
         dev = device or {}
         w = dev.get("width", 1080); h = dev.get("height", 2160)
         self._builtin = {
@@ -76,6 +80,12 @@ class TurboModuleRouter:
     def override(self, module, method, value):
         self.overrides[(module, method)] = value
 
+    def _get_async_store(self):
+        st = self.stubs or getattr(getattr(self.vm, "runtime", None), "stubs", None)
+        if st is not None:
+            return st.__dict__.setdefault("_prefs", {}).setdefault("__rn_async_storage__", {})
+        return self._local_storage
+
     def call(self, module, method, args):
         key = (module, method)
         # 1) Manipulation (Override) hat Vorrang
@@ -83,13 +93,60 @@ class TurboModuleRouter:
             val = self.overrides[key]; src = "override"
         # 2) Networking -> durch den gemeinsamen net_recorder leiten (inkl. NetCondition & API-DB)
         elif key == ("Networking", "sendRequest"):
-            nf = getattr(getattr(getattr(self.vm, "runtime", None), "stubs", None), "net_fire", None)
+            st = self.stubs or getattr(getattr(self.vm, "runtime", None), "stubs", None)
+            nf = getattr(st, "net_fire", None)
             if callable(nf):
                 val = self._dispatch_networking(args, nf); src = "net_recorder"
             elif self.vm is not None:
                 val = self._dispatch_vm(module, method, args); src = "dalvik"
             else:
                 val = None; src = "unresolved"
+        elif module in ("AsyncStorage", "RNCAsyncStorage"):
+            store = self._get_async_store()
+            src = "builtin_asyncstorage"
+            if method == "getItem":
+                val = store.get(str(args[0]) if args else "")
+            elif method == "setItem" and len(args) >= 2:
+                store[str(args[0])] = args[1]
+                val = None
+            elif method == "removeItem" and args:
+                store.pop(str(args[0]), None)
+                val = None
+            elif method == "clear":
+                store.clear()
+                val = None
+            elif method == "getAllKeys":
+                val = list(store.keys())
+            elif method == "multiGet" and args:
+                val = [[k, store.get(str(k))] for k in (args[0] or ())]
+            elif method == "multiSet" and args:
+                for pair in (args[0] or ()):
+                    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                        store[str(pair[0])] = pair[1]
+                val = None
+            else:
+                val = None; src = "unresolved"
+        elif module == "Linking":
+            src = "builtin_linking"
+            if method == "openURL":
+                url_s = str(args[0]) if args else ""
+                if url_s:
+                    self.opened_urls.append(url_s)
+                val = True
+            elif method == "canOpenURL":
+                val = bool(args and args[0])
+            elif method == "getInitialURL":
+                val = self.initial_url or None
+            else:
+                val = None; src = "unresolved"
+        elif module == "PermissionsAndroid":
+            src = "builtin_permissions"
+            if method in ("check", "request"):
+                val = "granted" if method == "request" else True
+            elif method == "requestMultiple" and args and isinstance(args[0], (list, tuple)):
+                val = {str(p): "granted" for p in args[0]}
+            else:
+                val = "granted"
         # 3) eingebaute Minimalmenge
         elif key in self._builtin:
             val = self._builtin[key]; src = "builtin"
@@ -402,6 +459,16 @@ class HermesHostClient:
         self.pump_until(lambda c: len(c.acks) > before or c.done)
         return {"ms": float(ms)}
 
+    def auto_pump_timers(self, max_ticks: int = 5, step_ms: float = 400.0):
+        """Begrenzter Timer-Pump (max max_ticks * step_ms <= 2000ms) fuer useEffect/rAF-Flush."""
+        pumped = 0
+        for _ in range(max(0, min(int(max_ticks), 5))):
+            if self.done or self.timed_out:
+                break
+            self.advance_time(float(step_ms))
+            pumped += 1
+        return {"ticks": pumped, "advanced_ms": pumped * float(step_ms)}
+
     def js_eval(self, code, max_lines=10000):
         """WP4: Live-JS-Eval im laufenden Hermes-Host - App-State inspizieren/patchen ohne Neustart.
         Schickt js_eval, pumpt bis eval_result (oder bye). Rueckgabe: {'value':str} oder {'error':str}.
@@ -445,8 +512,10 @@ def hermes_host_available(hbc=None):
     import os, sys, pathlib
     if os.environ.get("HERMES_HOST_CMD"):
         return True
+    if not hbc:
+        return False
     dist = pathlib.Path(__file__).resolve().parents[2] / "tools" / "rn_hermes_host" / "dist"
-    bundle = pathlib.Path(hbc) if hbc else (dist / "rnreal.hbc")
+    bundle = pathlib.Path(hbc)
     if sys.platform == "win32":
         return (dist / "hermes_host.exe").exists() and bundle.exists()
     return (dist / "run_host.sh").exists() and bundle.exists()
@@ -464,10 +533,10 @@ def rn_hermes_producer(ctx):
     host_cmd = ctx.get("host_cmd")
     hbc = ctx.get("hbc")
     if host_cmd is None and not os.environ.get("HERMES_HOST_CMD"):
-        if hermes_host_available(hbc):
+        if hbc and hermes_host_available(hbc):
             import sys
             dist = pathlib.Path(__file__).resolve().parents[2] / "tools" / "rn_hermes_host" / "dist"
-            bundle = hbc or str(dist / "rnreal.hbc")
+            bundle = hbc
             if sys.platform == "win32":
                 host_cmd = [str(dist / "hermes_host.exe"), str(bundle), str(width), str(height)]
             else:

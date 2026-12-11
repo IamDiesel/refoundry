@@ -704,36 +704,28 @@ def build_server(ctx, host, port):
                            _summ(preset=preset))
 
     @mcp.tool(name="native_devirt")
-    def native_devirt(entry: str = "onSearchResult", budget: int = 4000000,
+    def native_devirt(entry: str = "JNI_OnLoad", budget: int = 4000000,
                       lib: str = None, input_str: str = "0123456789ABCDEF",
                       runs: int = 4, lift_max: int = 25000) -> str:
-        """Devirtualizer (v2): OLLVM-geflachte Funktion entflachen. runs>1 (Default 4) fuehrt die
-        Funktion mit variierten Eingaben aus und baut eine Branch-CFG (Fan-out + Branch-Points +
-        Index-Entscheidungstabelle). lift_max = max. Instruktionen fuer den Python-Lift
-        (0 = nie liften, gross = immer; Default 25000 -> grosse Funktionen wie JNI_OnLoad nur CFG)."""
+        """Devirtualizer (v2): OLLVM-geflachte Funktion entflachen."""
         return runtime.run(ctx, "native.devirt",
                            lambda: tools.native_devirt(ctx, entry, budget, lib, input_str,
                                                        runs=int(runs), lift_max=int(lift_max)),
                            _summ(entry=entry, runs=runs, lift_max=lift_max))
 
     @mcp.tool(name="native_devirt_static")
-    def native_devirt_static(entry: str = "onSearchResult", max_blocks: int = 400,
+    def native_devirt_static(entry: str = "JNI_OnLoad", max_blocks: int = 400,
                              lib: str = None) -> str:
-        """Statischer Devirtualizer: Dispatch-Graph einer OLLVM-geflachten Funktion OHNE Lauf der
-        Zielfunktion (1D-madd 0x134f48 + 2D-smaddl-Vtable 0x137740). entry = JNI_OnLoad |
-        onSearchResult | getOptionsList | Hex-Adresse. Liefert Bloecke/Branch-Points/Traps."""
+        """Statischer Devirtualizer: Dispatch-Graph einer OLLVM-geflachten Funktion OHNE Lauf."""
         return runtime.run(ctx, "native.devirt_static",
                            lambda: tools.native_devirt_static(ctx, entry, int(max_blocks), lib),
                            _summ(entry=entry, max_blocks=max_blocks))
 
     @mcp.tool(name="native_devirt_hybrid")
-    def native_devirt_hybrid(entry: str = "onSearchResult", budget: int = 4000000,
+    def native_devirt_hybrid(entry: str = "JNI_OnLoad", budget: int = 4000000,
                              lib: str = None, input_str: str = "0123456789ABCDEF",
                              max_blocks: int = 400, max_unique: int = 48) -> str:
-        """Hybrid-Devirt: statischer Dispatch-Graph (`devirt_static`) ⊕ getracter Branch-Zustand
-        (ein Lauf mit `dispatch_trace`+`survive`). Loest register-abhaengige Branch-Points und
-        statische Traps/Luecken durch den real genommenen Pfad auf; Coverage + Provenienz je Block.
-        entry = JNI_OnLoad | onSearchResult | getOptionsList | Hex-Adresse."""
+        """Hybrid-Devirt: statischer Dispatch-Graph + getracter Branch-Zustand."""
         return runtime.run(ctx, "native.devirt_hybrid",
                            lambda: tools.native_devirt_hybrid(ctx, entry, int(budget), lib,
                                                               input_str, int(max_blocks), int(max_unique)),
@@ -813,8 +805,10 @@ def build_server(ctx, host, port):
                          net_condition: str = None, instance_id: str = None,
                          native_fusion: bool = False, virtual_clock: Optional[str] = None,
                          net_mode: str = "mock", record_timeline: bool = False,
-                         persist_session: Optional[bool] = None) -> str:
-        """Glaeserner App-Lauf via GlassAppRunner (zone=original|live|destination; inkl. virtual_clock, net_mode, record_timeline, persist_session Opt-In)."""
+                         persist_session: Optional[bool] = None,
+                         watchpoints: Optional[str] = None,
+                         keep_paused: bool = False) -> str:
+        """Glaeserner App-Lauf via GlassAppRunner (zone=original|live|destination; inkl. virtual_clock, net_mode, record_timeline, persist_session Opt-In, watchpoints, keep_paused)."""
         return runtime.run(ctx, "native.glass_run",
                            lambda: tools.native_glass_run(
                                ctx, studio_root, zone, entry, action_points, net_replay,
@@ -822,7 +816,9 @@ def build_server(ctx, host, port):
                                net_condition, instance_id, bool(native_fusion),
                                virtual_clock=virtual_clock, net_mode=net_mode,
                                record_timeline=bool(record_timeline),
-                               persist_session=persist_session),
+                               persist_session=persist_session,
+                               watchpoints=watchpoints,
+                               keep_paused=bool(keep_paused)),
                            _summ(entry=entry or "(Manifest)", seam=seam_profile, net_mode=net_mode))
 
     @mcp.tool(name="native_glass_state")
@@ -847,7 +843,7 @@ def build_server(ctx, host, port):
 
     @mcp.tool(name="native_glass_inspect")
     def native_glass_inspect(section: str = "all", query: str = "", limit: int = 100) -> str:
-        """Tiefen-Inspektion des Glass-Laufs (all|app_state|prefs|sqlite|missing|seams|timeline|heap|befund)."""
+        """Tiefen-Inspektion des Glass-Laufs (all|app_state|prefs|sqlite|missing|deviations|hermes|seams|timeline|heap|befund)."""
         return runtime.run(ctx, "native.glass_inspect",
                            lambda: tools.native_glass_inspect(ctx, section=section, query=query, limit=int(limit)),
                            _summ(section=section, query=query))
@@ -957,7 +953,7 @@ def build_server(ctx, host, port):
 
     @mcp.tool(name="log_export")
     def log_export() -> str:
-        """Audit + Kippy_RE_Log in den Log-Export-Ordner kopieren."""
+        """Audit + RE-Log in den Log-Export-Ordner kopieren."""
         return runtime.run(ctx, "log.export", lambda: tools.log_export(ctx))
 
     @mcp.tool(name="app_start")
@@ -1098,7 +1094,7 @@ def build_server(ctx, host, port):
 
     @mcp.tool(name="history_add")
     def history_add(name: str, result: str, observation: str = "", patches_json: str = "") -> str:
-        """Analyse-Ergebnis/Beobachtung sichern (RE_History.json + Kippy_RE_Log.md) — 'Session permanent sichern'."""
+        """Analyse-Ergebnis/Beobachtung sichern (RE_History.json + RE-Log) — 'Session permanent sichern'."""
         return runtime.run(ctx, "history.add",
                            lambda: tools.history_add(ctx, name, result, observation, patches_json or None),
                            _summ(name=name, result=result))
@@ -1348,6 +1344,128 @@ def build_server(ctx, host, port):
         return runtime.run(ctx, "libcarve.compile",
                            lambda: tools.libcarve_compile(ctx, file, abi),
                            _summ(file=file, abi=abi), confirm=confirm)
+
+    # ── O: Hardware-Bus, Bluetooth Studio, System-Events & Snapshots ──
+    @mcp.tool(name="hw_status")
+    def hw_status(event_limit: int = 15, target: str = "headless") -> str:
+        """Zustand aller HW-Module (Kamera, WiFi, GPS/Sensoren/NFC, BLE, Audio/Media, System-Events, Regeln)."""
+        return runtime.run(ctx, "hw.status",
+                           lambda: tools.hw_status(ctx, event_limit=event_limit, target=target),
+                           _summ(event_limit=event_limit, target=target))
+
+    @mcp.tool(name="hw_camera")
+    def hw_camera(action: str = "push", source: str = "", qr_text: str = "", feed_path: str = "",
+                  host_index: Optional[int] = None, width: int = 320, height: int = 240,
+                  camera_id: str = "0", target: str = "both") -> str:
+        """Kameraquelle/QR-Text/Feed setzen und Frame direkt in aktive PreviewView/SurfaceView pushen."""
+        return runtime.run(ctx, "hw.camera",
+                           lambda: tools.hw_camera(ctx, action=action, source=source, qr_text=qr_text,
+                                                   feed_path=feed_path, host_index=host_index,
+                                                   width=width, height=height, camera_id=camera_id,
+                                                   target=target),
+                           _summ(action=action, source=source, qr_text=qr_text))
+
+    @mcp.tool(name="hw_wifi")
+    def hw_wifi(action: str = "status", ssid: str = "", bssid: str = "02:aa:bb:cc:dd:ee",
+                capabilities: str = "[WPA2-PSK-CCMP][ESS]", level: int = -50, frequency: int = 2437,
+                ip: str = "192.168.1.42", enabled: Optional[bool] = None, name: str = "",
+                service_type: str = "_http._tcp.", host: str = "192.168.1.42", port: int = 8080,
+                target: str = "both") -> str:
+        """Virtuelle WiFi-APs, Verbindung, Scan, mDNS/NSD-Services & Host-WiFi-Scan steuern."""
+        return runtime.run(ctx, "hw.wifi",
+                           lambda: tools.hw_wifi(ctx, action=action, ssid=ssid, bssid=bssid,
+                                                 capabilities=capabilities, level=level, frequency=frequency,
+                                                 ip=ip, enabled=enabled, name=name, service_type=service_type,
+                                                 host=host, port=port, target=target),
+                           _summ(action=action, ssid=ssid, name=name))
+
+    @mcp.tool(name="hw_location_sensors")
+    def hw_location_sensors(action: str = "status", city: str = "", lat: Optional[float] = None,
+                            lon: Optional[float] = None, alt: float = 34.0, waypoints: str = "",
+                            sensor: str = "accelerometer", values: str = "", uid_hex: str = "04aabbccdd",
+                            ndef_text: str = "glassbox://demo", ndef_uri: str = "",
+                            target: str = "both") -> str:
+        """GPS-Presets/Koordinaten/Routen, Multi-Sensoren & NFC-NDEF-Tags injizieren."""
+        return runtime.run(ctx, "hw.location_sensors",
+                           lambda: tools.hw_location_sensors(ctx, action=action, city=city, lat=lat, lon=lon,
+                                                             alt=alt, waypoints=waypoints, sensor=sensor,
+                                                             values=values, uid_hex=uid_hex,
+                                                             ndef_text=ndef_text, ndef_uri=ndef_uri,
+                                                             target=target),
+                           _summ(action=action, city=city, sensor=sensor))
+
+    @mcp.tool(name="hw_media")
+    def hw_media(action: str = "status", audio_source: str = "", tone_freq_hz: Optional[float] = None,
+                 wav_path: str = "", nbytes: int = 1600, sample_rate: int = 16000,
+                 target: str = "both") -> str:
+        """Mikrofon-Quelle (sine_tone|wav_file|silence), Frequenz, Audio-Capture & MediaCodec/CameraX."""
+        return runtime.run(ctx, "hw.media",
+                           lambda: tools.hw_media(ctx, action=action, audio_source=audio_source,
+                                                  tone_freq_hz=tone_freq_hz, wav_path=wav_path,
+                                                  nbytes=nbytes, sample_rate=sample_rate, target=target),
+                           _summ(action=action, audio_source=audio_source))
+
+    @mcp.tool(name="hw_rules_replay")
+    def hw_rules_replay(action: str = "status", subsystem: str = "*", mode: str = "simulated",
+                        name: str = "MCP-Regel", rule_id: str = "", rule_op: str = "*",
+                        target_pattern: str = "*", payload_contains: str = "",
+                        rule_action: str = "override", response_payload: str = "",
+                        notify_target: str = "", delay_ms: int = 0, error_code: int = -1,
+                        path: str = "", entries: str = "", clear: bool = True,
+                        target: str = "both") -> str:
+        """HW-Modi, Event-Regeln (Hook/Override/Delay/Error) & Trace-Recorder/JSONL-Replay steuern."""
+        return runtime.run(ctx, "hw.rules_replay",
+                           lambda: tools.hw_rules_replay(ctx, action=action, subsystem=subsystem, mode=mode,
+                                                         name=name, rule_id=rule_id, rule_op=rule_op,
+                                                         target_pattern=target_pattern,
+                                                         payload_contains=payload_contains,
+                                                         rule_action=rule_action,
+                                                         response_payload=response_payload,
+                                                         notify_target=notify_target, delay_ms=delay_ms,
+                                                         error_code=error_code, path=path, entries=entries,
+                                                         clear=clear, target=target),
+                           _summ(action=action, subsystem=subsystem, name=name))
+
+    @mcp.tool(name="ble_studio")
+    def ble_studio(action: str = "list", address: str = "", preset: str = "fitness",
+                   service_uuid: str = "", char_uuid: str = "", payload: str = "",
+                   payload_hex: str = "", limit: int = 30, intercept_reads: Optional[bool] = None,
+                   intercept_writes: Optional[bool] = None, target: str = "both") -> str:
+        """BLE Studio: Presets anlegen, GATT-Chars lesen/schreiben, Notify senden & Paket-Trace."""
+        return runtime.run(ctx, "ble.studio",
+                           lambda: tools.ble_studio(ctx, action=action, address=address, preset=preset,
+                                                    service_uuid=service_uuid, char_uuid=char_uuid,
+                                                    payload=payload, payload_hex=payload_hex, limit=limit,
+                                                    intercept_reads=intercept_reads,
+                                                    intercept_writes=intercept_writes, target=target),
+                           _summ(action=action, address=address, preset=preset))
+
+    @mcp.tool(name="sys_events")
+    def sys_events(action: str = "status", permission: str = "", granted: bool = True,
+                   uri: str = "", intent_action: str = "android.intent.action.VIEW",
+                   broadcast_action: str = "", extras: str = "", title: str = "Test Push",
+                   body: str = "Nachricht vom Simulator", data: str = "", topic: str = "",
+                   pro_override: Optional[bool] = None, products: str = "",
+                   response_code: Optional[int] = None, trigger_sku: str = "",
+                   purchase_state: int = 1, acknowledged: bool = True, target: str = "both") -> str:
+        """Permissions, Deeplinks, Broadcasts, FCM-Push & Play-Billing Szenarien injizieren."""
+        return runtime.run(ctx, "sys.events",
+                           lambda: tools.sys_events(ctx, action=action, permission=permission, granted=granted,
+                                                    uri=uri, intent_action=intent_action,
+                                                    broadcast_action=broadcast_action, extras=extras,
+                                                    title=title, body=body, data=data, topic=topic,
+                                                    pro_override=pro_override, products=products,
+                                                    response_code=response_code, trigger_sku=trigger_sku,
+                                                    purchase_state=purchase_state, acknowledged=acknowledged,
+                                                    target=target),
+                           _summ(action=action, permission=permission, uri=uri))
+
+    @mcp.tool(name="snapshot_manage")
+    def snapshot_manage(action: str = "list", name: str = "default", target: str = "both") -> str:
+        """App-State Snapshots (Prefs, SQLite, Keystore, HW-Bus) speichern, listen, laden, resetten."""
+        return runtime.run(ctx, "snapshot.manage",
+                           lambda: tools.snapshot_manage(ctx, action=action, name=name, target=target),
+                           _summ(action=action, name=name))
 
     return mcp
 

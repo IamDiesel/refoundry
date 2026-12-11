@@ -88,17 +88,25 @@ class NetCondition:
 
 
 class NetRequest:
-    def __init__(self, method="GET", url="", headers=None, body=b""):
+    def __init__(self, method="GET", url="", headers=None, body=b"", origin="java_httpurlconnection"):
         self.method = method or "GET"
         self.url = url or ""
         self.headers = dict(headers or {})
         self.body = body or b""
+        self.origin = str(origin or "java_httpurlconnection")
 
-    def to_dict(self):
-        return {"method": self.method, "url": self.url, "headers": dict(self.headers),
-                "body_len": len(self.body),
-                "body_preview": self.body[:200].decode("utf-8", "replace"),
-                "body": self.body[:65536].decode("utf-8", "replace")}
+    def to_dict(self, include_body=False):
+        out = {
+            "method": self.method,
+            "url": self.url,
+            "headers": dict(self.headers),
+            "body_len": len(self.body),
+            "origin": self.origin,
+        }
+        if include_body:
+            out["body_preview"] = self.body[:200].decode("utf-8", "replace")
+            out["body"] = self.body[:65536].decode("utf-8", "replace")
+        return out
 
     def __repr__(self):
         return "NetRequest(%s %s, hdr=%d, body=%dB)" % (
@@ -114,12 +122,17 @@ class NetResponse:
         self.body = body or b""
         self.message = message
 
-    def to_dict(self):
-        return {"code": self.code, "headers": dict(self.headers),
-                "message": self.message,
-                "body_len": len(self.body),
-                "body_preview": self.body[:200].decode("utf-8", "replace"),
-                "body": self.body[:65536].decode("utf-8", "replace")}
+    def to_dict(self, include_body=True):
+        out = {
+            "code": self.code,
+            "headers": dict(self.headers),
+            "message": self.message,
+            "body_len": len(self.body),
+        }
+        if include_body:
+            out["body_preview"] = self.body[:200].decode("utf-8", "replace")
+            out["body"] = self.body[:65536].decode("utf-8", "replace")
+        return out
 
 
 class NetLog:
@@ -131,8 +144,14 @@ class NetLog:
         self.entries.append({"req": req, "resp": resp})
         return resp
 
-    def to_list(self):
-        return [{"req": e["req"].to_dict(), "resp": e["resp"].to_dict()} for e in self.entries]
+    def to_list(self, include_bodies=False):
+        return [
+            {
+                "req": e["req"].to_dict(include_body=bool(include_bodies)),
+                "resp": e["resp"].to_dict(),
+            }
+            for e in self.entries
+        ]
 
     def __len__(self):
         return len(self.entries)
@@ -229,10 +248,12 @@ class DbReplayResponder:
 
 
 def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_path=None,
-                      net_condition=None, url_breakpoints=None, os_eng=None):
+                      net_condition=None, url_breakpoints=None, os_eng=None,
+                      net_mode=None, net_gate_cb=None):
     """Hängt generische Java-Netz-Stubs (URLConnection + OkHttp3 + RN-Bruecke) in `AndroidStubs` ein."""
     from core.java.objects import JObject, JString, JArray
     from core.java.dalvik import DalvikException
+    from core.java.deviation_journal import DebugStop
 
     log = net_log if net_log is not None else NetLog()
     cond_obj = NetCondition.from_dict(net_condition) if net_condition is not None else NetCondition()
@@ -240,6 +261,9 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
     stubs.net_condition = cond_obj
     stubs.url_breakpoints = set(url_breakpoints or ())
     stubs._net_os_eng = os_eng
+    stubs.net_mode = net_mode
+    stubs.net_gate_cb = net_gate_cb
+    stubs._net_gate_decided = None
 
     def set_net_condition(new_cond):
         c = NetCondition.from_dict(new_cond)
@@ -306,6 +330,26 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
         return conn
     stubs.register_by_name("openConnection", "()Ljava/net/URLConnection;", _open_conn)
     stubs.register_by_name("openConnection", "()Ljava/net/HttpURLConnection;", _open_conn)
+    stubs.register("Ljava/net/URL;", "openConnection", "(Ljava/net/Proxy;)Ljava/net/URLConnection;", _open_conn)
+    stubs.register_by_name("openConnection", "(Ljava/net/Proxy;)Ljava/net/URLConnection;", _open_conn)
+
+    def _http_url_init(a):
+        if a and isinstance(a[0], JObject):
+            u = a[1] if len(a) > 1 else None
+            url = u.fields.get("$url") or u.fields.get("path") or "" if isinstance(u, JObject) else _s(u)
+            a[0].fields.setdefault("$url", url)
+            a[0].fields.setdefault("$method", "GET")
+            a[0].fields.setdefault("$headers", {})
+            a[0].fields.setdefault("$body", bytearray())
+            a[0].fields.setdefault("$resp", None)
+        return None
+    stubs.register("Ljava/net/HttpURLConnection;", "<init>", "(Ljava/net/URL;)V", _http_url_init)
+
+    def _get_method(a):
+        m = (a[0].fields.get("$method", "GET") if a and isinstance(a[0], JObject) else "GET") or "GET"
+        return JString(str(m))
+    stubs.register("Ljava/net/HttpURLConnection;", "getRequestMethod", "()Ljava/lang/String;", _get_method)
+    stubs.register_by_name("getRequestMethod", "()Ljava/lang/String;", _get_method)
 
     def _url_open_stream(a):
         u = a[0] if a else None
@@ -331,12 +375,53 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
     stubs.register_by_name("setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V", _set_prop)
     stubs.register_by_name("addRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V", _set_prop)
 
+    def _get_prop(a):
+        if a and isinstance(a[0], JObject) and len(a) > 1:
+            key = _s(a[1])
+            hdrs = a[0].fields.get("$headers")
+            if isinstance(hdrs, dict) and key:
+                k_lo = key.lower()
+                for hk, hv in hdrs.items():
+                    if str(hk).lower() == k_lo:
+                        return JString(str(hv))
+        return None
+    stubs.register("Ljava/net/URLConnection;", "getRequestProperty", "(Ljava/lang/String;)Ljava/lang/String;", _get_prop)
+    stubs.register("Ljava/net/HttpURLConnection;", "getRequestProperty", "(Ljava/lang/String;)Ljava/lang/String;", _get_prop)
+    stubs.register_by_name("getRequestProperty", "(Ljava/lang/String;)Ljava/lang/String;", _get_prop)
+
     for _n, _sig in (("setDoOutput", "(Z)V"), ("setDoInput", "(Z)V"), ("setUseCaches", "(Z)V"),
                      ("setConnectTimeout", "(I)V"), ("setReadTimeout", "(I)V"),
                      ("setInstanceFollowRedirects", "(Z)V"), ("connect", "()V"),
                      ("disconnect", "()V"), ("setChunkedStreamingMode", "(I)V"),
                      ("setFixedLengthStreamingMode", "(I)V")):
         stubs.register_by_name(_n, _sig, lambda a: None)
+
+    CH = "Ljava/net/CookieHandler;"
+    stubs.register(CH, "setDefault", f"({CH})V",
+                   lambda a: setattr(stubs, "_default_cookie_handler", a[0] if a else None))
+    stubs.register(CH, "getDefault", f"(){CH}",
+                   lambda a: getattr(stubs, "_default_cookie_handler", None))
+
+    CM = "Ljava/net/CookieManager;"
+    stubs.register(CM, "<init>", "()V",
+                   lambda a: a[0].fields.update({"_store": JObject("Ljava/net/CookieStore;", {}), "_policy": None}) if a and isinstance(a[0], JObject) else None)
+    stubs.register(CM, "<init>", "(Ljava/net/CookieStore;Ljava/net/CookiePolicy;)V",
+                   lambda a: a[0].fields.update({
+                       "_store": (a[1] if len(a) > 1 and a[1] is not None else JObject("Ljava/net/CookieStore;", {})),
+                       "_policy": (a[2] if len(a) > 2 else None),
+                   }) if a and isinstance(a[0], JObject) else None)
+    stubs.register(CM, "getCookieStore", "()Ljava/net/CookieStore;",
+                   lambda a: a[0].fields.setdefault("_store", JObject("Ljava/net/CookieStore;", {})) if a and isinstance(a[0], JObject) else JObject("Ljava/net/CookieStore;", {}))
+    stubs.register(CM, "setCookiePolicy", "(Ljava/net/CookiePolicy;)V",
+                   lambda a: a[0].fields.__setitem__("_policy", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+
+    X509_EXT = "Landroid/net/http/X509TrustManagerExtensions;"
+    stubs.register(X509_EXT, "<init>", "(Ljavax/net/ssl/X509TrustManager;)V",
+                   lambda a: a[0].fields.__setitem__("_tm", a[1] if len(a) > 1 else None) if a and isinstance(a[0], JObject) else None)
+    stubs.register(X509_EXT, "checkServerTrusted", "([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/lang/String;)Ljava/util/List;",
+                   lambda a: JObject("Ljava/util/ArrayList;", {"__items": list(a[1].data) if len(a) > 1 and isinstance(a[1], JArray) else []}))
+    stubs.register(X509_EXT, "isUserAddedCertificate", "(Ljava/security/cert/X509Certificate;)Z", lambda a: 0)
+    stubs.register(X509_EXT, "isSameTrustConfiguration", "(Ljava/lang/String;Ljava/lang/String;)Z", lambda a: 1)
 
     # --- Output-Stream (Request-Body aufzeichnen) ------------------------
     def _get_out(a):
@@ -380,16 +465,23 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
     # --- Request abfeuern (NetCondition + URL-BP + Rules + Responder + DB) ---
     def _publish_and_record(req, resp):
         log.record(req, resp)
+        bt = getattr(stubs, "_boundary_trace", None)
+        if bt is not None:
+            try:
+                bt.record_net(getattr(req, "origin", ""), req.method, req.url, req.headers, len(req.body))
+            except Exception:
+                pass
         if api_db is not None:
             try:
+                persist_bodies = bool(getattr(stubs, "persist_request_bodies", False))
                 api_db.insert_packet({
                     "timestamp": _time.time(), "method": req.method, "url": req.url,
                     "status": resp.code,
                     "req_headers": _json.dumps(dict(req.headers)),
-                    "req_body": req.body.decode("utf-8", "replace"),
+                    "req_body": (req.body.decode("utf-8", "replace") if persist_bodies else ""),
                     "res_headers": _json.dumps(dict(resp.headers)),
                     "res_body": resp.body.decode("utf-8", "replace"),
-                    "comment": "emuliert (Glass-Box)"})
+                    "comment": f"emuliert ({getattr(req, 'origin', 'java')})"})
             except Exception:
                 pass
         try:
@@ -450,11 +542,119 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
                     payload=JObject("Ljava/net/SocketTimeoutException;", {"message": "timed out"}),
                 )
 
+        # Netz-Schranke & Sitzungs-Netzmodus (ask | offline | replay | live)
+        mode_raw = getattr(stubs, "net_mode", None)
+        if mode_raw is not None:
+            mode_eff = str(mode_raw).strip().lower()
+            if mode_eff == "ask":
+                decided = getattr(stubs, "_net_gate_decided", None)
+                if decided in ("offline", "replay", "live"):
+                    mode_eff = decided
+                else:
+                    # Bereits passende explizite Mock-Regel im ReplayResponder?
+                    matched_early = None
+                    if isinstance(resp_fn, ReplayResponder):
+                        matched_early = resp_fn.match(req)
+                    if matched_early is not None:
+                        mode_eff = "replay"
+                    else:
+                        gate_cb = getattr(stubs, "net_gate_cb", None)
+                        choice = None
+                        if callable(gate_cb):
+                            try:
+                                choice = gate_cb(req)
+                            except DebugStop:
+                                raise
+                            except Exception:
+                                choice = None
+                        if isinstance(choice, str) and choice.strip().lower() in ("offline", "replay", "live"):
+                            mode_eff = choice.strip().lower()
+                            stubs._net_gate_decided = mode_eff
+                            stubs.net_mode = mode_eff
+                        else:
+                            if vm is not None and getattr(vm, "deviations", None) is not None:
+                                try:
+                                    vm.deviations.record(
+                                        "net_gate_blocked",
+                                        f"{req.method} {req.url}",
+                                        "Erster Netzzugriff im Modus 'ask' angehalten",
+                                        step=int(getattr(vm, "steps", 0) or 0),
+                                    )
+                                except Exception:
+                                    pass
+                            if dbg is not None:
+                                dbg.pause_reason = "net_gate_first_request"
+                            exc = DebugStop("net_gate_first_request")
+                            exc.reason = "net_gate_first_request"
+                            exc.url = req.url
+                            exc.method = req.method
+                            _lm = getattr(vm, "last_method", None) if vm is not None else None
+                            if _lm and len(_lm) >= 3:
+                                exc.site = f"{_lm[0]}->{_lm[1]}{_lm[2]}"
+                            raise exc
+            if mode_eff in ("mock", "db_replay"):
+                mode_eff = "replay"
+            if mode_eff == "offline":
+                resp = NetResponse(0, {"X-Glass-Source": "offline"}, b"", "Offline")
+                _publish_and_record(req, resp)
+                raise DalvikException(
+                    "java.net.ConnectException: Network is offline (net_mode=offline)",
+                    payload=JObject("Ljava/net/ConnectException;", {"message": "Network is offline"}),
+                )
+
         try:
-            resp = resp_fn(req)
-        except Exception:
+            if mode_raw is not None and str(getattr(stubs, "net_mode", mode_raw)).strip().lower() in ("replay", "mock", "db_replay"):
+                if isinstance(resp_fn, ReplayResponder):
+                    resp = resp_fn.match(req)
+                    if resp is None:
+                        raise KeyError("replay_miss")
+                elif resp_fn is default_responder:
+                    raise KeyError("replay_miss")
+                else:
+                    resp = resp_fn(req)
+                    src_h = str((getattr(resp, "headers", None) or {}).get("X-Glass-Source", "")).lower()
+                    if getattr(resp, "code", 200) == 0 or "replay-miss" in src_h or "mock-default" in src_h:
+                        raise KeyError("replay_miss")
+            else:
+                resp = resp_fn(req)
+        except DalvikException:
+            raise
+        except DebugStop:
+            raise
+        except KeyError:
+            if vm is not None and getattr(vm, "deviations", None) is not None:
+                try:
+                    vm.deviations.record(
+                        "net_replay_miss",
+                        f"{req.method} {req.url}",
+                        "Keine Replay-/Mock-Regel gefunden",
+                        step=int(getattr(vm, "steps", 0) or 0),
+                    )
+                except Exception:
+                    pass
+            resp = NetResponse(0, {"X-Glass-Source": "replay-miss"}, b"", "Replay Miss")
+            _publish_and_record(req, resp)
+            raise DalvikException(
+                "java.net.ConnectException: Replay miss for " + str(req.url),
+                payload=JObject("Ljava/net/ConnectException;", {"message": "Replay miss"}),
+            )
+        except Exception as _net_e:
+            if mode_raw is not None:
+                resp = NetResponse(0, {"X-Glass-Source": "net-error"}, b"", str(_net_e))
+                _publish_and_record(req, resp)
+                raise DalvikException(
+                    f"java.net.ConnectException: {_net_e!s}",
+                    payload=JObject("Ljava/net/ConnectException;", {"message": str(_net_e)}),
+                )
             resp = NetResponse(200, {}, b"", "OK")
         if not isinstance(resp, NetResponse):
+            if mode_raw is not None:
+                resp = NetResponse(0, {"X-Glass-Source": "replay-miss"}, b"", "Replay Miss")
+                _publish_and_record(req, resp)
+                raise DalvikException(
+                    "java.net.ConnectException: Replay miss",
+                    payload=JObject("Ljava/net/ConnectException;", {"message": "Replay miss"}),
+                )
             resp = NetResponse(200, {}, b"", "OK")
 
         for _r in _rl:
@@ -476,8 +676,33 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
         _publish_and_record(req, resp)
         return resp
 
-    def _fire_direct(method="GET", url="", headers=None, body=b""):
-        req = NetRequest(method, url, headers or {}, body or b"")
+    def _fire_direct(method="GET", url="", headers=None, body=b"", origin=None, **_kw):
+        eff_origin = origin
+        if not eff_origin:
+            if _kw.get("source") == "native/ssl":
+                eff_origin = "native_socket"
+            else:
+                try:
+                    import sys as _sys
+                    fr = _sys._getframe(1)
+                    fn = ""
+                    for _ in range(8):
+                        if fr is None:
+                            break
+                        cfn = fr.f_code.co_filename.replace("\\", "/")
+                        if any(k in cfn for k in ("_producer", "rn_yoga_seams", "engine_deep_g12")):
+                            eff_origin = "framework_producer"
+                            break
+                        if "boringssl_seam" in cfn:
+                            eff_origin = "native_socket"
+                            break
+                        fn = fn or cfn
+                        fr = fr.f_back
+                except Exception:
+                    pass
+                if not eff_origin:
+                    eff_origin = "java_httpurlconnection"
+        req = NetRequest(method, url, headers or {}, body or b"", origin=eff_origin)
         return _fire_req(req)
 
     stubs.net_fire = _fire_direct
@@ -488,7 +713,8 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
         if conn.fields.get("$resp") is not None:
             return conn.fields["$resp"]
         req = NetRequest(conn.fields.get("$method", "GET"), conn.fields.get("$url", ""),
-                         conn.fields.get("$headers", {}), bytes(conn.fields.get("$body", b"")))
+                         conn.fields.get("$headers", {}), bytes(conn.fields.get("$body", b"")),
+                         origin="java_httpurlconnection")
         resp = _fire_req(req)
         conn.fields["$resp"] = resp
         return resp
@@ -580,7 +806,7 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
         call = a[0] if a else None
         req_obj = call.fields.get("$req") if isinstance(call, JObject) else None
         flds = req_obj.fields if isinstance(req_obj, JObject) else {}
-        resp = _fire_direct(flds.get("$method", "GET"), flds.get("$url", ""), flds.get("$headers", {}), flds.get("$body", b""))
+        resp = _fire_direct(flds.get("$method", "GET"), flds.get("$url", ""), flds.get("$headers", {}), flds.get("$body", b""), origin="java_hook_okhttp")
         body_obj = JObject("Lokhttp3/ResponseBody;", {"$body": resp.body})
         return JObject("Lokhttp3/Response;", {"$code": resp.code, "$msg": resp.message, "$body": body_obj, "$headers": resp.headers})
     stubs.register_by_name("execute", "()Lokhttp3/Response;", _okhttp_execute)
@@ -606,6 +832,23 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
         v = resp.headers.get(key)
         return JString(v) if v is not None else 0
     stubs.register_by_name("getHeaderField", "(Ljava/lang/String;)Ljava/lang/String;", _get_hdr)
+
+    def _get_hdr_fields(a):
+        conn = a[0] if a else None
+        resp = conn.fields.get("$resp") if isinstance(conn, JObject) else None
+        if resp is None and isinstance(conn, JObject):
+            try:
+                resp = _fire(conn)
+            except Exception:
+                resp = None
+        hmap = {}
+        for hk, hv in (getattr(resp, "headers", None) or {}).items():
+            val_items = [JString(str(hv))]
+            hmap[str(hk)] = JObject("Ljava/util/ArrayList;", {"list": val_items, "__items": val_items})
+        return JObject("Ljava/util/HashMap;", {"map": hmap})
+    stubs.register_by_name("getHeaderFields", "()Ljava/util/Map;", _get_hdr_fields)
+    stubs.register("Ljava/net/URLConnection;", "getHeaderFields", "()Ljava/util/Map;", _get_hdr_fields)
+    stubs.register("Ljava/net/HttpURLConnection;", "getHeaderFields", "()Ljava/util/Map;", _get_hdr_fields)
 
     # --- Input-Stream (Response-Body liefern) ----------------------------
     def _get_in(a):
@@ -663,9 +906,12 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
     stubs.register_by_name("read", "([BII)I", _read_bii)
 
     # --- java.net.Socket / ServerSocket / DatagramSocket (LAN/P2P sichtbar) ---
-    def _record_sock_ev(method, url, body=b"", status_msg="Socket"):
+    def _record_sock_ev(method, url, body=b"", status_msg="Socket", status_code=200):
         try:
-            _publish_and_record(NetRequest(method, url, {}, body), NetResponse(200, {}, b"", status_msg))
+            _publish_and_record(
+                NetRequest(method, url, {}, body, origin="java_socket_tls"),
+                NetResponse(int(status_code), {}, b"", status_msg),
+            )
         except Exception:
             pass
 
@@ -747,12 +993,529 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
     stubs.register("Ljava/net/Socket;", "connect", "(Ljava/net/SocketAddress;)V", _sock_connect)
     stubs.register("Ljava/net/Socket;", "connect", "(Ljava/net/SocketAddress;I)V", _sock_connect)
 
+    # --- Real Socket/SocketFactory/SSLSocketFactory Env Boundary (NetGate + Live Loopback + Replay) ---
+    import socket as _py_socket
+
+    SIS = "Ljava/net/SocketInputStream;"
+    SOS = "Ljava/net/SocketOutputStream;"
+    SF = "Ljavax/net/SocketFactory;"
+    SSLSF = "Ljavax/net/ssl/SSLSocketFactory;"
+    SSLS = "Ljavax/net/ssl/SSLSocket;"
+
+    def _extract_sock_addr(addr):
+        if not isinstance(addr, JObject):
+            return "localhost", 0
+        host = _ia_init_host(addr)
+        if not host or host == "0.0.0.0":
+            raw_h = addr.fields.get("$host") or addr.fields.get("host") or addr.fields.get("hostname")
+            if raw_h:
+                host = _s(raw_h)
+            elif isinstance(addr.fields.get("addr"), JObject):
+                a_obj = addr.fields["addr"]
+                host = _s(a_obj.fields.get("$host") or a_obj.fields.get("host") or a_obj.fields.get("hostName") or "localhost")
+        port = _ia_init_port(addr)
+        if not port:
+            try:
+                port = int(addr.fields.get("$port", addr.fields.get("port", 0)) or 0)
+            except Exception:
+                port = 0
+        return host or "localhost", int(port or 0)
+
+    def _sock_close_py(s):
+        if isinstance(s, JObject):
+            ps = s.fields.pop("_py_sock", None)
+            if ps is not None:
+                try:
+                    ps.close()
+                except Exception:
+                    pass
+            s.fields["closed"] = 1
+
+    def _sock_connect_gate(s, host, port, timeout_ms=3000):
+        if not isinstance(s, JObject):
+            return
+        host = str(host or "localhost")
+        port = int(port or 0)
+        s.fields["$host"] = host
+        s.fields["$port"] = port
+        s.fields["host"] = host
+        s.fields["port"] = port
+        s.fields.setdefault("_tx_buf", bytearray())
+        s.fields.setdefault("_rx_buf", bytearray())
+        s.fields.setdefault("_rx_pos", 0)
+        s.fields.setdefault("_eof", False)
+        s.fields.setdefault("_tx_recorded", False)
+
+        vm = getattr(stubs, "vm", None)
+        dbg = getattr(vm, "_dbg", None) if vm is not None else None
+        req = NetRequest("CONNECT", f"tcp://{host}:{port}", {}, b"", origin="java_socket")
+
+        nc = getattr(stubs, "net_condition", None)
+        if nc is not None and nc.mode == "offline":
+            resp = NetResponse(0, {}, b"", "OFFLINE")
+            _publish_and_record(req, resp)
+            raise DalvikException(
+                "java.net.ConnectException: " + nc.offline_error,
+                payload=JObject("Ljava/net/ConnectException;", {"detailMessage": JString(nc.offline_error), "message": nc.offline_error}),
+            )
+
+        mode_raw = getattr(stubs, "net_mode", None)
+        mode_eff = str(mode_raw).strip().lower() if mode_raw is not None else "live"
+        if mode_eff == "ask":
+            decided = getattr(stubs, "_net_gate_decided", None)
+            if decided in ("offline", "replay", "live"):
+                mode_eff = decided
+            else:
+                gate_cb = getattr(stubs, "net_gate_cb", None)
+                choice = None
+                if callable(gate_cb):
+                    try:
+                        choice = gate_cb(req)
+                    except DebugStop:
+                        raise
+                    except Exception:
+                        choice = None
+                if isinstance(choice, str) and choice.strip().lower() in ("offline", "replay", "live"):
+                    mode_eff = choice.strip().lower()
+                    stubs._net_gate_decided = mode_eff
+                    stubs.net_mode = mode_eff
+                else:
+                    if vm is not None and getattr(vm, "deviations", None) is not None:
+                        try:
+                            vm.deviations.record(
+                                "net_gate_blocked",
+                                f"CONNECT tcp://{host}:{port}",
+                                "Erster Socket-Zugriff im Modus 'ask' angehalten",
+                                step=int(getattr(vm, "steps", 0) or 0),
+                            )
+                        except Exception:
+                            pass
+                    if dbg is not None:
+                        dbg.pause_reason = "net_gate_first_request"
+                    exc = DebugStop("net_gate_first_request")
+                    exc.reason = "net_gate_first_request"
+                    exc.url = req.url
+                    exc.method = req.method
+                    _lm = getattr(vm, "last_method", None) if vm is not None else None
+                    if _lm and len(_lm) >= 3:
+                        exc.site = f"{_lm[0]}->{_lm[1]}{_lm[2]}"
+                    raise exc
+        if mode_eff in ("mock", "db_replay"):
+            mode_eff = "replay"
+        if mode_eff == "offline":
+            resp = NetResponse(0, {"X-Glass-Source": "offline"}, b"", "Offline")
+            _publish_and_record(req, resp)
+            raise DalvikException(
+                "java.net.ConnectException: Network is offline (net_mode=offline)",
+                payload=JObject("Ljava/net/ConnectException;", {"detailMessage": JString("Network is offline"), "message": "Network is offline"}),
+            )
+
+        s.fields["_gate_mode"] = mode_eff
+        _sock_close_py(s)
+        s.fields["closed"] = 0
+        s.fields["connected"] = 1
+        if mode_eff == "live" and port > 0:
+            to_s = max(0.5, min(10.0, float(timeout_ms or 3000) / 1000.0))
+            try:
+                py_sock = _py_socket.create_connection((host, port), timeout=to_s)
+                py_sock.settimeout(to_s)
+                s.fields["_py_sock"] = py_sock
+            except OSError as exc_io:
+                err_s = str(exc_io)
+                raise DalvikException(
+                    f"java.net.ConnectException: {err_s}",
+                    payload=JObject("Ljava/net/ConnectException;", {"detailMessage": JString(err_s), "message": err_s}),
+                )
+        log.record(req, NetResponse(200, {"X-Glass-Source": mode_eff}, b"", "Connected"))
+        try:
+            from core.application.event_bus import EventBus
+            EventBus.publish("NET_SOCKET", {"host": host, "port": port, "mode": mode_eff})
+        except Exception:
+            pass
+
+    def _parse_http_wire_req(s):
+        raw = bytes(s.fields.get("_tx_buf") or b"")
+        if not raw or b"\r\n\r\n" not in raw:
+            return None
+        head_raw, body_raw = raw.split(b"\r\n\r\n", 1)
+        lines = head_raw.decode("iso-8859-1", errors="replace").split("\r\n")
+        if not lines:
+            return None
+        parts = lines[0].split(" ")
+        if len(parts) < 2 or parts[0].upper() not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"):
+            return None
+        method = parts[0].upper()
+        target = parts[1]
+        hdrs = {}
+        hdrs_ci = {}
+        for hline in lines[1:]:
+            if ":" in hline:
+                k, _, v = hline.partition(":")
+                ks = k.strip()
+                vs = v.strip()
+                hdrs[ks] = vs
+                hdrs_ci[ks.lower()] = vs
+        cl_val = hdrs_ci.get("content-length")
+        if cl_val is not None:
+            try:
+                need_len = int(cl_val)
+                if len(body_raw) < need_len:
+                    return None
+                body_raw = body_raw[:need_len]
+            except ValueError:
+                pass
+        host = s.fields.get("$host") or "localhost"
+        port = int(s.fields.get("$port", 0) or 0)
+        scheme = "https" if s.cls == SSLS else "http"
+        host_hdr = hdrs_ci.get("host") or (f"{host}:{port}" if port and port not in (80, 443) else str(host))
+        full_url = target if target.startswith(("http://", "https://")) else f"{scheme}://{host_hdr}{target}"
+        return NetRequest(method, full_url, hdrs, body_raw, origin="java_socket")
+
+    def _parse_http_wire_resp(raw_resp: bytes):
+        if not raw_resp or b"\r\n\r\n" not in raw_resp:
+            return NetResponse(200, {"X-Glass-Source": "live-socket"}, raw_resp or b"", "OK")
+        head_b, body_b = raw_resp.split(b"\r\n\r\n", 1)
+        lines = head_b.decode("iso-8859-1", errors="replace").split("\r\n")
+        code = 200
+        msg = "OK"
+        if lines and " " in lines[0]:
+            sp = lines[0].split(" ", 2)
+            try:
+                code = int(sp[1])
+            except Exception:
+                code = 200
+            msg = sp[2] if len(sp) > 2 else "OK"
+        hdrs = {}
+        for hline in lines[1:]:
+            if ":" in hline:
+                k, _, v = hline.partition(":")
+                hdrs[k.strip()] = v.strip()
+        return NetResponse(code, hdrs, body_b, msg)
+
+    def _sock_flush_tx_record(s, force_raw=False):
+        if not isinstance(s, JObject) or s.fields.get("_tx_recorded"):
+            return None
+        req = _parse_http_wire_req(s)
+        if req is not None:
+            s.fields["_tx_recorded"] = True
+            s.fields["_pending_net_req"] = req
+            if s.fields.get("_gate_mode") == "replay" and s.fields.get("_py_sock") is None:
+                resp = resp_fn(req) if callable(resp_fn) else default_responder(req)
+                if isinstance(resp_fn, ReplayResponder):
+                    m = resp_fn.match(req)
+                    if m is None:
+                        _publish_and_record(req, NetResponse(0, {"X-Glass-Source": "replay-miss"}, b"", "Replay Miss"))
+                        raise DalvikException(
+                            "java.io.IOException: replay_miss",
+                            payload=JObject("Ljava/io/IOException;", {"message": "replay_miss"}),
+                        )
+                    resp = m
+                hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in (resp.headers or {}).items())
+                wire = (
+                    f"HTTP/1.1 {resp.code} {resp.message}\r\n"
+                    f"Content-Length: {len(resp.body)}\r\n"
+                    f"Connection: close\r\n{hdr_lines}\r\n"
+                ).encode("iso-8859-1") + (resp.body or b"")
+                s.fields["_rx_buf"] = bytearray(wire)
+                s.fields["_rx_pos"] = 0
+                s.fields["_eof"] = True
+                _publish_and_record(req, resp)
+            return req
+        if force_raw:
+            raw = bytes(s.fields.get("_tx_buf") or b"")
+            if raw:
+                s.fields["_tx_recorded"] = True
+                host = s.fields.get("$host") or "localhost"
+                port = int(s.fields.get("$port", 0) or 0)
+                req = NetRequest("SOCKET_TX", f"tcp://{host}:{port}", {}, raw, origin="java_socket")
+                _publish_and_record(req, NetResponse(200, {"X-Glass-Source": "socket"}, b"", "OK"))
+                return req
+        return None
+
+    def _sock_finish_live_record(s):
+        if not isinstance(s, JObject):
+            return
+        req = s.fields.pop("_pending_net_req", None)
+        if req is not None:
+            resp = _parse_http_wire_resp(bytes(s.fields.get("_rx_buf") or b""))
+            _publish_and_record(req, resp)
+
+    def _has_complete_http_resp(rx_bytes) -> bool:
+        raw = bytes(rx_bytes or b"")
+        if b"\r\n\r\n" not in raw:
+            return False
+        hd, bd = raw.split(b"\r\n\r\n", 1)
+        for ln in hd.decode("iso-8859-1", errors="replace").split("\r\n")[1:]:
+            if ln.lower().startswith("content-length:"):
+                try:
+                    return len(bd) >= int(ln.split(":", 1)[1].strip())
+                except Exception:
+                    return False
+        return False
+
+    def _sock_fill_rx(s, min_bytes=1):
+        if not isinstance(s, JObject):
+            return
+        _sock_flush_tx_record(s, force_raw=False)
+        rx = s.fields.setdefault("_rx_buf", bytearray())
+        pos = int(s.fields.get("_rx_pos", 0))
+        ps = s.fields.get("_py_sock")
+        if ps is None or s.fields.get("_eof"):
+            if s.fields.get("_pending_net_req") is not None:
+                _sock_finish_live_record(s)
+            return
+        while (len(rx) - pos) < min_bytes and not s.fields.get("_eof"):
+            try:
+                chunk = ps.recv(8192)
+            except (_py_socket.timeout, TimeoutError, OSError):
+                s.fields["_eof"] = True
+                break
+            if not chunk:
+                s.fields["_eof"] = True
+                break
+            rx.extend(chunk)
+            if _has_complete_http_resp(rx):
+                break
+        if (s.fields.get("_eof") or _has_complete_http_resp(rx)) and s.fields.get("_pending_net_req") is not None:
+            _sock_finish_live_record(s)
+
+    def _sock_read_all_live(s):
+        if not isinstance(s, JObject):
+            return b""
+        _sock_flush_tx_record(s, force_raw=False)
+        rx = s.fields.setdefault("_rx_buf", bytearray())
+        ps = s.fields.get("_py_sock")
+        if ps is not None and not s.fields.get("_eof"):
+            while not s.fields.get("_eof"):
+                try:
+                    chunk = ps.recv(8192)
+                except (_py_socket.timeout, TimeoutError, OSError):
+                    s.fields["_eof"] = True
+                    break
+                if not chunk:
+                    s.fields["_eof"] = True
+                    break
+                rx.extend(chunk)
+                if _has_complete_http_resp(rx):
+                    s.fields["_eof"] = True
+                    break
+        if s.fields.get("_pending_net_req") is not None:
+            _sock_finish_live_record(s)
+        pos = int(s.fields.get("_rx_pos", 0))
+        out = bytes(rx[pos:])
+        s.fields["_rx_pos"] = len(rx)
+        return out
+
+    def _sock_init_empty(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        if s is not None:
+            s.fields.setdefault("$host", "")
+            s.fields.setdefault("$port", 0)
+            s.fields.setdefault("host", "")
+            s.fields.setdefault("port", 0)
+            s.fields["connected"] = 0
+            s.fields["closed"] = 0
+            s.fields["_tx_buf"] = bytearray()
+            s.fields["_rx_buf"] = bytearray()
+            s.fields["_rx_pos"] = 0
+            s.fields["_eof"] = False
+            s.fields["_tx_recorded"] = False
+        return None
+
+    def _sock_init_hp(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        if s is not None and len(a) > 2:
+            host = _s(a[1])
+            if isinstance(a[1], JObject) and a[1].cls == "Ljava/net/InetAddress;":
+                host = _s(a[1].fields.get("$host") or a[1].fields.get("host") or a[1].fields.get("hostName") or "localhost")
+            port = int(a[2]) if isinstance(a[2], int) else 0
+            _sock_connect_gate(s, host, port)
+        return None
+
+    def _sock_connect_v2(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        addr = a[1] if len(a) > 1 else None
+        to_ms = int(a[2]) if len(a) > 2 and isinstance(a[2], int) else 3000
+        if s is not None and isinstance(addr, JObject):
+            host, port = _extract_sock_addr(addr)
+            _sock_connect_gate(s, host, port, timeout_ms=to_ms)
+        return None
+
+    def _sock_get_in_real(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        if s is None:
+            return JObject(SIS, {"_mem": b"", "pos": 0})
+        return JObject(SIS, {"_sock_obj": s, "_read_all_fn": (lambda _s=s: _sock_read_all_live(_s))})
+
+    def _sock_get_out_real(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        return JObject(SOS, {"_sock_obj": s})
+
+    def _sis_read(a):
+        ins = a[0] if a and isinstance(a[0], JObject) else None
+        s = ins.fields.get("_sock_obj") if ins is not None else None
+        if not isinstance(s, JObject):
+            return -1
+        _sock_fill_rx(s, min_bytes=1)
+        rx = s.fields.get("_rx_buf") or b""
+        pos = int(s.fields.get("_rx_pos", 0))
+        if len(a) == 1:
+            if pos >= len(rx):
+                return -1
+            s.fields["_rx_pos"] = pos + 1
+            return rx[pos] & 0xFF
+        arr = a[1] if len(a) > 1 else None
+        if not isinstance(arr, JArray):
+            return -1
+        if pos >= len(rx):
+            return -1
+        off = max(0, int(a[2])) if len(a) > 3 else 0
+        cnt = int(a[3]) if len(a) > 3 else len(arr.data)
+        n = min(max(0, cnt), max(0, len(arr.data) - off), len(rx) - pos)
+        if n <= 0:
+            return -1
+        for i in range(n):
+            arr.data[off + i] = rx[pos + i] & 0xFF
+        s.fields["_rx_pos"] = pos + n
+        return n
+
+    def _sis_avail(a):
+        ins = a[0] if a and isinstance(a[0], JObject) else None
+        s = ins.fields.get("_sock_obj") if ins is not None else None
+        if not isinstance(s, JObject):
+            return 0
+        return max(0, len(s.fields.get("_rx_buf") or b"") - int(s.fields.get("_rx_pos", 0)))
+
+    def _sos_write(a):
+        outs = a[0] if a and isinstance(a[0], JObject) else None
+        s = outs.fields.get("_sock_obj") if outs is not None else None
+        if not isinstance(s, JObject) or len(a) < 2:
+            return None
+        if s.fields.get("closed"):
+            raise DalvikException(
+                "java.net.SocketException: Socket closed",
+                payload=JObject("Ljava/net/SocketException;", {"detailMessage": JString("Socket closed"), "message": "Socket closed"}),
+            )
+        if isinstance(a[1], int):
+            chunk = bytes([int(a[1]) & 0xFF])
+        else:
+            raw = _to_bytes(a[1])
+            off = max(0, int(a[2])) if len(a) > 3 else 0
+            cnt = int(a[3]) if len(a) > 3 else len(raw) - off
+            chunk = raw[off:off + max(0, cnt)]
+        s.fields.setdefault("_tx_buf", bytearray()).extend(chunk)
+        ps = s.fields.get("_py_sock")
+        if ps is not None and chunk:
+            try:
+                ps.sendall(chunk)
+            except OSError as exc_io:
+                err_s = str(exc_io)
+                raise DalvikException(
+                    f"java.io.IOException: {err_s}",
+                    payload=JObject("Ljava/io/IOException;", {"detailMessage": JString(err_s), "message": err_s}),
+                )
+        _sock_flush_tx_record(s, force_raw=False)
+        return None
+
+    def _sos_flush(a):
+        outs = a[0] if a and isinstance(a[0], JObject) else None
+        s = outs.fields.get("_sock_obj") if outs is not None else None
+        if isinstance(s, JObject):
+            _sock_flush_tx_record(s, force_raw=False)
+        return None
+
+    def _sock_close_obj(a):
+        o = a[0] if a and isinstance(a[0], JObject) else None
+        s = o.fields.get("_sock_obj") if (o is not None and o.cls in (SIS, SOS)) else o
+        if isinstance(s, JObject):
+            _sock_flush_tx_record(s, force_raw=True)
+            if s.fields.get("_pending_net_req") is not None:
+                _sock_finish_live_record(s)
+            _sock_close_py(s)
+        return None
+
+    stubs.register("Ljava/net/Socket;", "<init>", "()V", _sock_init_empty)
+    stubs.register("Ljava/net/Socket;", "<init>", "(Ljava/lang/String;I)V", _sock_init_hp)
+    stubs.register("Ljava/net/Socket;", "<init>", "(Ljava/net/InetAddress;I)V", _sock_init_hp)
+    stubs.register("Ljava/net/Socket;", "connect", "(Ljava/net/SocketAddress;)V", _sock_connect_v2)
+    stubs.register("Ljava/net/Socket;", "connect", "(Ljava/net/SocketAddress;I)V", _sock_connect_v2)
+    stubs.register("Ljava/net/Socket;", "close", "()V", _sock_close_obj)
+    stubs.register("Ljava/net/Socket;", "isConnected", "()Z", lambda a: int(a[0].fields.get("connected", 0)) if a and isinstance(a[0], JObject) else 0)
+    stubs.register("Ljava/net/Socket;", "isClosed", "()Z", lambda a: int(a[0].fields.get("closed", 0)) if a and isinstance(a[0], JObject) else 1)
+    stubs.register("Ljava/net/Socket;", "getInputStream", "()Ljava/io/InputStream;", _sock_get_in_real)
+    stubs.register("Ljava/net/Socket;", "getOutputStream", "()Ljava/io/OutputStream;", _sock_get_out_real)
+    stubs.register(SSLS, "getInputStream", "()Ljava/io/InputStream;", _sock_get_in_real)
+    stubs.register(SSLS, "getOutputStream", "()Ljava/io/OutputStream;", _sock_get_out_real)
+    stubs.register(SSLS, "close", "()V", _sock_close_obj)
+
+    stubs.register(SIS, "read", "()I", _sis_read)
+    stubs.register(SIS, "read", "([B)I", _sis_read)
+    stubs.register(SIS, "read", "([BII)I", _sis_read)
+    stubs.register(SIS, "available", "()I", _sis_avail)
+    stubs.register(SIS, "close", "()V", _sock_close_obj)
+    stubs.register(SOS, "write", "(I)V", _sos_write)
+    stubs.register(SOS, "write", "([B)V", _sos_write)
+    stubs.register(SOS, "write", "([BII)V", _sos_write)
+    stubs.register(SOS, "flush", "()V", _sos_flush)
+    stubs.register(SOS, "close", "()V", _sock_close_obj)
+
+    def _sf_create_empty(a):
+        s = JObject("Ljava/net/Socket;", {})
+        _sock_init_empty([s])
+        return s
+
+    def _sf_create_hp(a):
+        s = JObject("Ljava/net/Socket;", {})
+        _sock_init_hp([s, a[1] if len(a) > 1 else "localhost", a[2] if len(a) > 2 else 0])
+        return s
+
+    def _sslsf_create_wrap(a):
+        base = a[1] if len(a) > 1 and isinstance(a[1], JObject) else None
+        host = _s(a[2]) if len(a) > 2 else (base.fields.get("$host") if base else "localhost")
+        port = int(a[3]) if len(a) > 3 and isinstance(a[3], int) else (int(base.fields.get("$port", 443)) if base else 443)
+        ssls = JObject(SSLS, {"_session": JObject("Ljavax/net/ssl/SSLSession;", {"_host": host, "_port": port}), "connected": 0, "closed": 0})
+        if base is not None and base.fields.get("connected"):
+            ssls.fields["$host"] = host
+            ssls.fields["$port"] = port
+            ssls.fields["_py_sock"] = base.fields.get("_py_sock")
+            ssls.fields["_gate_mode"] = base.fields.get("_gate_mode", "live")
+            ssls.fields["connected"] = 1
+            ssls.fields["_tx_buf"] = base.fields.setdefault("_tx_buf", bytearray())
+            ssls.fields["_rx_buf"] = base.fields.setdefault("_rx_buf", bytearray())
+            ssls.fields["_rx_pos"] = base.fields.get("_rx_pos", 0)
+            ssls.fields["_eof"] = base.fields.get("_eof", False)
+            ssls.fields["_tx_recorded"] = base.fields.get("_tx_recorded", False)
+        else:
+            _sock_connect_gate(ssls, host, port)
+        return ssls
+
+    stubs.register(SF, "getDefault", f"(){SF}", lambda a: JObject(SF, {}))
+    stubs.register(SF, "createSocket", "()Ljava/net/Socket;", _sf_create_empty)
+    stubs.register(SF, "createSocket", "(Ljava/lang/String;I)Ljava/net/Socket;", _sf_create_hp)
+    stubs.register(SSLSF, "getDefault", f"(){SF}", lambda a: JObject(SSLSF, {}))
+    stubs.register(SSLSF, "createSocket", "()Ljava/net/Socket;", _sf_create_empty)
+    stubs.register(SSLSF, "createSocket", "(Ljava/lang/String;I)Ljava/net/Socket;", _sf_create_hp)
+    stubs.register(SSLSF, "createSocket", "(Ljava/net/Socket;Ljava/lang/String;IZ)Ljava/net/Socket;", _sslsf_create_wrap)
+
     def _srv_init(a):
         if a and isinstance(a[0], JObject):
             port = int(a[1]) if len(a) > 1 and isinstance(a[1], int) else 0
-            a[0].fields["$port"] = port
+            a[0].fields.update({"$port": port, "_closed": 0, "_so_timeout": 0})
             _record_sock_ev("LISTEN", f"tcp://0.0.0.0:{port}")
         return a[0] if a else None
+
+    def _srv_accept(a):
+        if a and isinstance(a[0], JObject) and a[0].fields.get("_closed"):
+            raise DalvikException(
+                "java.net.SocketException: Socket is closed",
+                payload=JObject("Ljava/net/SocketException;", {"detailMessage": JString("Socket is closed"), "message": "Socket is closed"}),
+            )
+        raise DalvikException(
+            "java.net.SocketTimeoutException: Accept timed out (virtual network)",
+            payload=JObject("Ljava/net/SocketTimeoutException;", {"detailMessage": JString("Accept timed out"), "message": "Accept timed out"}),
+        )
+
+    stubs.register("Ljava/net/ServerSocket;", "<init>", "()V", _srv_init)
     stubs.register("Ljava/net/ServerSocket;", "<init>", "(I)V", _srv_init)
     stubs.register("Ljava/net/ServerSocket;", "<init>", "(II)V", _srv_init)
     stubs.register("Ljava/net/ServerSocket;", "bind", "(Ljava/net/SocketAddress;)V",
@@ -760,6 +1523,11 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
                        "LISTEN",
                        f"tcp://{_ia_init_host(a[1])}:{_ia_init_port(a[1])}"
                    ) if (len(a) > 1 and isinstance(a[1], JObject)) else None)
+    stubs.register("Ljava/net/ServerSocket;", "accept", "()Ljava/net/Socket;", _srv_accept)
+    stubs.register("Ljava/net/ServerSocket;", "close", "()V", lambda a: a[0].fields.__setitem__("_closed", 1) if a and isinstance(a[0], JObject) else None)
+    stubs.register("Ljava/net/ServerSocket;", "isClosed", "()Z", lambda a: 1 if (a and isinstance(a[0], JObject) and a[0].fields.get("_closed")) else 0)
+    stubs.register("Ljava/net/ServerSocket;", "getLocalPort", "()I", lambda a: int(a[0].fields.get("$port", 0)) if a and isinstance(a[0], JObject) else 0)
+    stubs.register("Ljava/net/ServerSocket;", "setSoTimeout", "(I)V", lambda a: a[0].fields.__setitem__("_so_timeout", int(a[1])) if len(a) > 1 and isinstance(a[0], JObject) else None)
 
     def _dgram_pkt_init(a):
         if not a or not isinstance(a[0], JObject):
@@ -767,12 +1535,20 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
         pkt = a[0]
         if len(a) > 1:
             raw_b = _to_bytes(a[1])
+            pkt.fields["$buf"] = a[1] if isinstance(a[1], JArray) else JArray("[B", list(raw_b))
             if len(a) >= 4 and isinstance(a[2], int) and isinstance(a[3], int):
                 off = max(0, int(a[2])); ln = max(0, int(a[3]))
+                pkt.fields["$off"] = off
+                pkt.fields["$len"] = ln
                 pkt.fields["$data"] = raw_b[off:off + ln]
             elif len(a) >= 3 and isinstance(a[2], int):
-                pkt.fields["$data"] = raw_b[:max(0, int(a[2]))]
+                ln = max(0, int(a[2]))
+                pkt.fields["$off"] = 0
+                pkt.fields["$len"] = ln
+                pkt.fields["$data"] = raw_b[:ln]
             else:
+                pkt.fields["$off"] = 0
+                pkt.fields["$len"] = len(raw_b)
                 pkt.fields["$data"] = raw_b
         last = a[-1]
         second_last = a[-2] if len(a) >= 2 else None
@@ -794,15 +1570,159 @@ def install_net_stubs(stubs, responder=None, net_log=None, api_db=None, rules_pa
     ):
         stubs.register("Ljava/net/DatagramPacket;", "<init>", _dpsig, _dgram_pkt_init)
 
+    def _dgram_pkt_getdata(a):
+        if not a or not isinstance(a[0], JObject):
+            return JArray("[B", [])
+        buf = a[0].fields.get("$buf")
+        if isinstance(buf, JArray):
+            return buf
+        raw = bytes(a[0].fields.get("$data") or b"")
+        buf = JArray("[B", list(raw))
+        a[0].fields["$buf"] = buf
+        return buf
+
+    def _dgram_pkt_setdata(a):
+        if not a or not isinstance(a[0], JObject) or len(a) < 2:
+            return None
+        pkt = a[0]
+        raw_b = _to_bytes(a[1])
+        pkt.fields["$buf"] = a[1] if isinstance(a[1], JArray) else JArray("[B", list(raw_b))
+        if len(a) >= 4 and isinstance(a[2], int) and isinstance(a[3], int):
+            off = max(0, int(a[2])); ln = max(0, int(a[3]))
+            pkt.fields["$off"] = off
+            pkt.fields["$len"] = ln
+            pkt.fields["$data"] = raw_b[off:off + ln]
+        else:
+            pkt.fields["$off"] = 0
+            pkt.fields["$len"] = len(raw_b)
+            pkt.fields["$data"] = raw_b
+        return None
+
+    stubs.register("Ljava/net/DatagramPacket;", "getData", "()[B", _dgram_pkt_getdata)
+    stubs.register("Ljava/net/DatagramPacket;", "getLength", "()I",
+                   lambda a: int(a[0].fields.get("$len", len(a[0].fields.get("$data") or b""))) if a and isinstance(a[0], JObject) else 0)
+    stubs.register("Ljava/net/DatagramPacket;", "getOffset", "()I",
+                   lambda a: int(a[0].fields.get("$off", 0)) if a and isinstance(a[0], JObject) else 0)
+    stubs.register("Ljava/net/DatagramPacket;", "setLength", "(I)V",
+                   lambda a: a[0].fields.__setitem__("$len", max(0, int(a[1] or 0))) if len(a) > 1 and isinstance(a[0], JObject) else None)
+    stubs.register("Ljava/net/DatagramPacket;", "setData", "([B)V", _dgram_pkt_setdata)
+    stubs.register("Ljava/net/DatagramPacket;", "setData", "([BII)V", _dgram_pkt_setdata)
+    stubs.register("Ljava/net/DatagramPacket;", "getAddress", "()Ljava/net/InetAddress;",
+                   lambda a: JObject("Ljava/net/InetAddress;", {"$host": _ia_init_host(a[0] if a else None, "0.0.0.0")}))
+    stubs.register("Ljava/net/DatagramPacket;", "getPort", "()I",
+                   lambda a: _ia_init_port(a[0] if a else None, 0))
+    stubs.register("Ljava/net/DatagramPacket;", "getSocketAddress", "()Ljava/net/SocketAddress;",
+                   lambda a: JObject("Ljava/net/InetSocketAddress;", {"$host": _ia_init_host(a[0] if a else None, "0.0.0.0"), "$port": _ia_init_port(a[0] if a else None, 0)}))
+
+    def _dgram_sock_init(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        if s is None:
+            return None
+        host = "0.0.0.0"
+        port = 0
+        bound = 1
+        if len(a) == 2:
+            if a[1] is None:
+                bound = 0
+            elif isinstance(a[1], int):
+                port = int(a[1])
+            elif isinstance(a[1], JObject):
+                host, port = _extract_sock_addr(a[1])
+        elif len(a) >= 3:
+            port = int(a[1]) if isinstance(a[1], int) else 0
+            if isinstance(a[2], JObject):
+                host = _ia_init_host(a[2], "0.0.0.0")
+        s.fields.update({
+            "$host": host, "$port": port or 49153,
+            "host": host, "port": port or 49153,
+            "_bound": bound, "_closed": 0, "_connected": 0,
+            "_reuse": 0, "_broadcast": 0, "_so_timeout": 0,
+        })
+        return s
+
+    def _dgram_bind(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        if s is None:
+            return None
+        addr = a[1] if len(a) > 1 else None
+        if isinstance(addr, JObject):
+            host, port = _extract_sock_addr(addr)
+            s.fields["$host"] = host
+            s.fields["$port"] = port or 49153
+        s.fields["_bound"] = 1
+        return None
+
+    def _dgram_connect(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        if s is None:
+            return None
+        if len(a) >= 3 and isinstance(a[2], int):
+            s.fields["_peer_host"] = _ia_init_host(a[1], "127.0.0.1")
+            s.fields["_peer_port"] = int(a[2])
+        elif len(a) >= 2 and isinstance(a[1], JObject):
+            ph, pp = _extract_sock_addr(a[1])
+            s.fields["_peer_host"] = ph
+            s.fields["_peer_port"] = pp
+        s.fields["_connected"] = 1
+        return None
+
     def _dgram_send(a):
+        if a and isinstance(a[0], JObject) and a[0].fields.get("_closed"):
+            raise DalvikException(
+                "java.net.SocketException: Socket is closed",
+                payload=JObject("Ljava/net/SocketException;", {"detailMessage": JString("Socket is closed"), "message": "Socket is closed"}),
+            )
         if len(a) > 1 and isinstance(a[1], JObject):
             host = _ia_init_host(a[1], "255.255.255.255")
             port = _ia_init_port(a[1], 0)
             body = bytes(a[1].fields.get("$data") or b"")
             _record_sock_ev("UDP", f"udp://{host}:{port}", body=body[:512])
         return None
-    stubs.register("Ljava/net/DatagramSocket;", "send", "(Ljava/net/DatagramPacket;)V", _dgram_send)
-    stubs.register("Ljava/net/MulticastSocket;", "send", "(Ljava/net/DatagramPacket;)V", _dgram_send)
+
+    def _dgram_recv(a):
+        s = a[0] if a and isinstance(a[0], JObject) else None
+        if s is not None and s.fields.get("_closed"):
+            raise DalvikException(
+                "java.net.SocketException: Socket is closed",
+                payload=JObject("Ljava/net/SocketException;", {"detailMessage": JString("Socket is closed"), "message": "Socket is closed"}),
+            )
+        host = _ia_init_host(s, "0.0.0.0")
+        port = _ia_init_port(s, 0)
+        ep_key = (host, port)
+        seen_eps = stubs.__dict__.setdefault("_udp_recv_logged_eps", set())
+        if ep_key not in seen_eps and (s is None or not s.fields.get("_udp_recv_logged")):
+            seen_eps.add(ep_key)
+            if s is not None:
+                s.fields["_udp_recv_logged"] = True
+            _record_sock_ev("UDP_RECV", f"udp://{host}:{port}", status_msg="UDP receive unavailable", status_code=0)
+        msg = "UDP receive unavailable in emulated mode"
+        raise DalvikException(
+            f"java.net.SocketException: {msg}",
+            payload=JObject("Ljava/net/SocketException;", {"detailMessage": JString(msg), "message": msg}),
+        )
+
+    for _dsc in ("Ljava/net/DatagramSocket;", "Ljava/net/MulticastSocket;"):
+        for _dsig in ("()V", "(I)V", "(ILjava/net/InetAddress;)V", "(Ljava/net/SocketAddress;)V"):
+            stubs.register(_dsc, "<init>", _dsig, _dgram_sock_init)
+        stubs.register(_dsc, "bind", "(Ljava/net/SocketAddress;)V", _dgram_bind)
+        stubs.register(_dsc, "connect", "(Ljava/net/InetAddress;I)V", _dgram_connect)
+        stubs.register(_dsc, "connect", "(Ljava/net/SocketAddress;)V", _dgram_connect)
+        stubs.register(_dsc, "disconnect", "()V", lambda a: a[0].fields.__setitem__("_connected", 0) if a and isinstance(a[0], JObject) else None)
+        stubs.register(_dsc, "close", "()V", lambda a: a[0].fields.__setitem__("_closed", 1) if a and isinstance(a[0], JObject) else None)
+        stubs.register(_dsc, "isClosed", "()Z", lambda a: int(a[0].fields.get("_closed", 0)) if a and isinstance(a[0], JObject) else 1)
+        stubs.register(_dsc, "isBound", "()Z", lambda a: int(a[0].fields.get("_bound", 1)) if a and isinstance(a[0], JObject) else 0)
+        stubs.register(_dsc, "isConnected", "()Z", lambda a: int(a[0].fields.get("_connected", 0)) if a and isinstance(a[0], JObject) else 0)
+        stubs.register(_dsc, "setReuseAddress", "(Z)V", lambda a: a[0].fields.__setitem__("_reuse", 1 if (len(a) > 1 and a[1]) else 0) if a and isinstance(a[0], JObject) else None)
+        stubs.register(_dsc, "getReuseAddress", "()Z", lambda a: int(a[0].fields.get("_reuse", 0)) if a and isinstance(a[0], JObject) else 0)
+        stubs.register(_dsc, "setBroadcast", "(Z)V", lambda a: a[0].fields.__setitem__("_broadcast", 1 if (len(a) > 1 and a[1]) else 0) if a and isinstance(a[0], JObject) else None)
+        stubs.register(_dsc, "getBroadcast", "()Z", lambda a: int(a[0].fields.get("_broadcast", 0)) if a and isinstance(a[0], JObject) else 0)
+        stubs.register(_dsc, "setSoTimeout", "(I)V", lambda a: a[0].fields.__setitem__("_so_timeout", int(a[1] or 0)) if len(a) > 1 and isinstance(a[0], JObject) else None)
+        stubs.register(_dsc, "getSoTimeout", "()I", lambda a: int(a[0].fields.get("_so_timeout", 0)) if a and isinstance(a[0], JObject) else 0)
+        stubs.register(_dsc, "getLocalAddress", "()Ljava/net/InetAddress;", lambda a: JObject("Ljava/net/InetAddress;", {"$host": _ia_init_host(a[0] if a else None, "0.0.0.0")}))
+        stubs.register(_dsc, "getLocalPort", "()I", lambda a: _ia_init_port(a[0] if a else None, 49153))
+        stubs.register(_dsc, "getLocalSocketAddress", "()Ljava/net/SocketAddress;", lambda a: JObject("Ljava/net/InetSocketAddress;", {"$host": _ia_init_host(a[0] if a else None, "0.0.0.0"), "$port": _ia_init_port(a[0] if a else None, 49153)}))
+        stubs.register(_dsc, "send", "(Ljava/net/DatagramPacket;)V", _dgram_send)
+        stubs.register(_dsc, "receive", "(Ljava/net/DatagramPacket;)V", _dgram_recv)
 
     _install_okhttp_retrofit_hook(stubs, _fire_direct, _s)
     return log
@@ -1630,7 +2550,7 @@ def _install_okhttp_retrofit_hook(stubs, fire_direct, s_fn):
         if not isinstance(req_cur, JObject):
             req_cur = _make_ok_request(active_vm, "GET", "", {}, b"")
         flds = req_cur.fields
-        resp = fire_direct(flds.get("$method", "GET"), flds.get("$url", ""), flds.get("$headers", {}), flds.get("$body", b""))
+        resp = fire_direct(flds.get("$method", "GET"), flds.get("$url", ""), flds.get("$headers", {}), flds.get("$body", b""), origin="java_hook_okhttp")
         return _make_ok_response(active_vm, req_cur, resp)
 
     def _run_okhttp_call(req_obj, interceptors, _vm=None):
