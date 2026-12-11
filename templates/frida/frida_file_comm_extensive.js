@@ -4,7 +4,7 @@
 // =========================================================================
 
 // WICHTIG: Ersetze den String mit deinem tatsächlichen App-Package!
-var TARGET_PACKAGE = "com.example.kueckbox"; 
+var TARGET_PACKAGE = "com.example.boxapp"; 
 var LOG_FILE_PATH = "/data/data/" + TARGET_PACKAGE + "/ghost.log";
 
 /**

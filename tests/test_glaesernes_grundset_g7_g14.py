@@ -592,7 +592,7 @@ def test_g12_flutter_elf64_deep_analyzer_and_rn_interactive_session(tmp_path):
     app_dir = tmp_path / "flutter_app"
     (app_dir / "lib" / "arm64-v8a").mkdir(parents=True)
     ro = (
-        b"package:virtuagym_mobile/login_screen.dart\x00"
+        b"package:fitapp_mobile/login_screen.dart\x00"
         b"package:flutter_bloc/bloc.dart\x00"
         b"LoginScreen\x00WorkoutBloc\x00query GetWorkouts\x00"
         b"plugins.flutter.io/shared_preferences\x00"
@@ -606,13 +606,13 @@ def test_g12_flutter_elf64_deep_analyzer_and_rn_interactive_session(tmp_path):
     assert deep["machine"] == 183
     assert ".rodata" in deep["sections"]
     assert "_kDartVmSnapshotData" in deep["kdart_symbols"]
-    assert "virtuagym_mobile" in deep["dart_packages"]
+    assert "fitapp_mobile" in deep["dart_packages"]
     assert "LoginScreen" in deep["dart_classes"] and "WorkoutBloc" in deep["dart_classes"]
     assert "query GetWorkouts" in deep["graphql_queries"]
     assert "https://api.demo.local/v2/workouts" in deep["rest_endpoints"]
 
     spec = extract_flutter_app_spec(str(app_dir))
-    assert "virtuagym_mobile" in spec["dart_packages"]
+    assert "fitapp_mobile" in spec["dart_packages"]
     assert "WorkoutBloc" in spec["dart_classes"]
 
     # Interactive React Native Session (Mount -> ChangeText -> Tap -> Fetch -> ViewTree + Yoga Box)

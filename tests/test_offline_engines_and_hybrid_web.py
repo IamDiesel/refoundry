@@ -221,8 +221,8 @@ def test_create_configuration_context_distinct_and_serversocket():
 def test_real_apks_no_stackoverflow_on_boot():
     for rel_dir in (
         os.path.join("com.arjonasoftware.babycam", "base_unpacked_apktool"),
-        os.path.join("com.alpicoolneutral.fridge.controller", "base_unpacked_apktool"),
-        os.path.join("com.datamars.kippynew", "base_unpacked_apktool"),
+        os.path.join("com.coolappneutral.fridge.controller", "base_unpacked_apktool"),
+        os.path.join("com.example.sampleflutter", "base_unpacked_apktool"),
     ):
         full = os.path.join(_ROOT, "source", rel_dir)
         if not os.path.isdir(full):

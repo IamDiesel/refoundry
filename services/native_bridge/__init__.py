@@ -1,6 +1,6 @@
 """native_bridge — generische Smali→Native-Auflösung (Strategie-Kette).
 
-IP-neutral: kennt kein LLU. Das Framework liefert Standard-Mangling +
+IP-neutral: kennt kein TGT. Das Framework liefert Standard-Mangling +
 declarative Transform-Regeln; Plugins steuern eigene Python-Strategien bei.
 
 Typische Nutzung (im Controller, Stufe 1):

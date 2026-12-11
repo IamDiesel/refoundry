@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """core.java.flutter_app_producer — Interaktive In-Phone-UI für Flutter-Apps & In-Phone-Browser.
 
-Erzeugt für Flutter-APKs (z. B. Kippy) direkt innerhalb des 380x800 Handy-Simulators einen
+Erzeugt für Flutter-APKs (z. B. Sample) direkt innerhalb des 380x800 Handy-Simulators einen
 interaktiven ViewTree auf Basis der echten App-Assets (Übersetzungen, Marken-PNGs, .env/JSON-Configs,
 Cognito-/GraphQL-/REST-Vorlagen) sowie einen integrierten In-Phone-Browser für WebViews & URLs.
 Kein Auslagern in externe Fenster; alle Netzwerkaktionen laufen über `stubs.net_fire` / `NetLog`.
@@ -119,7 +119,7 @@ def _pick_brand_images(fa_dir: str, brand_hint: str = "") -> Dict[str, str]:
         return ""
 
     return {
-        "logo": _match(("kippy_main_logo", "logo_1153", "logo_1152", "logo", "app_icon")),
+        "logo": _match(("sample_main_logo", "logo_1153", "logo_1152", "logo", "app_icon")),
         "hero": _match(("auth_screen", "splash", "cat_intro", "dog_intro")),
         "pet": _match(("dog_intro", "cat_intro", "device.png", "dog_banner", "cat.png")),
         "position": _match(("gps_banner", "geofence_educational", "geofence_instr", "localization", "position", "map")),
@@ -193,7 +193,7 @@ def extract_flutter_app_spec(app_root: str) -> Dict[str, Any]:
     pref_url_keys = (
         ("shop", "Shop"),
         ("support", "Support WebApp"),
-        ("kippy_support", "Hilfe-Center"),
+        ("sample_support", "Hilfe-Center"),
         ("tutorial_support", "Tutorials"),
         ("live_tracking", "Live-Tracking Guide"),
         ("geo", "Geofence Guide"),
@@ -261,7 +261,7 @@ def extract_flutter_app_spec(app_root: str) -> Dict[str, Any]:
     demo_email = ""
     for t in templates:
         if "petlink.demo@" in str(t):
-            demo_email = "petlink.demo@datamars.com"
+            demo_email = "petlink.demo@example.com"
             break
     aot_meta = _scan_libapp_aot_metadata(app_root)
     if not demo_email and aot_meta.get("demo_email"):

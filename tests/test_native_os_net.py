@@ -45,7 +45,7 @@ def _sockaddr_in(cpu, addr, host, port):
 
 # --------------------------------------------------------------------------
 def test_socket_connect_replay_recv():
-    resp = b"HTTP/1.1 200 OK\r\n\r\n{\"glucose\":120}"
+    resp = b"HTTP/1.1 200 OK\r\n\r\n{\"reading\":120}"
     eng = _booted(net_mode="replay", net_replay={"10.0.0.5:443": resp})
     cpu = eng.cpu
     fd = _svc(cpu, NR_SOCKET, 2, 1, 0)       # AF_INET, SOCK_STREAM
@@ -63,7 +63,7 @@ def test_send_logs_tx():
     eng = _booted()
     cpu = eng.cpu
     fd = _svc(cpu, NR_SOCKET, 2, 1, 0)
-    payload = b"GET /glucose HTTP/1.1\r\n\r\n"
+    payload = b"GET /reading HTTP/1.1\r\n\r\n"
     src = _SC
     cpu.m.wb(src, payload)
     n = _svc(cpu, NR_SENDTO, fd, src, len(payload), 0, 0, 0)

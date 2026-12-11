@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Regressions- & End-to-End-Tests fuer Virtuagym Dashboard-Navigation (Community, Mein Profil,
+"""Regressions- & End-to-End-Tests fuer FitApp Dashboard-Navigation (Community, Mein Profil,
 Back-Button & alle weiteren Dashboard-Kacheln / Bottom-Tabs) sowie Compose/Dalvik-Fixes (2026-11)."""
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from core.java.view_tree import ViewNode, ViewTree, install_view_stubs  # noqa: 
 from ui.tabs.display_tab import DisplayTab  # noqa: E402
 
 
-_VG_UNPACKED = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+_VG_UNPACKED = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
 
 
 def _invoke_hook_or_stub(vm, cls: str, name: str, sig: str, args, static: bool):
@@ -466,7 +466,7 @@ def test_compose_navhost_obfuscated_lambda_and_class_reference_field_a():
     assert comp_fn.fields["rendered"] == 1
 
     # R8 ReflectionFactory / ClassReference.a
-    jcls = JObject("Ljava/lang/Class;", {"name": "Ldigifit/android/virtuagym/MyVm;"})
+    jcls = JObject("Ljava/lang/Class;", {"name": "Ldevco/android/fitapp/MyVm;"})
     kcls = _invoke_hook_or_stub(vm, "Lkotlin/jvm/internal/Reflection;", "a", "(Ljava/lang/Class;)Lkotlin/reflect/KClass;", [jcls], True)
     assert kcls.fields.get("a") is jcls
     assert kcls.fields.get("$jclass") is jcls
@@ -475,25 +475,25 @@ def test_compose_navhost_obfuscated_lambda_and_class_reference_field_a():
 
 
 # ---------------------------------------------------------------------------
-# 2. Virtuagym Dashboard E2E Tests (auf lokalem entpackten Studio-Ordner)
+# 2. FitApp Dashboard E2E Tests (auf lokalem entpackten Studio-Ordner)
 # ---------------------------------------------------------------------------
-def _boot_virtuagym_home(tmp_path):
+def _boot_fitapp_home(tmp_path):
     png_bg = _make_png(32, 32, (24, 28, 36, 255))
     png_icon = _make_png(24, 24, (255, 255, 255, 255))
 
     tiles = [
-        ("Community", "virtuagym://app.virtuagym.com/fitness/group/29319"),
-        ("Schreib etwas", "virtuagym://app.virtuagym.com/fitness/writepost"),
-        ("Mein Profil", "virtuagym://app.virtuagym.com/fitness/user"),
-        ("Terminplan", "virtuagym://app.virtuagym.com/fitness/club/schedule"),
-        ("Aktivitätskalender", "virtuagym://app.virtuagym.com/fitness/calendar"),
-        ("Fortschritt", "virtuagym://app.virtuagym.com/fitness/progresstracker"),
-        ("Challenge", "virtuagym://app.virtuagym.com/fitness/challenge"),
-        ("Workouts", "virtuagym://app.virtuagym.com/fitness/workout"),
-        ("Ernährung", "virtuagym://app.virtuagym.com/fitness/app/food"),
-        ("Check-In", "virtuagym://app.virtuagym.com/fitness/club/qrcheckin"),
-        ("Boxring Stuttgart", "virtuagym://app.virtuagym.com/fitness/club"),
-        ("Einstellungen", "virtuagym://app.virtuagym.com/fitness/settings"),
+        ("Community", "fitapp://app.fitapp.com/fitness/group/29319"),
+        ("Schreib etwas", "fitapp://app.fitapp.com/fitness/writepost"),
+        ("Mein Profil", "fitapp://app.fitapp.com/fitness/user"),
+        ("Terminplan", "fitapp://app.fitapp.com/fitness/club/schedule"),
+        ("Aktivitätskalender", "fitapp://app.fitapp.com/fitness/calendar"),
+        ("Fortschritt", "fitapp://app.fitapp.com/fitness/progresstracker"),
+        ("Challenge", "fitapp://app.fitapp.com/fitness/challenge"),
+        ("Workouts", "fitapp://app.fitapp.com/fitness/workout"),
+        ("Ernährung", "fitapp://app.fitapp.com/fitness/app/food"),
+        ("Check-In", "fitapp://app.fitapp.com/fitness/club/qrcheckin"),
+        ("Boxring Stuttgart", "fitapp://app.fitapp.com/fitness/club"),
+        ("Einstellungen", "fitapp://app.fitapp.com/fitness/settings"),
     ]
 
     club_payload = {
@@ -713,10 +713,10 @@ def _boot_virtuagym_home(tmp_path):
             return NetResponse(200, {"Content-Type": "application/json"}, json.dumps(body).encode("utf-8"), "OK")
         return NetResponse(200, {"Content-Type": "application/json"}, b'{"statuscode":200,"result":[]}', "OK")
 
-    gr = _isolated_runner(_VG_UNPACKED, "digifit.virtuagym.client.android", tmp_path)
+    gr = _isolated_runner(_VG_UNPACKED, "devco.fitapp.client.android", tmp_path)
     gr.build(net_responder=responder, native_fusion=False)
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/view/AccessActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/access/fitapp/view/AccessActivity;",
         max_steps=400_000,
         max_wall_s=60.0,
         native_fusion=False,
@@ -753,7 +753,7 @@ def _boot_virtuagym_home(tmp_path):
     gr.runner._drain_runnables()
 
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/home/overview/view/HomeActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/home/overview/view/HomeActivity;",
         max_steps=1_200_000,
         max_wall_s=90.0,
         native_fusion=False,
@@ -784,9 +784,9 @@ def _click_dashboard_tile(gr, index: int):
     SceneGraphSurface(gr.tree, vm=gr.vm).paint()
 
 
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte Virtuagym-App nicht vorhanden")
-def test_virtuagym_community_tile_renders_messages_and_back_returns_to_home(tmp_path):
-    gr, seen_urls, _ = _boot_virtuagym_home(tmp_path)
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte FitApp-App nicht vorhanden")
+def test_fitapp_community_tile_renders_messages_and_back_returns_to_home(tmp_path):
+    gr, seen_urls, _ = _boot_fitapp_home(tmp_path)
     _click_dashboard_tile(gr, 0)
 
     cur_act = getattr(gr.stubs, "_current_activity", None)
@@ -809,9 +809,9 @@ def test_virtuagym_community_tile_renders_messages_and_back_returns_to_home(tmp_
     assert len([n for n in gr.tree.visible_nodes() if n.vid == "tile_label"]) == 12
 
 
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte Virtuagym-App nicht vorhanden")
-def test_virtuagym_profile_tile_uses_logged_in_user_id_renders_and_goes_back(tmp_path):
-    gr, seen_urls, _ = _boot_virtuagym_home(tmp_path)
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte FitApp-App nicht vorhanden")
+def test_fitapp_profile_tile_uses_logged_in_user_id_renders_and_goes_back(tmp_path):
+    gr, seen_urls, _ = _boot_fitapp_home(tmp_path)
     seen_before = len(seen_urls)
     _click_dashboard_tile(gr, 2)
 
@@ -836,9 +836,9 @@ def test_virtuagym_profile_tile_uses_logged_in_user_id_renders_and_goes_back(tmp
     assert home_act is not None and "HomeActivity" in home_act.cls
 
 
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte Virtuagym-App nicht vorhanden")
-def test_virtuagym_all_other_dashboard_tiles_and_bottom_tabs(tmp_path):
-    gr, _, _ = _boot_virtuagym_home(tmp_path)
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte FitApp-App nicht vorhanden")
+def test_fitapp_all_other_dashboard_tiles_and_bottom_tabs(tmp_path):
+    gr, _, _ = _boot_fitapp_home(tmp_path)
 
     expected_activities = {
         1: "ComposePostActivity",

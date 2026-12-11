@@ -452,7 +452,7 @@ class ReFrameworkApp(tk.Tk):
         self._has_custom_titlebar = False
         _use_custom = (
             os.environ.get("ANDRE_CUSTOM_TITLEBAR") == "1"
-            and not bool(os.environ.get("ANDRE_NATIVE_TITLEBAR") or os.environ.get("KIPPY_NATIVE_TITLEBAR"))
+            and not bool(os.environ.get("ANDRE_NATIVE_TITLEBAR") or os.environ.get("SAMPLE_NATIVE_TITLEBAR"))
         )
         if _use_custom:
             try:

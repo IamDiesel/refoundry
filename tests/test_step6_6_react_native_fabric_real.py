@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Schritt 6.6: React Native (`alpicool`, `ecoflow`, `LibreLinkUp`) im Profil `faithful`
+"""Schritt 6.6: React Native (`coolapp`, `deviceapp`, `SampleApp`) im Profil `faithful`
 auf `unicorn`: echte SO-Ladekette, Hermes/ReactInstance/Fabric-JNI und ehrlicher Stop ohne Producer-Attrappen.
 """
 from __future__ import annotations
@@ -15,9 +15,9 @@ from core.native.linker import get_linker
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 
 
-def test_step6_6_alpicool_executes_rn_hermes_fabric_in_faithful_unicorn():
+def test_step6_6_coolapp_executes_rn_hermes_fabric_in_faithful_unicorn():
     pytest.importorskip("unicorn")
-    app_dir = _REPO / "source" / "com.alpicoolneutral.fridge.controller" / "base_unpacked_apktool"
+    app_dir = _REPO / "source" / "com.coolappneutral.fridge.controller" / "base_unpacked_apktool"
     if not app_dir.is_dir():
         pytest.skip(f"APK-Verzeichnis fehlt: {app_dir}")
     scfg = SeamConfig.from_profile("faithful")
@@ -56,8 +56,8 @@ def test_step6_6_alpicool_executes_rn_hermes_fabric_in_faithful_unicorn():
 @pytest.mark.parametrize(
     "pkg,min_libs,min_natives",
     [
-        ("com.ecoflow", 3, 70),
-        ("org.nativescript.LibreLinkUp", 2, 0),
+        ("com.deviceapp", 3, 70),
+        ("org.nativescript.SampleApp", 2, 0),
     ],
 )
 def test_step6_6_rn_apps_bounded_and_honest_on_unicorn(pkg, min_libs, min_natives):

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Regressions- & End-to-End-Tests fuer AtomicReferenceArray/Unsafe-CAS, java.time-Pattern-Parsing,
-ConstraintLayout-Ratio-Anker sowie Virtuagym-Custom-Home-Screen & GlucoBridge-Login/Graph (2026-11)."""
+ConstraintLayout-Ratio-Anker sowie FitApp-Custom-Home-Screen & BridgeApp-Login/Graph (2026-11)."""
 from __future__ import annotations
 
 import datetime
@@ -28,8 +28,8 @@ from core.java.view_tree import ViewNode, ViewTree, install_view_stubs, paint_co
 from core.java.virtual_clock import format_java_pattern, seed_calendar_statics  # noqa: E402
 
 
-_VG_UNPACKED = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
-_GB_UNPACKED = os.path.join(_ROOT, "source", "de.glucobridge.app", "base_unpacked_apktool")
+_VG_UNPACKED = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
+_GB_UNPACKED = os.path.join(_ROOT, "source", "de.bridgeapp.app", "base_unpacked_apktool")
 
 
 def _invoke_hook_or_stub(vm, cls: str, name: str, sig: str, args, static: bool):
@@ -365,10 +365,10 @@ def test_view_stubs_do_not_hijack_cursor_or_jsonarray_get_string(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 2. Virtuagym: Club-Sync (v0/club + mobile_app/settings) & Custom Home Screen
+# 2. FitApp: Club-Sync (v0/club + mobile_app/settings) & Custom Home Screen
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte Virtuagym-App nicht vorhanden")
-def test_virtuagym_club_sync_and_custom_home_screen_layout(tmp_path):
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte FitApp-App nicht vorhanden")
+def test_fitapp_club_sync_and_custom_home_screen_layout(tmp_path):
     png_bg = _make_png(32, 32, (24, 28, 36, 255))
     png_icon = _make_png(24, 24, (255, 255, 255, 255))
 
@@ -427,7 +427,7 @@ def test_virtuagym_club_sync_and_custom_home_screen_layout(tmp_path):
                         "home_screen_picture_android": f"icon_{i + 1}.png",
                         "item_background_color": "00000000",
                         "pro_only": 0,
-                        "android_link": f"virtuagym://app.virtuagym.com/fitness/tile{i + 1}",
+                        "android_link": f"fitapp://app.fitapp.com/fitness/tile{i + 1}",
                         "deleted": 0,
                     }
                     for i in range(12)
@@ -471,10 +471,10 @@ def test_virtuagym_club_sync_and_custom_home_screen_layout(tmp_path):
             return NetResponse(200, {"Content-Type": "application/json"}, json.dumps(club_payload).encode("utf-8"), "OK")
         return NetResponse(200, {"Content-Type": "application/json"}, b'{"statuscode":200,"result":[]}', "OK")
 
-    gr = _isolated_runner(_VG_UNPACKED, "digifit.virtuagym.client.android", tmp_path)
+    gr = _isolated_runner(_VG_UNPACKED, "devco.fitapp.client.android", tmp_path)
     gr.build(net_responder=responder, native_fusion=False)
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/view/AccessActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/access/fitapp/view/AccessActivity;",
         max_steps=400_000,
         max_wall_s=60.0,
         native_fusion=False,
@@ -515,7 +515,7 @@ def test_virtuagym_club_sync_and_custom_home_screen_layout(tmp_path):
     assert any("v1/club/mine/mobile_app/settings" in u for u in seen_urls)
 
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/home/overview/view/HomeActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/home/overview/view/HomeActivity;",
         max_steps=1_200_000,
         max_wall_s=90.0,
         native_fusion=False,
@@ -558,17 +558,17 @@ def test_virtuagym_club_sync_and_custom_home_screen_layout(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 3. GlucoBridge: Cold Start Light Mode -> Login -> Graph ComposeCanvas
+# 3. BridgeApp: Cold Start Light Mode -> Login -> Graph ComposeCanvas
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not os.path.isdir(_GB_UNPACKED), reason="Entpackte GlucoBridge-App nicht vorhanden")
-def test_glucobridge_login_and_glucose_chart_canvas(tmp_path):
-    gr = _isolated_runner(_GB_UNPACKED, "de.glucobridge.app", tmp_path)
+@pytest.mark.skipif(not os.path.isdir(_GB_UNPACKED), reason="Entpackte BridgeApp-App nicht vorhanden")
+def test_bridgeapp_login_and_reading_chart_canvas(tmp_path):
+    gr = _isolated_runner(_GB_UNPACKED, "de.bridgeapp.app", tmp_path)
 
     def responder(req):
         url = getattr(req, "url", "") or ""
         now_ms = int(gr.stubs.current_time_ms(advance=False))
         now_dt = datetime.datetime.fromtimestamp(now_ms / 1000.0, tz=datetime.timezone.utc).replace(tzinfo=None)
-        if "/llu/auth/login" in url:
+        if "/tgt/auth/login" in url:
             body = {
                 "status": 0,
                 "data": {
@@ -577,7 +577,7 @@ def test_glucobridge_login_and_glucose_chart_canvas(tmp_path):
                 },
             }
             return NetResponse(200, {"Content-Type": "application/json"}, json.dumps(body).encode("utf-8"), "OK")
-        if url.endswith("/llu/connections"):
+        if url.endswith("/tgt/connections"):
             body = {
                 "status": 0,
                 "data": [
@@ -585,7 +585,7 @@ def test_glucobridge_login_and_glucose_chart_canvas(tmp_path):
                         "patientId": "syn-pat-1",
                         "firstName": "Demo",
                         "lastName": "User",
-                        "glucoseMeasurement": {
+                        "readingMeasurement": {
                             "Timestamp": format_java_pattern(now_dt, "M/d/yyyy h:mm:ss a"),
                             "ValueInMgPerDl": 118,
                             "TrendArrow": 3,
@@ -611,7 +611,7 @@ def test_glucobridge_login_and_glucose_chart_canvas(tmp_path):
                 "data": {
                     "connection": {
                         "patientId": "syn-pat-1",
-                        "glucoseMeasurement": {
+                        "readingMeasurement": {
                             "Timestamp": format_java_pattern(now_dt, "M/d/yyyy h:mm:ss a"),
                             "ValueInMgPerDl": 118,
                             "TrendArrow": 3,
@@ -650,7 +650,7 @@ def test_glucobridge_login_and_glucose_chart_canvas(tmp_path):
 
     vis3 = gr.tree.visible_nodes()
     texts3 = [n.text.strip() for n in vis3 if (n.text or "").strip()]
-    assert "GlucoBridge" in texts3
+    assert "BridgeApp" in texts3
     assert "⚙" in texts3
     assert "118" in texts3
     assert "→" in texts3
@@ -684,7 +684,7 @@ def test_compose_box_overlap_and_column_tail_spacer_grouping():
     mid_box = ViewNode(cls="LinearLayout", props={"orientation": "vertical", "compose_kind": "Box", "layout_weight": 1.0})
     canvas = ViewNode(cls="ComposeCanvas", props={"$fill_max_h": True, "h": 220})
     card = ViewNode(cls="LinearLayout", props={"orientation": "vertical", "role": "card"})
-    card.add(ViewNode(cls="TextView", text="Virtuagym now"))
+    card.add(ViewNode(cls="TextView", text="FitApp now"))
     card.add(ViewNode(cls="TextView", text="Your new workout plan is ready!"))
     mid_box.add(canvas)
     mid_box.add(card)
@@ -717,12 +717,12 @@ def test_compose_box_overlap_and_column_tail_spacer_grouping():
     assert 0 <= my - (ay + ah) <= 30
 
 
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte Virtuagym-App nicht vorhanden")
-def test_virtuagym_notification_permission_maybe_later_visible_and_clickable(tmp_path):
-    gr = _isolated_runner(_VG_UNPACKED, "digifit.virtuagym.client.android", tmp_path)
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte FitApp-App nicht vorhanden")
+def test_fitapp_notification_permission_maybe_later_visible_and_clickable(tmp_path):
+    gr = _isolated_runner(_VG_UNPACKED, "devco.fitapp.client.android", tmp_path)
     gr.build(native_fusion=False)
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/notification/FitnessNotificationPermissionActivity;",
+        entry="Ldevco/android/fitapp/presentation/notification/FitnessNotificationPermissionActivity;",
         max_steps=800_000,
         max_wall_s=60.0,
         native_fusion=False,

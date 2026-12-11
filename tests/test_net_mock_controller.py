@@ -19,20 +19,20 @@ _Ctl.net_mocks = DebuggerController.net_mocks
 
 def test_add_and_list_mock():
     c = _Ctl()
-    key = c.add_net_mock("https://api/glucose", 200, '{"v":112}', method="POST")
-    assert key == "POST https://api/glucose"
+    key = c.add_net_mock("https://api/reading", 200, '{"v":112}', method="POST")
+    assert key == "POST https://api/reading"
     assert isinstance(c._net_responder, ReplayResponder)
     assert key in c.net_mocks()
     # Responder liefert den Mock
-    resp = c._net_responder(NetRequest("POST", "https://api/glucose", {}, b""))
+    resp = c._net_responder(NetRequest("POST", "https://api/reading", {}, b""))
     assert resp.code == 200
     assert b"112" in resp.body
 
 
 def test_substring_mock_and_clear():
     c = _Ctl()
-    c.add_net_mock("/glucose", 503, "", method=None)
-    resp = c._net_responder(NetRequest("GET", "https://host/v1/glucose/now", {}, b""))
+    c.add_net_mock("/reading", 503, "", method=None)
+    resp = c._net_responder(NetRequest("GET", "https://host/v1/reading/now", {}, b""))
     assert resp.code == 503
     c.clear_net_mocks()
     assert c.net_mocks() == {}

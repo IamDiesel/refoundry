@@ -63,7 +63,7 @@ def test_top_titlebar_integrates_context_and_ki_controls():
     root.withdraw()
     try:
         # Stub minimal attributes expected by _build_ki_bar / _build_global_context_bar
-        root.cfg = SimpleNamespace(config={"APP_PACKAGE": "com.example.kueckbox"})
+        root.cfg = SimpleNamespace(config={"APP_PACKAGE": "com.example.boxapp"})
         root._win_taskbar_fix = lambda: None
         root._win_dwm_chrome = lambda: None
         root._win_add_resize_grips = lambda: None

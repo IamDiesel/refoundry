@@ -7959,7 +7959,7 @@ def install_view_stubs(stubs, app_root=None, on_navigate=None):
                     _record_web_event("custom_tabs", u)
                     return True, None
                 return True, (None if sig.endswith(")V") else recv)
-            # Generische Dialoge (z.B. Virtuagym OkDialog / AlertDialog)
+            # Generische Dialoge (z.B. FitApp OkDialog / AlertDialog)
             if name == "show" and sig == "()V" and ("Dialog" in (recv.cls or "") or _vm._is_subclass(recv.cls, "Landroid/app/Dialog;")):
                 return True, _generic_show(logical)
             if name in ("dismiss", "cancel") and sig == "()V" and ("Dialog" in (recv.cls or "") or _vm._is_subclass(recv.cls, "Landroid/app/Dialog;")):

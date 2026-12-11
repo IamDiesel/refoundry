@@ -21,8 +21,8 @@ from services.native_emu_service import NativeEmuService
 
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-LIBNATIVE_PATH = _REPO_ROOT / "source/com.ecoflow/base_unpacked_apktool/lib/arm64-v8a/libnative-lib.so"
-LIBMMKV_PATH = _REPO_ROOT / "source/com.ecoflow/base_unpacked_apktool/lib/arm64-v8a/libmmkv.so"
+LIBNATIVE_PATH = _REPO_ROOT / "source/com.deviceapp/base_unpacked_apktool/lib/arm64-v8a/libnative-lib.so"
+LIBMMKV_PATH = _REPO_ROOT / "source/com.deviceapp/base_unpacked_apktool/lib/arm64-v8a/libmmkv.so"
 
 _SP_INIT = 0x7FF00000
 _CODE_BASE = 0x400000
@@ -151,7 +151,7 @@ def test_real_apk_libnative_and_libmmkv_zero_diff():
     eng_a, eng_u = _make_pair()
     key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
     iv = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
-    plain = b"EcoFlow-ARM64-Diff-Payload-01234"  # 32 Bytes
+    plain = b"DeviceApp-ARM64-Diff-Payload-01234"  # 32 Bytes
     results = []
     for eng in (eng_a, eng_u):
         ffi = NativeFfiService(publish=False)

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """tests/test_testing_feedback_fixes.py — Verifikation der 6 Testing-Feedback-Punkte:
-1. Branding: "Android RE Patching Framework" statt "Kippy RE V8"
+1. Branding: "Android RE Patching Framework" statt "Sample RE V8"
 2. Babycam Einstellungsmenü: Kategorien, Switches, korrekte Ausrichtung & Toggle-Interaktion
-3. Virtuagym Login: Pattern/Matcher/Locale/CASE_INSENSITIVE_ORDER + 200 Navigation + 401 Dialog
-4. Kippy Netz-Transparenz & Browser/Inspect: Statische Asset-URLs, WebView-Hooks, DOM/API-Inspektor, Native-Socket-Sync
+3. FitApp Login: Pattern/Matcher/Locale/CASE_INSENSITIVE_ORDER + 200 Navigation + 401 Dialog
+4. Sample Netz-Transparenz & Browser/Inspect: Statische Asset-URLs, WebView-Hooks, DOM/API-Inspektor, Native-Socket-Sync
 5. Vereinheitlichter Multi-Tool-Favoritenmanager: LibForge/LibCarve/Smali/Hex/Lib-Replace + Kombinieren + MCP-Parität
 """
 from __future__ import annotations
@@ -22,13 +22,13 @@ if _ROOT not in sys.path:
 # ---------------------------------------------------------------------------
 # 1. Branding ("Android RE Patching Framework")
 # ---------------------------------------------------------------------------
-def test_branding_gui_title_and_no_kippy_re():
+def test_branding_gui_title_and_no_sample_re():
     gui_path = os.path.join(_ROOT, "gui.py")
     with open(gui_path, encoding="utf-8") as f:
         src = f.read()
     assert "Android RE Patching Framework" in src
-    assert "Kippy RE V8" not in src
-    assert "Kippy RE-Framework" not in src
+    assert "Sample RE V8" not in src
+    assert "Sample RE-Framework" not in src
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +97,7 @@ def test_babycam_settings_menu_layout_and_switch_toggle():
 
 
 # ---------------------------------------------------------------------------
-# 3. Virtuagym Login + Java Regex / Locale / CASE_INSENSITIVE_ORDER
+# 3. FitApp Login + Java Regex / Locale / CASE_INSENSITIVE_ORDER
 # ---------------------------------------------------------------------------
 def test_java_regex_locale_and_case_insensitive_stubs():
     from core.java.dalvik import DalvikVM, JString
@@ -131,16 +131,16 @@ def test_java_regex_locale_and_case_insensitive_stubs():
                      (cmp_obj, JString("Content-Type"), JString("content-type"))) == 0
 
 
-def test_virtuagym_login_200_navigates_and_401_shows_dialog():
-    vg_root = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+def test_fitapp_login_200_navigates_and_401_shows_dialog():
+    vg_root = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
     if not os.path.isdir(vg_root):
-        pytest.skip("Virtuagym APK nicht lokal entpackt vorhanden")
+        pytest.skip("FitApp APK nicht lokal entpackt vorhanden")
 
     from core.java.glass_runner import GlassAppRunner
     from core.java.net_recorder import NetResponse
     from core.java.surface import SceneGraphSurface
 
-    entry = "Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/view/AccessActivity;"
+    entry = "Ldevco/android/fitapp/presentation/screen/access/fitapp/view/AccessActivity;"
 
     def _run_login(status_code: int):
         def responder(_req):
@@ -208,9 +208,9 @@ def test_virtuagym_login_200_navigates_and_401_shows_dialog():
 
 
 # ---------------------------------------------------------------------------
-# 4. Kippy Netz-Transparenz & Browser/Inspect + Native-Socket-Sync
+# 4. Sample Netz-Transparenz & Browser/Inspect + Native-Socket-Sync
 # ---------------------------------------------------------------------------
-def test_kippy_runtime_labels_webview_capture_and_inspector(tmp_path):
+def test_sample_runtime_labels_webview_capture_and_inspector(tmp_path):
     from core.java.app_runtime import inspect_engine_details
     from core.java.dalvik import DalvikVM, JObject, JString
     from core.java.dex_loader import AndroidStubs
@@ -222,7 +222,7 @@ def test_kippy_runtime_labels_webview_capture_and_inspector(tmp_path):
     # 4a) Statische Flutter Asset-URLs klar als 0 Live-Calls markiert
     cfg_dir = tmp_path / "assets" / "flutter_assets" / "assets"
     cfg_dir.mkdir(parents=True)
-    (cfg_dir / ".env").write_text("BASE_URL=https://api.kippy.example/v1\n", encoding="utf-8")
+    (cfg_dir / ".env").write_text("BASE_URL=https://api.sample.example/v1\n", encoding="utf-8")
     details = inspect_engine_details(str(tmp_path))
     assert any("Statische Asset-URLs (0 Live-Calls):" in ln for ln in details)
 
@@ -234,27 +234,27 @@ def test_kippy_runtime_labels_webview_capture_and_inspector(tmp_path):
     handled = False
     for mh in vm._method_hooks:
         ok_h, _res = mh("Landroid/webkit/WebView;", "Landroid/webkit/WebView;", "loadUrl", "(Ljava/lang/String;)V",
-                        [wv, JString("https://app.kippy.eu/login")], False, vm)
+                        [wv, JString("https://app.sample.eu/login")], False, vm)
         if ok_h:
             handled = True
             break
     assert handled is True
     assert len(tree.web_events) == 1
-    assert tree.web_events[0]["url"] == "https://app.kippy.eu/login"
+    assert tree.web_events[0]["url"] == "https://app.sample.eu/login"
 
     # 4c) WebViewInspectorService DOM/Links/Forms/API-Extraktion auf lokalem HTML-Fixture
-    html = """<!doctype html><html><head><title>Kippy Web Login</title></head><body>
+    html = """<!doctype html><html><head><title>Sample Web Login</title></head><body>
     <form action="/oauth/token" method="POST"><input name="email" type="email"/><button type="submit">Anmelden</button></form>
-    <a href="https://api.kippy.eu/v2/pets">Pets</a>
-    <script>fetch("https://api.kippy.eu/v2/auth/session", {method:"POST"});</script>
+    <a href="https://api.sample.eu/v2/pets">Pets</a>
+    <script>fetch("https://api.sample.eu/v2/auth/session", {method:"POST"});</script>
     </body></html>"""
-    html_path = tmp_path / "kippy_login.html"
+    html_path = tmp_path / "sample_login.html"
     html_path.write_text(html, encoding="utf-8")
     p_info = WebViewInspectorService().fetch_and_inspect(str(html_path))
     assert p_info["ok"] is True
-    assert p_info["title"] == "Kippy Web Login"
+    assert p_info["title"] == "Sample Web Login"
     assert len(p_info["forms"]) == 1 and p_info["forms"][0]["action"].endswith("/oauth/token")
-    assert any("api.kippy.eu/v2/auth/session" in u for u in p_info["api_urls"])
+    assert any("api.sample.eu/v2/auth/session" in u for u in p_info["api_urls"])
 
     # 4d) Native Socket Sync in DebuggerController
     ctrl = DebuggerController.__new__(DebuggerController)
@@ -439,9 +439,9 @@ def test_unified_favorites_dialog_tk_smoke(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 6. Kippy (Flutter) + In-Phone Browser direkt in der 380x800 Handy-Simulation
+# 6. Sample (Flutter) + In-Phone Browser direkt in der 380x800 Handy-Simulation
 # ---------------------------------------------------------------------------
-def test_kippy_renders_interactive_ui_in_phone_and_logs_network(tmp_path):
+def test_sample_renders_interactive_ui_in_phone_and_logs_network(tmp_path):
     from core.java.app_runtime import is_unrendered_surface_shell
     from core.java.glass_runner import GlassAppRunner
     from core.java.net_recorder import NetResponse
@@ -451,7 +451,7 @@ def test_kippy_renders_interactive_ui_in_phone_and_logs_network(tmp_path):
     mini = tmp_path / "mini_flutter"
     (mini / "lib" / "arm64-v8a").mkdir(parents=True)
     (mini / "lib" / "arm64-v8a" / "libflutter.so").write_bytes(b"\x7fELF")
-    (mini / "lib" / "arm64-v8a" / "libapp.so").write_bytes(b"\x7fELFpetlink.demo@datamars.com")
+    (mini / "lib" / "arm64-v8a" / "libapp.so").write_bytes(b"\x7fELFpetlink.demo@example.com")
     tr_dir = mini / "assets" / "flutter_assets" / "assets" / "translations"
     tr_dir.mkdir(parents=True)
     (mini / "assets" / "flutter_assets" / ".env.prod").write_text(
@@ -484,7 +484,7 @@ def test_kippy_renders_interactive_ui_in_phone_and_logs_network(tmp_path):
         if "cognito" in req.url:
             return NetResponse(200, {"Content-Type": "application/json", "X-Glass-Source": "mock-rule"},
                                json.dumps({"AuthenticationResult": {"AccessToken": "tok-123"}}).encode("utf-8"), "OK")
-        if "shop." in req.url or "kippy.eu" in req.url:
+        if "shop." in req.url or "sample.eu" in req.url:
             html = "<html><head><title>In-Phone Shop</title></head><body><h1>Hallo Handy</h1><a href='https://shop.demo.invalid/cat'>Katalog</a></body></html>"
             return NetResponse(200, {"Content-Type": "text/html", "X-Glass-Source": "mock-rule"}, html.encode("utf-8"), "OK")
         return NetResponse(200, {"Content-Type": "application/json", "X-Glass-Source": "mock-rule"},
@@ -530,10 +530,10 @@ def test_kippy_renders_interactive_ui_in_phone_and_logs_network(tmp_path):
 
     _exercise(str(mini), "Willkommen bei DemoPet", expect_images=False)
 
-    # 6b) Reales entpacktes Kippy (falls im Workspace vorhanden)
-    kippy_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "source", "com.datamars.kippynew", "base_unpacked_apktool")
-    if os.path.isdir(kippy_root):
-        _exercise(kippy_root, "Willkommen bei Kippy", expect_images=True)
+    # 6b) Reales entpacktes Sample (falls im Workspace vorhanden)
+    sample_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "source", "com.example.sampleflutter", "base_unpacked_apktool")
+    if os.path.isdir(sample_root):
+        _exercise(sample_root, "Willkommen bei Sample", expect_images=True)
 
 
 def test_display_tab_browser_stays_inside_phone_canvas(tmp_path):
@@ -546,7 +546,7 @@ def test_display_tab_browser_stays_inside_phone_canvas(tmp_path):
     p2.write_text("<html><head><title>Tracker Details</title></head><body><p>GPS aktiv</p></body></html>", encoding="utf-8")
     p1 = tmp_path / "shop.html"
     p1.write_text(
-        f'<html><head><title>Shop Start</title></head><body><h1>Kippy Portal</h1><a href="{p2.as_uri()}">Details öffnen</a></body></html>',
+        f'<html><head><title>Shop Start</title></head><body><h1>Sample Portal</h1><a href="{p2.as_uri()}">Details öffnen</a></body></html>',
         encoding="utf-8",
     )
 
@@ -584,7 +584,7 @@ def test_display_tab_browser_stays_inside_phone_canvas(tmp_path):
 
             cmds = paint_commands(dt.tree)
             txts = [c.get("text", "") for c in cmds if c.get("op") == "text"]
-            assert any("Shop Start" in t or "Kippy Portal" in t for t in txts)
+            assert any("Shop Start" in t or "Sample Portal" in t for t in txts)
 
             # Link-Tap navigiert innerhalb desselben Handy-Canvas zur Detailseite
             link_btn = dt.tree.root.find("browser_link_0")
@@ -610,7 +610,7 @@ def test_display_tab_browser_stays_inside_phone_canvas(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 6. Virtuagym Onboarding (ViewPager2 + ConstraintLayout + Slider + subSequence)
+# 6. FitApp Onboarding (ViewPager2 + ConstraintLayout + Slider + subSequence)
 # ---------------------------------------------------------------------------
 def test_viewpager2_fragment_adapter_and_subsequence_unit():
     from core.java.dalvik import DalvikVM, JObject, JString
@@ -685,16 +685,16 @@ def test_viewpager2_fragment_adapter_and_subsequence_unit():
     assert ok_t1 and got1 is f1_obj
 
 
-def test_virtuagym_onboarding_viewpager2_questions_and_next_navigation():
-    vg_root = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+def test_fitapp_onboarding_viewpager2_questions_and_next_navigation():
+    vg_root = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
     if not os.path.isdir(vg_root):
-        pytest.skip("Virtuagym APK nicht lokal entpackt vorhanden")
+        pytest.skip("FitApp APK nicht lokal entpackt vorhanden")
 
     from core.java.glass_runner import GlassAppRunner
     from core.java.net_recorder import NetResponse
     from core.java.surface import SceneGraphSurface
 
-    entry = "Ldigifit/android/virtuagym/presentation/screen/onboarding/view/FitnessOnboardingActivity;"
+    entry = "Ldevco/android/fitapp/presentation/screen/onboarding/view/FitnessOnboardingActivity;"
     gr = GlassAppRunner(vg_root, zone="original")
     gr.build(net_responder=lambda _r: NetResponse(200, {}, b"{}", "OK"), native_fusion=False)
     gr.run(entry=entry, max_steps=600000, native_fusion=False)
@@ -827,7 +827,7 @@ def test_debugger_net_tab_has_vertical_resizable_panedwindow(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 8. Virtuagym Startscreen-Fidelity, Spinner-Vektorbogen & Coroutine-Hang-Fix
+# 8. FitApp Startscreen-Fidelity, Spinner-Vektorbogen & Coroutine-Hang-Fix
 # ---------------------------------------------------------------------------
 def test_atomic_field_updater_null_cas_and_vector_open_arc_unit(tmp_path):
     import io
@@ -894,10 +894,10 @@ def test_atomic_field_updater_null_cas_and_vector_open_arc_unit(tmp_path):
     assert max(im.getpixel((px, py))[3] for px in range(im.width) for py in range(im.height)) > 0
 
 
-def test_virtuagym_startup_layout_and_loading_intake_no_hang():
-    vg_root = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+def test_fitapp_startup_layout_and_loading_intake_no_hang():
+    vg_root = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
     if not os.path.isdir(vg_root):
-        pytest.skip("Virtuagym APK nicht lokal entpackt vorhanden")
+        pytest.skip("FitApp APK nicht lokal entpackt vorhanden")
 
     from core.java.glass_runner import GlassAppRunner
     from core.java.net_recorder import NetResponse
@@ -907,7 +907,7 @@ def test_virtuagym_startup_layout_and_loading_intake_no_hang():
     gr = GlassAppRunner(vg_root, zone="original")
     gr.build(net_responder=lambda _r: NetResponse(200, {}, b"{}", "OK"), native_fusion=False)
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/view/AccessActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/access/fitapp/view/AccessActivity;",
         max_steps=600000,
         native_fusion=False,
     )
@@ -944,7 +944,7 @@ def test_virtuagym_startup_layout_and_loading_intake_no_hang():
     gr2 = GlassAppRunner(vg_root, zone="original")
     gr2.build(net_responder=lambda _r: NetResponse(200, {}, b"{}", "OK"), native_fusion=False)
     res2 = gr2.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/onboarding/loading/view/LoadingIntakeActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/onboarding/loading/view/LoadingIntakeActivity;",
         max_steps=600000,
         native_fusion=False,
     )
@@ -968,7 +968,7 @@ def test_virtuagym_startup_layout_and_loading_intake_no_hang():
 
 
 # ---------------------------------------------------------------------------
-# 9. Intent Extras/Flags, GridLayoutManager, Tint, Compose Isolation & Virtuagym Flow
+# 9. Intent Extras/Flags, GridLayoutManager, Tint, Compose Isolation & FitApp Flow
 # ---------------------------------------------------------------------------
 def test_intent_extras_flags_grid_and_compose_isolation_unit():
     from core.java.dalvik import DalvikVM, JObject, JString
@@ -1100,10 +1100,10 @@ def test_intent_extras_flags_grid_and_compose_isolation_unit():
     assert any(ch.text == "Embedded Card" for ch in cv_node.walk())
 
 
-def test_virtuagym_goal_grid_notification_pro_close_and_home():
-    vg_root = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+def test_fitapp_goal_grid_notification_pro_close_and_home():
+    vg_root = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
     if not os.path.isdir(vg_root):
-        pytest.skip("Virtuagym APK nicht lokal entpackt vorhanden")
+        pytest.skip("FitApp APK nicht lokal entpackt vorhanden")
 
     from core.java.glass_runner import GlassAppRunner
     from core.java.net_recorder import NetResponse
@@ -1124,7 +1124,7 @@ def test_virtuagym_goal_grid_notification_pro_close_and_home():
     gr1 = GlassAppRunner(vg_root, zone="original")
     gr1.build(net_responder=lambda _r: NetResponse(200, {}, b"{}", "OK"), native_fusion=False)
     gr1.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/onboarding/view/FitnessOnboardingActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/onboarding/view/FitnessOnboardingActivity;",
         max_steps=600000,
         native_fusion=False,
     )
@@ -1162,7 +1162,7 @@ def test_virtuagym_goal_grid_notification_pro_close_and_home():
     gr2 = GlassAppRunner(vg_root, zone="original")
     gr2.build(net_responder=lambda _r: NetResponse(200, {}, b"{}", "OK"), native_fusion=False)
     gr2.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/onboarding/loading/view/LoadingIntakeActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/onboarding/loading/view/LoadingIntakeActivity;",
         max_steps=600000,
         native_fusion=False,
     )
@@ -1195,11 +1195,11 @@ def test_virtuagym_goal_grid_notification_pro_close_and_home():
     # 3) Eingeloggte HomeActivity erhaelt CoordinatorLayout + BottomNavigation trotz ComposeViews
     gr3 = GlassAppRunner(vg_root, zone="original")
     gr3.build(net_responder=lambda _r: NetResponse(200, {}, b"{}", "OK"), native_fusion=False)
-    vp = gr3.stubs._prefs_store.setdefault("VirtuaGym.prefs", {})
+    vp = gr3.stubs._prefs_store.setdefault("FitApp.prefs", {})
     vp["profile.authtype"] = JString("authtype.vg_oauth")
     vp["profile.userid"] = 12345
     gr3.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/home/overview/view/HomeActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/home/overview/view/HomeActivity;",
         max_steps=600000,
         native_fusion=False,
     )

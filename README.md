@@ -1,5 +1,7 @@
 # refoundry - Android RE Research Framework
 
+<p align="center"><img src="assets/logo.png" width="320" alt="refoundry logo"></p>
+
 A Python-based automation utility designed for Android reverse engineering workflows.
 
 This application automates the sequential execution of unpacking, binary hex patching, native library replacements, Smali modification, repackaging, cryptographic signing, ADB sideloading, and logcat tracing. It facilitates the local integration of static code analysis, dynamic instrumentation (Frida), and MITM proxying for applications, including native Java/Kotlin builds and Dart AOT-compiled (Flutter) applications. It additionally exposes an **MCP server** for controlled AI-agent operation (see §4.10).
@@ -271,7 +273,7 @@ An integrated graphical file manager leveraging the `run-as` binary wrapper via 
 
 ### 4.7 Test Management & History Tracker
 
-Automatically records test sessions, including the deployed configurations, applied patches, and environmental observations. Data is retained persistently in `RE_History.json` and a SQLite Database. The framework also generates aggregated Markdown reports (`Kippy_RE_Log.md`) compiling injected codes and testing results suitable for vulnerability disclosures and documentation.
+Automatically records test sessions, including the deployed configurations, applied patches, and environmental observations. Data is retained persistently in `RE_History.json` and a SQLite Database. The framework also generates aggregated Markdown reports (`Sample_RE_Log.md`) compiling injected codes and testing results suitable for vulnerability disclosures and documentation.
 ### 4.8 LibForge (Native Lib Builder)
 
 Ergänzt den „Native Lib Replacer" um das **Erstellen, Kompilieren, Importieren und additive

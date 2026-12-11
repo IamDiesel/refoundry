@@ -65,7 +65,7 @@ For steps that execute raw terminal commands (`"type": "cmd"`), the framework pr
 Here are the available dynamic macros you can use inside your JSON configurations:
 
 * **`{BASE_DIR}`**:
-The absolute root directory of your current Kippy-RE workspace.
+The absolute root directory of your current Sample-RE workspace.
 
 
 * **`{APP_PACKAGE}`**:

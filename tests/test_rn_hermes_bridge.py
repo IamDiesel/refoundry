@@ -32,7 +32,7 @@ def test_host_commit_builds_surface_and_routes_turbomodules():
         surface = c.run_until_ready()
         assert surface is not None
         texts = " ".join(snapshot(surface)["text"])
-        assert "LibreLinkUp" in texts and "Anmelden" in texts
+        assert "SampleApp" in texts and "Anmelden" in texts
         # TurboModules wurden ueber den Router geroutet (glaesern)
         mods = {e["module"] for e in c.router.log}
         assert {"PlatformConstants", "SourceCode", "DeviceInfo"} <= mods

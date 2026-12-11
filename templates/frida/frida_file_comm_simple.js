@@ -3,7 +3,7 @@
 // GHOST PROTOCOL - TIME-CRITICAL BAREBONE LOGGER
 // =========================================================================
 
-var PATH = "/data/data/com.example.kueckbox/ghost.log";
+var PATH = "/data/data/com.example.boxapp/ghost.log";
 
 // Minimalste I/O-Operation ohne Overhead
 function log(m) {

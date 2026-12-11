@@ -8,7 +8,7 @@ selbst nie ins UI.
 
 Stateless: der Aufrufer haelt die Engine-Instanz (fuer spaeteres Step/Inspect in
 A2); der Service kapselt nur Engine-Operationen + Event-Emission. IP-neutral —
-kein LLU-Bezug; die Zielspezifik kommt spaeter als iface.TargetPlugin (Phase B).
+kein TGT-Bezug; die Zielspezifik kommt spaeter als iface.TargetPlugin (Phase B).
 """
 from __future__ import annotations
 

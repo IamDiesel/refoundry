@@ -24,7 +24,7 @@ kann Strategien auflisten und einzeln schalten.
 ```python
 from native_bridge import build_chain, JniTarget, SymbolIndex, find_library_names
 
-chain  = build_chain(rules_path="native_plugins/llu/jni_rules.json")   # einmal bauen
+chain  = build_chain(rules_path="native_plugins/tgt/jni_rules.json")   # einmal bauen
 symidx = SymbolIndex(app.get_loaded_native_images())                    # {lib: ElfImage}
 target = JniTarget("Lcom/foo/Bar;", "decrypt")                          # aus Smali
 hits   = chain.resolve(target, symidx, prefer_libs=find_library_names(class_src))
@@ -39,8 +39,8 @@ def _resolve(target, symindex, prefer_libs):
     # eigene Heuristik; gib Hit-dicts oder native_bridge.Hit zurück
     return [{"lib": "libwb.so", "addr": 0x1234, "symbol": "custom", "confidence": 0.8}]
 
-REGISTRY.register("llu_custom", lambda: PluginCallableResolver(_resolve,
-                  name="llu_custom", label="LLU Custom", source="plugin:llu"))
+REGISTRY.register("tgt_custom", lambda: PluginCallableResolver(_resolve,
+                  name="tgt_custom", label="TGT Custom", source="plugin:tgt"))
 ```
 
 ## Tests

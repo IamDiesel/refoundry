@@ -30,7 +30,7 @@ def test_replace_res_body_and_insert_packet():
                           api_db=db, rules_path=rp)
         # HttpURLConnection-artiges conn-Objekt mit URL, dann getResponseCode-Stub ausloesen
         conn = JObject("Ljava/net/HttpURLConnection;")
-        conn.fields["$url"] = "https://example.com/api/glucose"
+        conn.fields["$url"] = "https://example.com/api/reading"
         conn.fields["$method"] = "GET"
         h, code = st.resolve("Ljava/net/HttpURLConnection;", "getResponseCode", "()I", [conn], False)
         assert code == 200
@@ -38,7 +38,7 @@ def test_replace_res_body_and_insert_packet():
         assert resp is not None and resp.body == b'{"glukose":120}'      # replace_res_body wirkte
         assert len(db.packets) == 1
         pkt = db.packets[0]
-        assert pkt["url"] == "https://example.com/api/glucose"
+        assert pkt["url"] == "https://example.com/api/reading"
         assert pkt["res_body"] == '{"glukose":120}'
         assert pkt["status"] == 200
     finally:

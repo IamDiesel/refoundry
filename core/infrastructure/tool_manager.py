@@ -35,7 +35,7 @@ class ToolManager:
         """Atomarer Download: erst nach .part laden, Groesse gegen Content-Length pruefen,
         dann umbenennen. Verhindert, dass ein abgebrochener Download als 'fertige' Datei
         liegen bleibt (sonst wird z. B. eine abgeschnittene ZIP spaeter als gueltig behandelt)."""
-        req = urllib.request.Request(url, headers={'User-Agent': 'Kippy-RE-Framework-Downloader'})
+        req = urllib.request.Request(url, headers={'User-Agent': 'Sample-RE-Framework-Downloader'})
         tmp = target_path + ".part"
         with urllib.request.urlopen(req, timeout=120) as response:
             total = int(response.headers.get("Content-Length") or 0)
@@ -298,7 +298,7 @@ class ToolManager:
     @classmethod
     def _gh_latest_asset(cls, repo: str, predicate) -> tuple:
         url = f"https://api.github.com/repos/{repo}/releases/latest"
-        req = urllib.request.Request(url, headers={'User-Agent': 'Kippy-RE-Framework-Downloader'})
+        req = urllib.request.Request(url, headers={'User-Agent': 'Sample-RE-Framework-Downloader'})
         with urllib.request.urlopen(req, timeout=60) as r:
             data = json.load(r)
         for a in data.get("assets", []):

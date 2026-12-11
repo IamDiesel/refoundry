@@ -533,7 +533,7 @@ def test_g6_boringssl_seam_http_net_unified_channels_and_aot_metadata(tmp_path):
 
     vm, stubs, _tree, net_log = _vm_with_views(
         with_net=True,
-        responder=lambda _r: NetResponse(200, {"Content-Type": "application/json"}, b'{"pet":"Kippy"}', "OK"),
+        responder=lambda _r: NetResponse(200, {"Content-Type": "application/json"}, b'{"pet":"Sample"}', "OK"),
     )
     svc = NativeEmuService(publish=False)
     eng = svc.new_engine()
@@ -555,12 +555,12 @@ def test_g6_boringssl_seam_http_net_unified_channels_and_aot_metadata(tmp_path):
     ssl_ptr = _call("SSL_new", 0)
     assert ssl_ptr != 0
     sni_buf = _libc_alloc(eng, 64)
-    eng.mem.write(sni_buf, b"api.kippy.eu\x00")
+    eng.mem.write(sni_buf, b"api.sample.eu\x00")
     assert _call("SSL_set_tlsext_host_name", ssl_ptr, sni_buf) == 1
     assert _call("SSL_connect", ssl_ptr) == 1
     assert _call("SSL_get_verify_result", ssl_ptr) == 0
 
-    req_raw = b"GET /v1/pet HTTP/1.1\r\nHost: api.kippy.eu\r\nAuthorization: Bearer tok\r\n\r\n"
+    req_raw = b"GET /v1/pet HTTP/1.1\r\nHost: api.sample.eu\r\nAuthorization: Bearer tok\r\n\r\n"
     tx_buf = _libc_alloc(eng, len(req_raw) + 16)
     eng.mem.write(tx_buf, req_raw)
     assert _call("SSL_write", ssl_ptr, tx_buf, len(req_raw)) == len(req_raw)
@@ -568,23 +568,23 @@ def test_g6_boringssl_seam_http_net_unified_channels_and_aot_metadata(tmp_path):
     rx_buf = _libc_alloc(eng, 512)
     nread = _call("SSL_read", ssl_ptr, rx_buf, 512)
     resp_raw = bytes(eng.mem.read(rx_buf, nread))
-    assert b"200 OK" in resp_raw and b'{"pet":"Kippy"}' in resp_raw
+    assert b"200 OK" in resp_raw and b'{"pet":"Sample"}' in resp_raw
 
     # NetLog + net_unified verification
     rows = unified(net_log, eng._os.net if hasattr(eng, "_os") else eng.os._net())
-    assert any(r.get("source") == "java" and "https://api.kippy.eu/v1/pet" in r.get("url", "") for r in rows)
-    assert any(r.get("source") == "native" and "[native/ssl] GET https://api.kippy.eu/v1/pet" in r.get("label", "") for r in rows)
-    nat_row = next(r for r in rows if r.get("source") == "native" and "GET https://api.kippy.eu/v1/pet" in r.get("label", ""))
+    assert any(r.get("source") == "java" and "https://api.sample.eu/v1/pet" in r.get("url", "") for r in rows)
+    assert any(r.get("source") == "native" and "[native/ssl] GET https://api.sample.eu/v1/pet" in r.get("label", "") for r in rows)
+    nat_row = next(r for r in rows if r.get("source") == "native" and "GET https://api.sample.eu/v1/pet" in r.get("label", ""))
     assert "=== REQUEST ===" in format_net_entry_details(nat_row)
 
     # Flutter MethodChannel -> Java Handler & built-in SharedPreferences channel
     mc_cls = "Lio/flutter/plugin/common/MethodChannel;"
     mc = JObject(mc_cls)
     stubs.resolve(mc_cls, "<init>", "(Lio/flutter/plugin/common/BinaryMessenger;Ljava/lang/String;)V",
-                  [mc, None, JString("com.kippy/ble")], False)
+                  [mc, None, JString("com.sample/ble")], False)
 
     def _ble_handler(rcls, cls, nm, sig, a, st, _vm):
-        if cls == "Lcom/kippy/BleHandler;" and nm == "onMethodCall":
+        if cls == "Lcom/sample/BleHandler;" and nm == "onMethodCall":
             res_obj = a[2]
             stubs.resolve("Lio/flutter/plugin/common/MethodChannel$Result;", "success",
                           "(Ljava/lang/Object;)V", [res_obj, JString("connected")], False)
@@ -593,8 +593,8 @@ def test_g6_boringssl_seam_http_net_unified_channels_and_aot_metadata(tmp_path):
 
     vm._method_hooks.append(_ble_handler)
     stubs.resolve(mc_cls, "setMethodCallHandler", "(Lio/flutter/plugin/common/MethodChannel$MethodCallHandler;)V",
-                  [mc, JObject("Lcom/kippy/BleHandler;")], False)
-    out = invoke_flutter_channel(stubs, "com.kippy/ble", "connect", {"mac": "AA:BB"})
+                  [mc, JObject("Lcom/sample/BleHandler;")], False)
+    out = invoke_flutter_channel(stubs, "com.sample/ble", "connect", {"mac": "AA:BB"})
     assert out["status"] == "success" and out["result"] == "connected"
 
     invoke_flutter_channel(stubs, "plugins.flutter.io/shared_preferences", "setString", {"key": "flutter.lang", "value": "de"})
@@ -693,7 +693,7 @@ def test_g5_rn_yoga_flexbox_styles_edittext_asyncstorage_and_networking(tmp_path
     assert any("https://rn.example.io/items" in (e["req"].url if isinstance(e, dict) and hasattr(e.get("req"), "url") else "") for e in net_log.entries)
 
 
-def test_kueckbox_compose_login_live_typing_updates_immediately_without_focus_loss():
+def test_boxapp_compose_login_live_typing_updates_immediately_without_focus_loss():
     import os
     import tkinter as tk
     from types import SimpleNamespace
@@ -704,11 +704,11 @@ def test_kueckbox_compose_login_live_typing_updates_immediately_without_focus_lo
     kb_root = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "source",
-        "com.example.kueckbox",
+        "com.example.boxapp",
         "base_unpacked_apktool",
     )
     if not os.path.isdir(kb_root):
-        pytest.skip("KueckBox APK nicht lokal entpackt vorhanden")
+        pytest.skip("BoxApp APK nicht lokal entpackt vorhanden")
 
     gr = GlassAppRunner(kb_root, zone="original")
     gr.build(net_responder=lambda _r: NetResponse(200, {}, b"{}", "OK"), native_fusion=False)

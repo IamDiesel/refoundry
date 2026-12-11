@@ -58,7 +58,7 @@ def test_hermes_producer_boots_real_surface():
     surf = rh.rn_hermes_producer({"hbc": str(RNREAL)})
     try:
         assert surf is not None
-        assert "LibreLinkUp (ReactFabric)" in " ".join(snapshot(surf)["text"])
+        assert "SampleApp (ReactFabric)" in " ".join(snapshot(surf)["text"])
         assert getattr(surf, "_hermes_client", None) is not None
     finally:
         c = getattr(surf, "_hermes_client", None)

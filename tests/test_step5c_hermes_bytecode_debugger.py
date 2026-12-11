@@ -22,8 +22,8 @@ from services.native_ffi_service import NativeFfiService
 from services.native_os_service import NativeOsService
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-_LIBCPP = _REPO_ROOT / "source/com.ecoflow/base_unpacked_apktool/lib/arm64-v8a/libc++_shared.so"
-_LIBHERMES = _REPO_ROOT / "source/com.ecoflow/base_unpacked_apktool/lib/arm64-v8a/libhermes.so"
+_LIBCPP = _REPO_ROOT / "source/com.deviceapp/base_unpacked_apktool/lib/arm64-v8a/libc++_shared.so"
+_LIBHERMES = _REPO_ROOT / "source/com.deviceapp/base_unpacked_apktool/lib/arm64-v8a/libhermes.so"
 
 
 def _emit_ret_const(mem, va: int, val: int) -> None:
@@ -199,7 +199,7 @@ def test_seam_config_carries_arm64_backend():
 
 def test_step5c_hermes_in_ram_debugger_no_host_bundle_open(monkeypatch):
     if not (_LIBCPP.is_file() and _LIBHERMES.is_file()):
-        pytest.skip("libhermes.so / libc++_shared.so fehlen unter source/com.ecoflow")
+        pytest.skip("libhermes.so / libc++_shared.so fehlen unter source/com.deviceapp")
 
     eng, svc, rt_ptr, eval_fn = _boot_hermes_unicorn()
 

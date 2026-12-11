@@ -4,8 +4,8 @@
   "rules": [
     {
       "_kommentar": "Beispiel: obfuskiertes Paket, aber konsistentes Mangling-Schema",
-      "match": { "class": "^Lcom/abbott/(.*);$", "method": ".*" },
-      "to_symbol": "Java_com_abbott_{1}_{method}",
+      "match": { "class": "^Lcom/vendor/(.*);$", "method": ".*" },
+      "to_symbol": "Java_com_vendor_{1}_{method}",
       "confidence": 0.9
     },
     {

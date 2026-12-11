@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """#354: Autoload einer echten Library (IP-neutral). RegisterNatives-Ernte -> routbare native
-Ausfuehrung; JNI_OnLoad finden + ausfuehren. Ohne LLU, nur geladene ELF-Struktur + Registrierungen."""
+Ausfuehrung; JNI_OnLoad finden + ausfuehren. Ohne TGT, nur geladene ELF-Struktur + Registrierungen."""
 import types
 from core.java.dalvik import DalvikVM
 from core.java import smali as Sm

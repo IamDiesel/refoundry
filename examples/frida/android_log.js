@@ -6,7 +6,7 @@ const androidLog = new NativeFunction(
     Module.getExportByName("liblog.so", "__android_log_print"),
     "int", ["int", "pointer", "pointer"]
 );
-const tag = Memory.allocUtf8String("KIPPY-FRIDA");
+const tag = Memory.allocUtf8String("SAMPLE-FRIDA");
 
 function logToLogcat(msgString) {
     let msg = Memory.allocUtf8String(msgString);

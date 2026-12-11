@@ -19,7 +19,7 @@ def test_clinit_runs_before_first_method_use():
 
 
 def test_clinit_sets_static_avoids_divzero_trap():
-    """Opaque-Predicate-Falle wie bei LLU: Methode dividiert durch einen Static, den <clinit> setzt.
+    """Opaque-Predicate-Falle wie bei TGT: Methode dividiert durch einen Static, den <clinit> setzt.
     Ohne Klasseninit -> divide by zero; mit <clinit>-on-first-use -> benigner Pfad."""
     vm = DalvikVM()
     vm.register_method("Lo;", "<clinit>", "()V",

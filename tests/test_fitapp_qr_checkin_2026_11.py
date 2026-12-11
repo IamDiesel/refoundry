@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Regressions- & End-to-End-Tests fuer Virtuagym QR-Check-In (QrCodeGeneratorActivity):
+"""Regressions- & End-to-End-Tests fuer FitApp QR-Check-In (QrCodeGeneratorActivity):
 Pixel-basierte Bitmap-Operationen (setPixels/getPixels/createBitmap-Crop/PNG),
 schnelle deterministische ZXing-QR-Generierung, Picasso-Handler-Entkopplung sowie
 CardView-/Guideline-/ConstraintLayout-Geometrie und Schliessen-Interaktion (2026-11)."""
@@ -33,7 +33,7 @@ from core.java.view_breadth_g16 import encode_bitmap_png  # noqa: E402
 from core.java.view_tree import install_view_stubs, paint_commands  # noqa: E402
 
 
-_VG_UNPACKED = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+_VG_UNPACKED = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
 
 
 def _invoke_hook_or_stub(vm, cls: str, name: str, sig: str, args, static: bool):
@@ -272,10 +272,10 @@ def test_qr_code_activity_layout_cardview_guidelines_and_lp_sizing():
 
 
 # ---------------------------------------------------------------------------
-# 2. Virtuagym E2E-Test (mit synthetischen Mock-Daten, ohne persistente Appdata)
+# 2. FitApp E2E-Test (mit synthetischen Mock-Daten, ohne persistente Appdata)
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Virtuagym unpacked APK not present")
-def test_virtuagym_qr_checkin_e2e(tmp_path):
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="FitApp unpacked APK not present")
+def test_fitapp_qr_checkin_e2e(tmp_path):
     png_bg = _make_png(120, 60, (40, 44, 52, 255))
     png_logo = _make_png(200, 100, (220, 35, 35, 255))
     png_icon = _make_png(24, 24, (255, 255, 255, 255))
@@ -284,18 +284,18 @@ def test_virtuagym_qr_checkin_e2e(tmp_path):
     sun_ms = int(datetime.datetime(2026, 11, 22, 16, 45, 0, tzinfo=tz_cet).timestamp() * 1000)
 
     tiles = [
-        ("Community", "virtuagym://app.virtuagym.com/fitness/group/29319"),
-        ("Schreib etwas", "virtuagym://app.virtuagym.com/fitness/writepost"),
-        ("Mein Profil", "virtuagym://app.virtuagym.com/fitness/user"),
-        ("Terminplan", "virtuagym://app.virtuagym.com/fitness/club/schedule"),
-        ("Aktivitätskalender", "virtuagym://app.virtuagym.com/fitness/calendar"),
-        ("Fortschritt", "virtuagym://app.virtuagym.com/fitness/progresstracker"),
-        ("Challenge", "virtuagym://app.virtuagym.com/fitness/challenge"),
-        ("Workouts", "virtuagym://app.virtuagym.com/fitness/workout"),
-        ("Ernährung", "virtuagym://app.virtuagym.com/fitness/app/food"),
-        ("Check-In", "virtuagym://app.virtuagym.com/fitness/club/qrcheckin"),
-        ("Boxring Stuttgart", "virtuagym://app.virtuagym.com/fitness/club"),
-        ("Einstellungen", "virtuagym://app.virtuagym.com/fitness/settings"),
+        ("Community", "fitapp://app.fitapp.com/fitness/group/29319"),
+        ("Schreib etwas", "fitapp://app.fitapp.com/fitness/writepost"),
+        ("Mein Profil", "fitapp://app.fitapp.com/fitness/user"),
+        ("Terminplan", "fitapp://app.fitapp.com/fitness/club/schedule"),
+        ("Aktivitätskalender", "fitapp://app.fitapp.com/fitness/calendar"),
+        ("Fortschritt", "fitapp://app.fitapp.com/fitness/progresstracker"),
+        ("Challenge", "fitapp://app.fitapp.com/fitness/challenge"),
+        ("Workouts", "fitapp://app.fitapp.com/fitness/workout"),
+        ("Ernährung", "fitapp://app.fitapp.com/fitness/app/food"),
+        ("Check-In", "fitapp://app.fitapp.com/fitness/club/qrcheckin"),
+        ("Boxring Stuttgart", "fitapp://app.fitapp.com/fitness/club"),
+        ("Einstellungen", "fitapp://app.fitapp.com/fitness/settings"),
     ]
 
     club_payload = {
@@ -404,7 +404,7 @@ def test_virtuagym_qr_checkin_e2e(tmp_path):
     sc.locale = "de-DE"
     inst = InstanceState(
         instance_id="test_vg_qr_checkin",
-        package="digifit.virtuagym.client.android",
+        package="devco.fitapp.client.android",
         app_root=_VG_UNPACKED,
         zone="original",
         appdata_root=str(tmp_path / "appdata"),
@@ -417,7 +417,7 @@ def test_virtuagym_qr_checkin_e2e(tmp_path):
 
     # Login + Home
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/view/AccessActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/access/fitapp/view/AccessActivity;",
         max_steps=400_000,
         max_wall_s=60.0,
         native_fusion=False,
@@ -447,7 +447,7 @@ def test_virtuagym_qr_checkin_e2e(tmp_path):
     gr.runner._drain_runnables()
 
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/home/overview/view/HomeActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/home/overview/view/HomeActivity;",
         max_steps=1_500_000,
         max_wall_s=90.0,
         native_fusion=False,

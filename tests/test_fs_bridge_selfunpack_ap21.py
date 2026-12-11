@@ -123,7 +123,7 @@ def test_mkdirat_unlinkat_on_vfs():
 # ---- ELF DT_INIT / DT_INIT_ARRAY ----
 def test_elf_init_tags_parsed_on_real_lib():
     from core.native.loader import ElfImage
-    p = "source/org.nativescript.LibreLinkUp/base_unpacked_apktool/lib/arm64-v8a/libappmodules.so"
+    p = "source/org.nativescript.SampleApp/base_unpacked_apktool/lib/arm64-v8a/libappmodules.so"
     if not os.path.isfile(p):
         import pytest; pytest.skip("libappmodules.so nicht im Workspace")
     img = ElfImage.from_file(p)

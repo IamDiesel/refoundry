@@ -11,10 +11,10 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-_VG_ROOT = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+_VG_ROOT = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
 
 
-@pytest.mark.skipif(not os.path.isdir(_VG_ROOT), reason="Virtuagym APK-Smali nicht vorhanden")
+@pytest.mark.skipif(not os.path.isdir(_VG_ROOT), reason="FitApp APK-Smali nicht vorhanden")
 def test_real_zxing_dex_generates_scannable_qr_bitmatrix_without_hook(tmp_path):
     from core.java.engine_settings import EngineSettings
     from core.java.glass_runner import GlassAppRunner
@@ -41,7 +41,7 @@ def test_real_zxing_dex_generates_scannable_qr_bitmatrix_without_hook(tmp_path):
         "Lcom/journeyapps/barcodescanner/BarcodeEncoder;",
         "a",
         "(Ljava/lang/String;Lcom/google/zxing/BarcodeFormat;II)Lcom/google/zxing/common/BitMatrix;",
-        (JString("https://virtuagym.com/checkin/12345"), qr_fmt, 37, 37),
+        (JString("https://fitapp.com/checkin/12345"), qr_fmt, 37, 37),
     )
     assert isinstance(bm, JObject) and bm.cls == "Lcom/google/zxing/common/BitMatrix;"
     assert not bm.fields.get("_fast_rows"), "Fake-_build_zxing_bitmatrix darf nicht benutzt worden sein!"

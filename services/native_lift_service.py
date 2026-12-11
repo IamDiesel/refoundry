@@ -6,7 +6,7 @@ legt _compile_block den fuer einen Basisblock erzeugten Python-Quelltext dort ab
 Service aktiviert den Hook, loest die Kompilierung eines Blocks aus und liefert den
 Quelltext + die statischen Nachfolger (intra-funktional).
 
-IP-neutral: hebt beliebigen nativen Code (keine LLU-Spezifik). Teil der RE-Studio-
+IP-neutral: hebt beliebigen nativen Code (keine TGT-Spezifik). Teil der RE-Studio-
 Generalisierung (siehe forschung-backlog.md / restudio-generalisierung.md). SOA:
 der Aufrufer haelt die (geladene) Engine; dieser Service kapselt nur das Lifting.
 """

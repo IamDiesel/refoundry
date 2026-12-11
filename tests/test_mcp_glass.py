@@ -13,7 +13,7 @@ ACT = """.class public Lt/Act;
     invoke-virtual {v0, v1}, Landroid/widget/TextView;->setText(Ljava/lang/String;)V
     invoke-virtual {p0, v0}, Lt/Act;->setContentView(Landroid/view/View;)V
     new-instance v2, Ljava/net/URL;
-    const-string v3, "https://api/glucose"
+    const-string v3, "https://api/reading"
     invoke-direct {v2, v3}, Ljava/net/URL;-><init>(Ljava/lang/String;)V
     invoke-virtual {v2}, Ljava/net/URL;->openConnection()Ljava/net/URLConnection;
     move-result-object v4
@@ -34,7 +34,7 @@ def test_glass_run_view_net_actionpoint(tmp_path):
     root = _mkapp(tmp_path)
     res = tools.native_glass_run(
         None, studio_root=root, zone="original", entry="Lt/Act;",
-        net_replay=json.dumps({"/glucose": {"code": 200, "body": '{"value":112}'}}),
+        net_replay=json.dumps({"/reading": {"code": 200, "body": '{"value":112}'}}),
         action_points=json.dumps([{"cls": "Lt/Act;", "name": "onCreate",
                                    "sig": "(Landroid/os/Bundle;)V", "pc": 0,
                                    "assigns": [{"target": "Lt/Act;.flag", "value": 1, "const": True}],
@@ -43,7 +43,7 @@ def test_glass_run_view_net_actionpoint(tmp_path):
     assert res["view"]["views"] >= 1
     assert "Glukose" in res["view"]["texts"]
     assert res["net_count"] >= 1
-    assert res["net_log"][0]["req"]["url"] == "https://api/glucose"
+    assert res["net_log"][0]["req"]["url"] == "https://api/reading"
     assert res["net_log"][0]["resp"]["code"] == 200
     assert res["action_points"] == 1 and not res["ap_errors"]
 
@@ -51,10 +51,10 @@ def test_glass_run_view_net_actionpoint(tmp_path):
 def test_net_log_reads_last(tmp_path):
     root = _mkapp(tmp_path)
     tools.native_glass_run(None, studio_root=root, entry="Lt/Act;",
-                           net_replay=json.dumps({"/glucose": "ok"}))
+                           net_replay=json.dumps({"/reading": "ok"}))
     out = tools.native_net_log(None)
     assert out["ok"] is True
-    assert any("glucose" in e["req"]["url"] for e in out["net_log"])
+    assert any("reading" in e["req"]["url"] for e in out["net_log"])
 
 
 def test_ui_snapshot_reads_last(tmp_path):

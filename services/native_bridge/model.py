@@ -1,6 +1,6 @@
 """Datenmodelle der Native-Bridge (IP-neutral).
 
-Enthält nur reine Datencontainer — keine GUI-, keine LLU-Abhängigkeit.
+Enthält nur reine Datencontainer — keine GUI-, keine TGT-Abhängigkeit.
 """
 from __future__ import annotations
 

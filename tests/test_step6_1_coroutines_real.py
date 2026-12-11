@@ -14,7 +14,7 @@ from core.java.objects import JObject, JString
 from core.java.seam_config import SeamConfig
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-_VIRTUAGYM_DIR = _REPO_ROOT / "source/digifit.virtuagym.client.android/base_unpacked_apktool"
+_FITAPP_DIR = _REPO_ROOT / "source/devco.fitapp.client.android/base_unpacked_apktool"
 
 _SMALI_COROUTINE_BOUNDARY = """
 .class public Ltest/Step61Driver;
@@ -148,11 +148,11 @@ def test_step6_1_unsafe_atomic_serviceloader_and_choreographer_clock():
     assert stubs.resolve("Ljava/util/Iterator;", "hasNext", "()Z", [it], False)[1] == 0
 
 
-def test_step6_1_real_kotlinx_coroutines_dex_on_virtuagym():
-    if not _VIRTUAGYM_DIR.is_dir():
-        pytest.skip("Virtuagym APK-Verzeichnis fehlt")
+def test_step6_1_real_kotlinx_coroutines_dex_on_fitapp():
+    if not _FITAPP_DIR.is_dir():
+        pytest.skip("FitApp APK-Verzeichnis fehlt")
     scfg = SeamConfig.from_profile("faithful")
-    r = GlassAppRunner(str(_VIRTUAGYM_DIR), zone="original", seam_config=scfg)
+    r = GlassAppRunner(str(_FITAPP_DIR), zone="original", seam_config=scfg)
     r.build(native_fusion=False, tolerant=True, step_budget=250_000, apply_overlays=False)
     vm = r.vm
     stubs = r.stubs

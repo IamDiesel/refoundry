@@ -7,7 +7,7 @@ Bindet `java.io.File` / `FileInputStream` / `FileOutputStream` / `RandomAccessFi
 Dateien, die der App-eigene Java-Loader (SoLoader/ApkSoSource/Packer) entpackt und schreibt —
 die App entpackt sich selbst, wir unpacken NICHTS extern (ip_guard).
 
-Zielagnostisch: kein LLU-Wissen, nur spezifikationstreue JDK/Android-Datei-API ueber das VFS.
+Zielagnostisch: kein TGT-Wissen, nur spezifikationstreue JDK/Android-Datei-API ueber das VFS.
 """
 from __future__ import annotations
 

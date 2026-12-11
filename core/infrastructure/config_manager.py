@@ -8,7 +8,7 @@ CURRENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."
 DEFAULT_CONFIG = {
     "BASE_DIR": CURRENT_DIR,
     "SPLIT_NAME": "split_config.arm64_v8a",
-    "APP_PACKAGE": "com.datamars.kippynew",
+    "APP_PACKAGE": "com.example.sampleflutter",
     "ADB_DEVICE_SERIAL": "",   # leer = Auto (USB-Default); sonst gewaehltes Geraet (ANDROID_SERIAL)
     "SIGNER_JAR": os.path.join("tools", "uber-apk-signer.jar"),
     "APKEDITOR_JAR": os.path.join("tools", "APKEditor.jar"),
@@ -247,7 +247,7 @@ class ConfigManager:
             "ARCHIVE_DIR": os.path.join(b_dir, "archives"),
             "EXTRACT_DIR": os.path.join(b_dir, "source", app_pkg, split),
             "ADB": adb_full_path,
-            "LOG_FILE": os.path.join(data_dir, "Kippy_RE_Log.md"),
+            "LOG_FILE": os.path.join(data_dir, "Sample_RE_Log.md"),
             "JSON_HISTORY": os.path.join(data_dir, "RE_History.json"),
             "API_DB": os.path.join(data_dir, "api_traffic.db"),
             "API_RULES": os.path.join(data_dir, "intercept_rules.json")

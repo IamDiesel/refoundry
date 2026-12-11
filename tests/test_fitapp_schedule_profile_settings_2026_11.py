@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Regressions- & End-to-End-Tests fuer Virtuagym Terminkalender (ScheduleActivity),
+"""Regressions- & End-to-End-Tests fuer FitApp Terminkalender (ScheduleActivity),
 Mein Profil (UserProfileActivity) und Einstellungen (FitnessSettingsActivity / InfiniteTransition)
 inkl. Date/Calendar-, Collection.toString-, Dalvik-Array-Kovarianz-, Drawable-Alpha- und Compose-Fixes (2026-11)."""
 from __future__ import annotations
@@ -29,7 +29,7 @@ from core.java.surface import SceneGraphSurface  # noqa: E402
 from core.java.view_tree import ViewNode, _install_compose_bridge, install_view_stubs  # noqa: E402
 
 
-_VG_UNPACKED = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+_VG_UNPACKED = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
 
 
 def _invoke_hook_or_stub(vm, cls: str, name: str, sig: str, args, static: bool):
@@ -153,7 +153,7 @@ def test_collection_tostring_and_dalvik_reference_array_covariance():
     assert vm._instance_of(stk, "Ljava/util/Vector;") == 1
 
     # Referenz-Array-Kovarianz: [LMyEnum; ist instanceof [Ljava/lang/Object;, primitives [I aber NICHT!
-    enum_arr = JArray("[Ldigifit/android/features/habits/domain/model/habit/HabitType;", [])
+    enum_arr = JArray("[Ldevco/android/features/habits/domain/model/habit/HabitType;", [])
     int_arr = JArray("[I", [1, 2, 3])
     assert vm._instance_of(enum_arr, "[Ljava/lang/Object;") == 1
     assert vm._instance_of(int_arr, "[Ljava/lang/Object;") == 0
@@ -252,10 +252,10 @@ def test_set_text_null_layer_drawable_and_cl_lead_thumb_layout():
 
 
 # ---------------------------------------------------------------------------
-# 2. Virtuagym End-to-End-Tests (Terminkalender, Mein Profil, Einstellungen)
+# 2. FitApp End-to-End-Tests (Terminkalender, Mein Profil, Einstellungen)
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Virtuagym unpacked fixture not available")
-def test_virtuagym_schedule_profile_and_settings_end_to_end(tmp_path):
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="FitApp unpacked fixture not available")
+def test_fitapp_schedule_profile_and_settings_end_to_end(tmp_path):
     png_bg = _make_png(64, 64, (24, 28, 36, 255))
     png_cover = _make_png(120, 60, (90, 95, 105, 255))
     png_avatar = _make_png(64, 64, (190, 195, 200, 255))
@@ -272,18 +272,18 @@ def test_virtuagym_schedule_profile_and_settings_end_to_end(tmp_path):
     sat_1400 = int(datetime.datetime(2026, 11, 21, 14, 0, 0, tzinfo=tz_cet).timestamp())
 
     tiles = [
-        ("Community", "virtuagym://app.virtuagym.com/fitness/group/29319"),
-        ("Schreib etwas", "virtuagym://app.virtuagym.com/fitness/writepost"),
-        ("Mein Profil", "virtuagym://app.virtuagym.com/fitness/user"),
-        ("Terminplan", "virtuagym://app.virtuagym.com/fitness/club/schedule"),
-        ("Aktivitätskalender", "virtuagym://app.virtuagym.com/fitness/calendar"),
-        ("Fortschritt", "virtuagym://app.virtuagym.com/fitness/progresstracker"),
-        ("Challenge", "virtuagym://app.virtuagym.com/fitness/challenge"),
-        ("Workouts", "virtuagym://app.virtuagym.com/fitness/workout"),
-        ("Ernährung", "virtuagym://app.virtuagym.com/fitness/app/food"),
-        ("Check-In", "virtuagym://app.virtuagym.com/fitness/club/qrcheckin"),
-        ("Boxring Stuttgart", "virtuagym://app.virtuagym.com/fitness/club"),
-        ("Einstellungen", "virtuagym://app.virtuagym.com/fitness/settings"),
+        ("Community", "fitapp://app.fitapp.com/fitness/group/29319"),
+        ("Schreib etwas", "fitapp://app.fitapp.com/fitness/writepost"),
+        ("Mein Profil", "fitapp://app.fitapp.com/fitness/user"),
+        ("Terminplan", "fitapp://app.fitapp.com/fitness/club/schedule"),
+        ("Aktivitätskalender", "fitapp://app.fitapp.com/fitness/calendar"),
+        ("Fortschritt", "fitapp://app.fitapp.com/fitness/progresstracker"),
+        ("Challenge", "fitapp://app.fitapp.com/fitness/challenge"),
+        ("Workouts", "fitapp://app.fitapp.com/fitness/workout"),
+        ("Ernährung", "fitapp://app.fitapp.com/fitness/app/food"),
+        ("Check-In", "fitapp://app.fitapp.com/fitness/club/qrcheckin"),
+        ("Boxring Stuttgart", "fitapp://app.fitapp.com/fitness/club"),
+        ("Einstellungen", "fitapp://app.fitapp.com/fitness/settings"),
     ]
 
     club_payload = {
@@ -622,7 +622,7 @@ def test_virtuagym_schedule_profile_and_settings_end_to_end(tmp_path):
     sc.locale = "de-DE"
     inst = InstanceState(
         instance_id="test_vg_sched_prof_set",
-        package="digifit.virtuagym.client.android",
+        package="devco.fitapp.client.android",
         app_root=_VG_UNPACKED,
         zone="original",
         appdata_root=str(tmp_path / "appdata"),
@@ -634,7 +634,7 @@ def test_virtuagym_schedule_profile_and_settings_end_to_end(tmp_path):
     gr.stubs._clock_tz = "Europe/Berlin"
 
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/view/AccessActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/access/fitapp/view/AccessActivity;",
         max_steps=400_000,
         max_wall_s=60.0,
         native_fusion=False,
@@ -669,7 +669,7 @@ def test_virtuagym_schedule_profile_and_settings_end_to_end(tmp_path):
     gr.runner._drain_runnables()
 
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/home/overview/view/HomeActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/home/overview/view/HomeActivity;",
         max_steps=1_500_000,
         max_wall_s=90.0,
         native_fusion=False,

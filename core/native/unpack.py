@@ -2,7 +2,7 @@
 
 Das Framework definiert NUR das Plugin-Interface, eine Registry mit Ordner-Scan
 und die Pfad-Policy des Analyse-Arbeitsbereichs. Es bringt **kein** konkretes
-Plugin mit — zielspezifische Entschlüsseler (z. B. LLU/DexGuard) liegen privat
+Plugin mit — zielspezifische Entschlüsseler (z. B. TGT/DexGuard) liegen privat
 und git-ignoriert unter `native_plugins/` und werden per Ordner-Scan geladen.
 
 Zonen-Policy (native-studio-impl.md A1/A2): entschlüsselte Artefakte landen im
@@ -77,7 +77,7 @@ class UnpackRegistry:
             full = os.path.join(plugins_dir, entry)
             if os.path.isfile(full) and (entry.endswith("_decrypter.py") or entry.endswith("_plugin.py")):
                 cands.append(full)
-            elif os.path.isdir(full):  # eine Unterordner-Ebene (z. B. llu/)
+            elif os.path.isdir(full):  # eine Unterordner-Ebene (z. B. tgt/)
                 for sub in sorted(os.listdir(full)):
                     if sub.endswith("_decrypter.py") or sub.endswith("_plugin.py"):
                         cands.append(os.path.join(full, sub))

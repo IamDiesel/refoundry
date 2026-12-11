@@ -7,7 +7,7 @@ def git(args):
 
 FORBIDDEN_DIRS = ("data/","secrets/","source/","destination/","archives/","tools/","Ghidra/",
                   "Helper/","native_plugins/","bak/","Claude outputs/","Refactoring/",
-                  "librelinkup-ale-writeup/","doc/")
+                  "sampleapp-ale-writeup/","doc/")
 FORBIDDEN_FILES = ("config.json",)
 FORBIDDEN_EXT = (".apk",".so",".dex",".jar",".keystore",".jks",".bundle",".gpr",".keystore")
 SCAN_SKIP = (".githooks/",)

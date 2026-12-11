@@ -33,7 +33,7 @@ def _make_synthetic_flutter_gql_app(root_dir, *, sibling_lib: bool = False):
         "steps_counter_pet.png",
         "gps_banner.png",
         "battery_full.png",
-        "kippy_main_logo.png",
+        "sample_main_logo.png",
     ):
         (fa / "assets" / "icon" / fn).write_bytes(b"\x89PNG\r\n\x1a\n")
 
@@ -58,7 +58,7 @@ def _make_synthetic_flutter_gql_app(root_dir, *, sibling_lib: bool = False):
         (lib_dir / "libapp.so").write_bytes(so_blob)
 
 
-def test_graphql_balanced_and_dart_codegen_extraction_and_kippy_real(tmp_path):
+def test_graphql_balanced_and_dart_codegen_extraction_and_sample_real(tmp_path):
     from core.java.engine_deep_g12 import analyze_flutter_libapp_deep
     from core.java.flutter_app_producer import extract_flutter_app_spec
     from services.flutter_api_extractor_service import FlutterApiExtractorService
@@ -98,10 +98,10 @@ def test_graphql_balanced_and_dart_codegen_extraction_and_kippy_real(tmp_path):
     assert "blur_" not in os.path.basename(spec["images"]["position"]).lower()
     assert "blur_" not in os.path.basename(spec["images"]["health"]).lower()
 
-    # Optionale Real-APK-Pruefung auf Kippy im Workspace
-    kippy_root = os.path.join(_ROOT, "source", "com.datamars.kippynew", "base_unpacked_apktool")
-    if os.path.isdir(kippy_root):
-        kspec = extract_flutter_app_spec(kippy_root)
+    # Optionale Real-APK-Pruefung auf Sample im Workspace
+    sample_root = os.path.join(_ROOT, "source", "com.example.sampleflutter", "base_unpacked_apktool")
+    if os.path.isdir(sample_root):
+        kspec = extract_flutter_app_spec(sample_root)
         assert "blur_" not in os.path.basename(kspec["images"]["activity"]).lower()
         assert "blur_" not in os.path.basename(kspec["images"]["position"]).lower()
         assert "blur_" not in os.path.basename(kspec["images"]["health"]).lower()

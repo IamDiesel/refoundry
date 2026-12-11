@@ -206,7 +206,7 @@ def _find_libdb0c():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cands = [
         os.path.join(here, "tools", "lib", "libdb0c.so"),
-        os.path.join(here, "source", "org.nativescript.LibreLinkUp_5_1_1",
+        os.path.join(here, "source", "org.nativescript.SampleApp_5_1_1",
                      "base_unpacked_apktool", "lib", "arm64-v8a", "libdb0c.so"),
     ]
     for c in cands:

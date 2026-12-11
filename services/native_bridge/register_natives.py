@@ -16,7 +16,7 @@ aufeinanderfolgender relozierter Slots (s, s+8, s+16) ist ein Eintrag, wenn:
   * Ziel(s+8)  -> C-String, der mit '(' beginnt (JNI-Signatur),
   * Ziel(s+16) -> Adresse in einem ausfuehrbaren Segment (Funktion).
 
-IP-neutral: kennt kein LLU. Liest nur die geladene ELF-Struktur.
+IP-neutral: kennt kein TGT. Liest nur die geladene ELF-Struktur.
 """
 from __future__ import annotations
 

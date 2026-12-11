@@ -5,7 +5,7 @@ const androidLog = new NativeFunction(
     Module.getExportByName("liblog.so", "__android_log_print"),
     "int", ["int", "pointer", "pointer"]
 );
-const tag = Memory.allocUtf8String("KIPPY-FRIDA");
+const tag = Memory.allocUtf8String("SAMPLE-FRIDA");
 const msg = Memory.allocUtf8String("!!! NATIVE RASP HUNTER IST ZU 100% AKTIV UND LÄUFT !!!");
 androidLog(4, tag, msg); // 4 = INFO
 

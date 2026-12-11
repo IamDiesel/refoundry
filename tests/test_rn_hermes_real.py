@@ -24,7 +24,7 @@ def test_real_host_commits_surface():
         surf = c.run_until_ready()
         assert surf is not None
         texts = " ".join(snapshot(surf)["text"])
-        assert "LibreLinkUp" in texts and "Anmelden" in texts
+        assert "SampleApp" in texts and "Anmelden" in texts
     finally:
         c.stop()
 
@@ -92,7 +92,7 @@ def test_real_host_reactfabric_interactive():
     try:
         surf = c.run_until_ready()
         t1 = snapshot(surf)["text"]
-        assert "LibreLinkUp (ReactFabric)" in t1 and "Anmelden" in t1, t1
+        assert "SampleApp (ReactFabric)" in t1 and "Anmelden" in t1, t1
         btn = [n for n in snapshot(surf)["nodes"] if n.get("text") == "Anmelden"][0]["bounds"]
         r = c.tap(btn[0] + btn[2] / 2, btn[1] + btn[3] / 2, type="topTouchEnd")   # Button-Mitte (layoutfest)
         assert r.get("handled") and r.get("tag") == 10, r
@@ -115,7 +115,7 @@ def test_real_host_rn_real_boot_interactive():
     try:
         surf = c.run_until_ready()
         t1 = snapshot(surf)["text"]
-        assert "LibreLinkUp (ReactFabric)" in t1 and "Anmelden" in t1, t1
+        assert "SampleApp (ReactFabric)" in t1 and "Anmelden" in t1, t1
         assert "E-Mail" in t1 and "Passwort" in t1, t1          # echte TextInput-Platzhalter
         # Echte RN-Text-Topologie (RCTText-Container + RCTRawText-Kind mit props.text) ist dadurch
         # belegt, dass der Label-Text ueberhaupt erscheint: er lebt im RCTRawText-Blatt, das die

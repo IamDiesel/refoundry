@@ -115,13 +115,13 @@ def test_prefer_libs_order():
 
 def test_rule_regex_to_symbol():
     rules = {"version": 1, "rules": [
-        {"match": {"class": "^Lcom/abbott/(.*);$", "method": ".*"},
-         "to_symbol": "Java_com_abbott_{1}_{method}", "confidence": 0.9},
+        {"match": {"class": "^Lcom/vendor/(.*);$", "method": ".*"},
+         "to_symbol": "Java_com_vendor_{1}_{method}", "confidence": 0.9},
     ]}
-    img = _Img({"Java_com_abbott_Crypto_sign": 0x2000})
+    img = _Img({"Java_com_vendor_Crypto_sign": 0x2000})
     idx = SymbolIndex({"libx.so": img})
     chain = ResolverChain([RuleBasedResolver(rules=rules)])
-    hits = chain.resolve(JniTarget("Lcom/abbott/Crypto;", "sign"), idx)
+    hits = chain.resolve(JniTarget("Lcom/vendor/Crypto;", "sign"), idx)
     assert len(hits) == 1 and hits[0].addr == 0x2000 and hits[0].mode == "rule"
 
 
@@ -166,11 +166,11 @@ def test_plugin_callable_strategy():
             return [{"lib": "libp.so", "addr": 0x5000, "symbol": "custom",
                      "confidence": 0.99}]
         return []
-    strat = PluginCallableResolver(my_fn, name="llu_custom", label="LLU Custom")
+    strat = PluginCallableResolver(my_fn, name="tgt_custom", label="TGT Custom")
     idx = SymbolIndex({"libp.so": _Img({})})
     chain = ResolverChain([strat])
     hits = chain.resolve(JniTarget("La/B;", "special"), idx)
-    assert len(hits) == 1 and hits[0].addr == 0x5000 and hits[0].by == "llu_custom"
+    assert len(hits) == 1 and hits[0].addr == 0x5000 and hits[0].by == "tgt_custom"
 
 
 def test_broken_strategy_does_not_break_chain():

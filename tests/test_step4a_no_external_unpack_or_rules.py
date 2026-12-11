@@ -22,7 +22,7 @@ def test_allow_external_dec_cache_is_inert_and_calls_no_native_plugins(tmp_path,
     digest8 = sha8(str(packed))
 
     # Simuliere vorab abgelegte externe dec.so unter data/native/<plugin>/lib/<sha>/
-    ext_dir = tmp_path / "data" / "native" / "llu" / "lib" / digest8
+    ext_dir = tmp_path / "data" / "native" / "tgt" / "lib" / digest8
     ext_dir.mkdir(parents=True)
     (ext_dir / "libpacked.dec.so").write_bytes(b"\x7fELF" + b"\x00" * 64)
 
@@ -95,6 +95,6 @@ def test_target_hardcodes_cleaned_in_services_and_mcp():
     jni = NativeJniEnvService(publish=False)
     assert jni.app_base == ""
     assert jni.smali_roots == []
-    assert "LibreLinkUp" not in mcp_guide.AGENT_GUIDE
+    assert "SampleApp" not in mcp_guide.AGENT_GUIDE
     assert mcp_tools._jni_lib_path() == ""
     assert mcp_tools._DEVIRT_FUNCS == {}

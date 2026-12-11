@@ -54,14 +54,14 @@ def test_discover_missing_dir_is_safe():
 def test_analysis_paths(tmp_path=None):
     import tempfile
     with tempfile.TemporaryDirectory() as base:
-        root = unpack.plugin_root(base, "llu")
-        assert root.endswith(os.path.join("data", "native", "llu"))
+        root = unpack.plugin_root(base, "tgt")
+        assert root.endswith(os.path.join("data", "native", "tgt"))
         assert os.path.isdir(root)
-        lib = unpack.lib_cache_dir(base, "llu", "deadbeef")
+        lib = unpack.lib_cache_dir(base, "tgt", "deadbeef")
         assert os.path.isdir(lib) and "deadbeef" in lib and os.path.sep + "lib" + os.path.sep in lib
-        snap = unpack.snapshots_dir(base, "llu")
+        snap = unpack.snapshots_dir(base, "tgt")
         assert os.path.isdir(snap) and snap.endswith("snapshots")
-        sess = unpack.session_dir(base, "llu", "PID-20261102-120000")
+        sess = unpack.session_dir(base, "tgt", "PID-20261102-120000")
         assert os.path.isdir(sess) and "sessions" in sess and "PID-20261102-120000" in sess
 
 

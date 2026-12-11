@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Step 3b Tests: Generische ClassLoader/DexFile/Reflection/AOSP-Fixes & LibreLinkUp-Nachweis."""
+"""Step 3b Tests: Generische ClassLoader/DexFile/Reflection/AOSP-Fixes & SampleApp-Nachweis."""
 from __future__ import annotations
 
 import os
@@ -175,12 +175,12 @@ class TestStep3bGenericFixes(unittest.TestCase):
 
 
 def test_llu_decodes_and_loads_real_native_library_until_jni_onload():
-    llu_root = pathlib.Path("source") / "org.nativescript.LibreLinkUp" / "base_unpacked_apktool"
-    if not llu_root.is_dir():
-        pytest.skip("LLU APK nicht im Workspace unter source/ vorhanden")
+    tgt_root = pathlib.Path("source") / "org.nativescript.SampleApp" / "base_unpacked_apktool"
+    if not tgt_root.is_dir():
+        pytest.skip("TGT APK nicht im Workspace unter source/ vorhanden")
 
     res = run_single_app(
-        "org.nativescript.LibreLinkUp",
+        "org.nativescript.SampleApp",
         source_root=pathlib.Path("source"),
         backend="arm64mini",
         profile="faithful",

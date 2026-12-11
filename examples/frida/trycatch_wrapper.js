@@ -7,7 +7,7 @@ try {
     if (logPtr) {
         androidLog = new NativeFunction(logPtr, "int", ["int", "pointer", "pointer"]);
     }
-    const tag = Memory.allocUtf8String("KIPPY-FRIDA");
+    const tag = Memory.allocUtf8String("SAMPLE-FRIDA");
 
     // Dual-Logging: Sendet an GUI und nativen Logcat!
     function logToAll(msgString) {

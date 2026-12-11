@@ -55,7 +55,7 @@ BASELINE_ALLOWLIST_PACKAGES: tuple[str, ...] = (
     "Lcoil/",
     "Lio/realm/",
     "Lnet/sqlcipher/",
-    "Ldigifit/android/",
+    "Ldevco/android/",
     "Lh/",
     "Lo/",
     "Lo4;",

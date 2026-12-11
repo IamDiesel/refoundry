@@ -5,7 +5,7 @@ EventBus. Fortschritt/Ereignisse laufen über einen Listener-Callback
 (`iface.Listener`); die Service-Schicht brückt diesen später an den EventBus.
 
 Zielbild: beliebige `.so`/PIE laden, emulieren, snapshotten, liften — der
-zielspezifische Glue (z. B. die LibreLinkUp-White-Box) dockt ausschließlich
+zielspezifische Glue (z. B. die SampleApp-White-Box) dockt ausschließlich
 über `iface.TargetPlugin` an, nie im Kern.
 
 Status: M1-Skelett. Loader ist funktional; Emulator/Snapshot sind Gerüste.

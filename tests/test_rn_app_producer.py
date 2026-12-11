@@ -63,7 +63,7 @@ def _make_synthetic_hbc_v98(strings_spec: list[tuple[bool, str]]) -> bytes:
     return bytes(hdr) + body
 
 
-def test_hermes_hbc_v98_parser_synthetic_and_alpicool():
+def test_hermes_hbc_v98_parser_synthetic_and_coolapp():
     long_url = "https://api.example.invalid/machine/api/activateMachine?" + ("x" * 240)
     raw = _make_synthetic_hbc_v98([
         (False, "flex"),
@@ -81,14 +81,14 @@ def test_hermes_hbc_v98_parser_synthetic_and_alpicool():
     assert "00001234-0000-1000-8000-00805f9b34fb" in parsed["ble_uuids"]
     assert long_url[:40] in (parsed["endpoints"][0] if parsed["endpoints"] else "")
 
-    alpicool_root = os.path.join(_ROOT, "source", "com.alpicoolneutral.fridge.controller", "base_unpacked_apktool")
-    if os.path.isdir(alpicool_root):
-        spec = extract_rn_app_spec(alpicool_root)
+    coolapp_root = os.path.join(_ROOT, "source", "com.coolappneutral.fridge.controller", "base_unpacked_apktool")
+    if os.path.isdir(coolapp_root):
+        spec = extract_rn_app_spec(coolapp_root)
         assert spec["bundle_kind"] == "hbc"
         assert spec["hbc_version"] == 98
         assert spec["archetype"] == "ble_iot"
         assert spec["app_name"] == "CAR FRIDGE FREEZER"
-        assert "https://k3plugin.dev.alpicool.com/machine/api/activateMachine" in spec["endpoints"]
+        assert "https://k3plugin.dev.coolapp.com/machine/api/activateMachine" in spec["endpoints"]
         assert "00001234-0000-1000-8000-00805f9b34fb" in spec["ble_uuids"]
         assert spec["images"]["logo"] and os.path.isfile(spec["images"]["logo"])
 
@@ -126,7 +126,7 @@ def _write_synthetic_rn_ble_apk(base_dir):
         (False, "RNAsyncStorage"),
         (False, "00001234-0000-1000-8000-00805f9b34fb"),
         (False, "00001235-0000-1000-8000-00805f9b34fb"),
-        (False, "https://k3plugin.dev.alpicool.com/machine/api/activateMachine"),
+        (False, "https://k3plugin.dev.coolapp.com/machine/api/activateMachine"),
         (False, "Add Fridge"),
         (True, "Mein Kühlschrank"),
         (False, "Fridge is under APP controls"),
@@ -212,19 +212,19 @@ def _run_and_verify_ble_flow(app_root: str):
     assert any("activateMachine" in e["req"].url for e in net_log.entries)
 
     # Browser-Toggle und Zurueck innerhalb von ReactRootView
-    ctrl.open_browser("https://k3plugin.dev.alpicool.com/machine/api/activateMachine")
+    ctrl.open_browser("https://k3plugin.dev.coolapp.com/machine/api/activateMachine")
     assert ctrl.screen == "browser" and tree.root.find("in_phone_browser_root") is not None
     assert runner.handle_back() is True
     assert ctrl.screen == "control"
 
 
-def test_rn_ble_iot_in_phone_controller_and_alpicool_lifecycle(tmp_path):
+def test_rn_ble_iot_in_phone_controller_and_coolapp_lifecycle(tmp_path):
     synth_root = _write_synthetic_rn_ble_apk(tmp_path / "synth_ble")
     _run_and_verify_ble_flow(synth_root)
 
-    alpicool_root = os.path.join(_ROOT, "source", "com.alpicoolneutral.fridge.controller", "base_unpacked_apktool")
-    if os.path.isdir(alpicool_root):
-        _run_and_verify_ble_flow(alpicool_root)
+    coolapp_root = os.path.join(_ROOT, "source", "com.coolappneutral.fridge.controller", "base_unpacked_apktool")
+    if os.path.isdir(coolapp_root):
+        _run_and_verify_ble_flow(coolapp_root)
 
 
 def test_rn_auth_api_and_encrypted_bundle_modes(tmp_path):

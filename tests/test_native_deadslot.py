@@ -4,7 +4,7 @@ Real-Lib-Smoke: ueberspringt sauber, wenn das 5.1.1-Binary nicht vorliegt."""
 import os
 import pytest
 
-LIB = "source/org.nativescript.LibreLinkUp_5_1_1/base_unpacked_apktool/lib/arm64-v8a/libdb0c.so"
+LIB = "source/org.nativescript.SampleApp_5_1_1/base_unpacked_apktool/lib/arm64-v8a/libdb0c.so"
 
 
 def _have_lib():

@@ -10,7 +10,7 @@ Schema (version 1):
       "version": 1,
       "rules": [
         { "match": {"class": "<regex>", "method": "<regex>"},
-          "to_symbol": "Java_com_abbott_{1}_{method}",
+          "to_symbol": "Java_com_vendor_{1}_{method}",
           "transform": {"method": "strip_prefix:native_"},
           "confidence": 0.9 },
         { "alias": {"Lx/y/Z;->decrypt": "sub_1A2B0"} }

@@ -265,7 +265,7 @@ def test_okhttp_proceed_chain_250k_budget_error_deviation_and_debugstop():
         cli = vm.invoke_virtual(b, "build", "()Lokhttp3/OkHttpClient;", (b,))
         rb = JObject("Lokhttp3/Request$Builder;", {})
         vm.invoke_virtual(rb, "<init>", "()V", (rb,))
-        vm.invoke_virtual(rb, "url", "(Ljava/lang/String;)Lokhttp3/Request$Builder;", (rb, JString("https://api.virtuagym.test/v3/me")))
+        vm.invoke_virtual(rb, "url", "(Ljava/lang/String;)Lokhttp3/Request$Builder;", (rb, JString("https://api.fitapp.test/v3/me")))
         req = vm.invoke_virtual(rb, "build", "()Lokhttp3/Request;", (rb,))
         call = vm.invoke_virtual(cli, "newCall", "(Lokhttp3/Request;)Lokhttp3/Call;", (cli, req))
         return vm.invoke_virtual(call, "execute", "()Lokhttp3/Response;", (call,))
@@ -530,11 +530,11 @@ def test_sqlite_query_structured_ignores_dalvik_null_ints():
     assert not [d for d in vm.deviations.to_list() if d.get("kind") == "sqlite_error"]
 
 
-_VG_UNPACKED = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+_VG_UNPACKED = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
 
 
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte Virtuagym-App nicht vorhanden")
-def test_virtuagym_fitness_database_oncreate_builds_all_tables():
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte FitApp-App nicht vorhanden")
+def test_fitapp_fitness_database_oncreate_builds_all_tables():
     from core.java.glass_runner import GlassAppRunner
     from core.java.objects import JObject
 
@@ -544,7 +544,7 @@ def test_virtuagym_fitness_database_oncreate_builds_all_tables():
     vm.max_steps = 500_000
     vm.step_budget = 500_000
 
-    fd_cls = "Ldigifit/android/virtuagym/domain/db/FitnessDatabase;"
+    fd_cls = "Ldevco/android/fitapp/domain/db/FitnessDatabase;"
     db_helper = JObject(fd_cls, {})
     app_ctx = stubs.make_context()
     vm.invoke(fd_cls, "<init>", "(Landroid/content/Context;)V", (db_helper, app_ctx))
@@ -671,8 +671,8 @@ def test_json_to_jobj_generic_signature_lists_and_maps():
     assert cm_v.fields["title"].text == "Beta"
 
 
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte Virtuagym-App nicht vorhanden")
-def test_virtuagym_cold_start_no_userid0_and_login_with_member_ids(tmp_path):
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte FitApp-App nicht vorhanden")
+def test_fitapp_cold_start_no_userid0_and_login_with_member_ids(tmp_path):
     import json
     from core.java.glass_runner import GlassAppRunner, InstanceState
     from core.java.net_recorder import NetResponse
@@ -707,7 +707,7 @@ def test_virtuagym_cold_start_no_userid0_and_login_with_member_ids(tmp_path):
             "has_coach": False,
             "nr_followers": 0,
             "nr_following": 0,
-            "originates_from_virtuagym": True,
+            "originates_from_fitapp": True,
             "member_ids": [{"club_id": 1234, "member_id": 55555, "member_pro": 0}],
             "content_language": "de",
             "birthday": "1990-01-01",
@@ -736,7 +736,7 @@ def test_virtuagym_cold_start_no_userid0_and_login_with_member_ids(tmp_path):
 
     inst = InstanceState(
         instance_id="test_vg_cold_login",
-        package="digifit.virtuagym.client.android",
+        package="devco.fitapp.client.android",
         app_root=_VG_UNPACKED,
         zone="original",
         apply_patches=False,
@@ -777,7 +777,7 @@ def test_virtuagym_cold_start_no_userid0_and_login_with_member_ids(tmp_path):
 
     assert [n for n in gr.tree.root.walk() if n.vid in ("dlg_title", "dlg_msg")] == []
     assert "FitnessOnboardingActivity" in getattr(getattr(gr.stubs, "_current_activity", None), "cls", "")
-    vp = gr.stubs._prefs_store.get("VirtuaGym.prefs", {})
+    vp = gr.stubs._prefs_store.get("FitApp.prefs", {})
     assert vp.get("profile.userid") == 987654
     assert vp.get("profile.primary_club") == 1234
     assert "profile.clubs" in vp

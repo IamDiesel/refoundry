@@ -14,7 +14,7 @@ from core.java.objects import JArray, JObject, JString
 from core.java.seam_config import SeamConfig
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-_ECOFLOW_DIR = _REPO_ROOT / "source/com.ecoflow/base_unpacked_apktool"
+_DEVICEAPP_DIR = _REPO_ROOT / "source/com.deviceapp/base_unpacked_apktool"
 
 _SMALI_ROOM_DAO = """
 .class public Landroidx/room/Step62DaoImpl;
@@ -147,10 +147,10 @@ def test_step6_2_room_and_sqlite_boundary_equivalence():
 
 
 def test_step6_2_real_androidx_room_classes_in_faithful():
-    if not _ECOFLOW_DIR.is_dir():
-        pytest.skip("EcoFlow APK-Verzeichnis fehlt")
+    if not _DEVICEAPP_DIR.is_dir():
+        pytest.skip("DeviceApp APK-Verzeichnis fehlt")
     scfg = SeamConfig.from_profile("faithful")
-    r = GlassAppRunner(str(_ECOFLOW_DIR), zone="original", seam_config=scfg)
+    r = GlassAppRunner(str(_DEVICEAPP_DIR), zone="original", seam_config=scfg)
     r.build(native_fusion=False, tolerant=True, step_budget=200_000, apply_overlays=False)
     vm = r.vm
     assert vm.allowed_hook_packages == set()

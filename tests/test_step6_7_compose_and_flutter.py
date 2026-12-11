@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Schritt 6.7: Compose (`glucobridge`, `kueckbox`, `virtuagym`) & Flutter (`kippynew`, `fiio`)
+"""Schritt 6.7: Compose (`bridgeapp`, `boxapp`, `fitapp`) & Flutter (`sampleflutter`, `audioapp`)
 im Profil `faithful` ohne Rekonstruktions-Attrappen.
 """
 from __future__ import annotations
@@ -15,8 +15,8 @@ from core.native.linker import get_linker
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 
 
-def test_step6_7_glucobridge_loads_and_runs_native_libs_on_arm64mini():
-    app_dir = _REPO / "source" / "de.glucobridge.app" / "base_unpacked_apktool"
+def test_step6_7_bridgeapp_loads_and_runs_native_libs_on_arm64mini():
+    app_dir = _REPO / "source" / "de.bridgeapp.app" / "base_unpacked_apktool"
     if not app_dir.is_dir():
         pytest.skip(f"APK-Verzeichnis fehlt: {app_dir}")
     scfg = SeamConfig.from_profile("faithful")
@@ -28,7 +28,7 @@ def test_step6_7_glucobridge_loads_and_runs_native_libs_on_arm64mini():
         assert rep["native_methods"] >= 3
         mods = {m.name for m in get_linker(r.fusion["eng"]).modules}
         assert {"libc++_shared.so", "libb11bb8.so", "libglucoale.so"}.issubset(mods), mods
-        assert r.vm.statics.get("Lde/glucobridge/data/ale/NativeAleCryptoEngine;", {}).get("libsLoaded") == 1
+        assert r.vm.statics.get("Lde/bridgeapp/data/ale/NativeAleCryptoEngine;", {}).get("libsLoaded") == 1
         assert (r.vm.hook_hits_by_pkg or {}) == {}
         assert all(
             getattr(e["req"], "origin", "") != "framework_producer"
@@ -42,8 +42,8 @@ def test_step6_7_glucobridge_loads_and_runs_native_libs_on_arm64mini():
 @pytest.mark.parametrize(
     "pkg",
     [
-        "com.example.kueckbox",
-        "digifit.virtuagym.client.android",
+        "com.example.boxapp",
+        "devco.fitapp.client.android",
     ],
 )
 def test_step6_7_compose_apps_faithful_no_reconstructed(pkg):
@@ -70,8 +70,8 @@ def test_step6_7_compose_apps_faithful_no_reconstructed(pkg):
 @pytest.mark.parametrize(
     "pkg,min_natives",
     [
-        ("com.datamars.kippynew", 40),
-        ("com.fiio.control", 50),
+        ("com.example.sampleflutter", 40),
+        ("com.audioapp.control", 50),
     ],
 )
 def test_step6_7_flutter_apps_load_libflutter_and_honest_surface_on_unicorn(pkg, min_natives):

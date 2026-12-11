@@ -1,7 +1,7 @@
 ﻿{
     "BASE_DIR":  "\u003cSET_YOUR_PATH\u003e",
-    "SPLIT_NAME":  "digifit.virtuagym.client.android",
-    "APP_PACKAGE":  "digifit.virtuagym.client.android",
+    "SPLIT_NAME":  "devco.fitapp.client.android",
+    "APP_PACKAGE":  "devco.fitapp.client.android",
     "SIGNER_JAR":  "tools\\uber-apk-signer.jar",
     "APKEDITOR_JAR":  "tools\\APKEditor.jar",
     "LSPATCH_JAR":  "tools\\lspatch.jar",

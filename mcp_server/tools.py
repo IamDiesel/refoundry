@@ -2484,7 +2484,7 @@ def frida_push_collection(ctx, ref):
 # Schreibpfade ausschliesslich data/native/<plugin>/  (Zonen-Policy A1/A2) — identisch
 # zu den Pfaden des GUI-Controllers, damit Index-/Ghidra-Cache GUI<->MCP geteilt werden.
 #
-# IP-neutral: kein LLU-Name hier; die Spezifik lebt im privaten Plugin.
+# IP-neutral: kein TGT-Name hier; die Spezifik lebt im privaten Plugin.
 
 _NATIVE_IMG_CACHE = {}   # abspath -> (mtime, ElfImage)
 _NATIVE_IDX_CACHE = {}   # (abspath, fast) -> (sha, NativeIndex)

@@ -175,7 +175,7 @@ def test_keystore_alias_persists_and_recovers_from_encrypted_prefs(tmp_path):
     ct = R(stubs1, "Ljavax/crypto/Cipher;", "doFinal", "([B)[B", (c_enc, JArray("[B", list(b"user@example.com"))))
     b64_val = base64.b64encode(bytes(iv.data) + bytes(ct.data)).decode("ascii")
 
-    sp1 = stubs1.resolve("Landroid/content/Context;", "getSharedPreferences", "(Ljava/lang/String;I)Landroid/content/SharedPreferences;", [None, JString("VirtuaGym.prefs"), 0], False)[1]
+    sp1 = stubs1.resolve("Landroid/content/Context;", "getSharedPreferences", "(Ljava/lang/String;I)Landroid/content/SharedPreferences;", [None, JString("FitApp.prefs"), 0], False)[1]
     ed1 = R(stubs1, "Landroid/content/SharedPreferences;", "edit", "()Landroid/content/SharedPreferences$Editor;", (sp1,))
     R(stubs1, "Landroid/content/SharedPreferences$Editor;", "putString", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;", (ed1, JString("profile.email"), JString(b64_val)))
     R(stubs1, "Landroid/content/SharedPreferences$Editor;", "apply", "()V", (ed1,))
@@ -201,7 +201,7 @@ def test_keystore_alias_persists_and_recovers_from_encrypted_prefs(tmp_path):
     sk3 = R(stubs3, "Ljava/security/KeyStore;", "getKey", "(Ljava/lang/String;[C)Ljava/security/Key;", (ks3, JString("vg_key"), None))
     assert sk3 is not None
 
-    raw = base64.b64decode(stubs3._prefs_store["VirtuaGym.prefs"]["profile.email"].text)
+    raw = base64.b64decode(stubs3._prefs_store["FitApp.prefs"]["profile.email"].text)
     gcm = JObject("Ljavax/crypto/spec/GCMParameterSpec;")
     R(stubs3, "Ljavax/crypto/spec/GCMParameterSpec;", "<init>", "(I[B)V", (gcm, 128, JArray("[B", list(raw[:12]))))
     c_dec = R(stubs3, "Ljavax/crypto/Cipher;", "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;", (JString("AES/GCM/NoPadding"),), True)
@@ -244,24 +244,24 @@ def test_bundle_typed_parcelable_enummap_and_soft_reference():
     assert R("Ljava/lang/ref/Reference;", "get", "()Ljava/lang/Object;", (sr,)) is None
 
 
-_VG_APP_ROOT = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apkeditor")
-_VG_APPDATA_SRC = os.path.join(_ROOT, "data", "vfs_appdata", "digifit.virtuagym.client.android")
+_VG_APP_ROOT = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apkeditor")
+_VG_APPDATA_SRC = os.path.join(_ROOT, "data", "vfs_appdata", "devco.fitapp.client.android")
 
 
 @pytest.mark.skipif(
     not (os.path.isdir(_VG_APP_ROOT) and os.path.isdir(_VG_APPDATA_SRC)),
-    reason="Entpackte Virtuagym-Sourcen / AppData im Workspace nicht vorhanden",
+    reason="Entpackte FitApp-Sourcen / AppData im Workspace nicht vorhanden",
 )
-def test_virtuagym_no_onboarding_loop_in_isolated_copy(tmp_path):
+def test_fitapp_no_onboarding_loop_in_isolated_copy(tmp_path):
     tmp_appdata = tmp_path / "appdata"
-    isolated_dir = tmp_appdata / "digifit.virtuagym.client.android"
+    isolated_dir = tmp_appdata / "devco.fitapp.client.android"
     shutil.copytree(_VG_APPDATA_SRC, isolated_dir)
 
     # Falls live AppData ausgeloggt ist, synthetische vg_key-Session im isolierten Copy seeden
     _, seed_stubs, _, _ = _make_env()
     try:
         sync_java_appdata_from_dir(seed_stubs, str(isolated_dir))
-        vg_prefs = seed_stubs._prefs_store.get("VirtuaGym.prefs", {})
+        vg_prefs = seed_stubs._prefs_store.get("FitApp.prefs", {})
         raw_auth = vg_prefs.get("profile.authtype")
         auth_val = raw_auth.text if isinstance(raw_auth, JString) else str(raw_auth or "")
         if not auth_val or auth_val == "authtype.none" or not (vg_prefs.get("profile.email") and vg_prefs.get("profile.password")):
@@ -278,7 +278,7 @@ def test_virtuagym_no_onboarding_loop_in_isolated_copy(tmp_path):
             kg = _R(seed_stubs, "Ljavax/crypto/KeyGenerator;", "getInstance", "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;", (JString("AES"), JString("AndroidKeyStore")), True)
             _R(seed_stubs, "Ljavax/crypto/KeyGenerator;", "init", "(Ljava/security/spec/AlgorithmParameterSpec;)V", (kg, spec))
             sk = _R(seed_stubs, "Ljavax/crypto/KeyGenerator;", "generateKey", "()Ljavax/crypto/SecretKey;", (kg,))
-            sp = seed_stubs.resolve("Landroid/content/Context;", "getSharedPreferences", "(Ljava/lang/String;I)Landroid/content/SharedPreferences;", [None, JString("VirtuaGym.prefs"), 0], False)[1]
+            sp = seed_stubs.resolve("Landroid/content/Context;", "getSharedPreferences", "(Ljava/lang/String;I)Landroid/content/SharedPreferences;", [None, JString("FitApp.prefs"), 0], False)[1]
             ed = _R(seed_stubs, "Landroid/content/SharedPreferences;", "edit", "()Landroid/content/SharedPreferences$Editor;", (sp,))
             for k_name, pt in (("profile.email", b"test@example.com"), ("profile.password", b"secret123")):
                 c_enc = _R(seed_stubs, "Ljavax/crypto/Cipher;", "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;", (JString("AES/GCM/NoPadding"),), True)
@@ -302,7 +302,7 @@ def test_virtuagym_no_onboarding_loop_in_isolated_copy(tmp_path):
 
     inst = InstanceState(
         instance_id="test_vg_fork",
-        package="digifit.virtuagym.client.android",
+        package="devco.fitapp.client.android",
         app_root=_VG_APP_ROOT,
         zone="original",
         apply_patches=False,
@@ -328,7 +328,7 @@ def test_virtuagym_no_onboarding_loop_in_isolated_copy(tmp_path):
         # 1) Cold launch recovers vg_key & stays on HomeActivity
         lc.run_app(studio_root=inst.app_root)
         vt.layout()
-        assert getattr(stubs._current_activity, "cls", None) == "Ldigifit/android/virtuagym/presentation/screen/home/overview/view/HomeActivity;"
+        assert getattr(stubs._current_activity, "cls", None) == "Ldevco/android/fitapp/presentation/screen/home/overview/view/HomeActivity;"
 
         # 2) Full login -> onboarding -> notification -> BecomePro Back / direct club flow -> HomeActivity must NOT loop back
         runner2 = GlassAppRunner(
@@ -341,21 +341,21 @@ def test_virtuagym_no_onboarding_loop_in_isolated_copy(tmp_path):
         ctx2 = runner2.build(native_fusion=True, net_mode="mock")
         vm2, lc2, stubs2, vt2 = ctx2["vm"], runner2.runner, ctx2["stubs"], ctx2["tree"]
         for key in ("profile.email", "profile.password", "profile.authtype"):
-            stubs2._prefs_store["VirtuaGym.prefs"].pop(key, None)
+            stubs2._prefs_store["FitApp.prefs"].pop(key, None)
 
         lc2.run_app(studio_root=inst.app_root)
-        assert getattr(stubs2._current_activity, "cls", None) == "Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/view/AccessActivity;"
+        assert getattr(stubs2._current_activity, "cls", None) == "Ldevco/android/fitapp/presentation/screen/access/fitapp/view/AccessActivity;"
         acc_pres = stubs2._current_activity.fields.get("a")
         sync_java_appdata_from_dir(stubs2, str(isolated_dir))
         vm2.invoke(
-            "Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/presenter/AccessPresenter;",
+            "Ldevco/android/fitapp/presentation/screen/access/fitapp/presenter/AccessPresenter;",
             "i",
-            "(Ldigifit/android/virtuagym/presentation/screen/access/virtuagym/presenter/AccessPresenter;)V",
+            "(Ldevco/android/fitapp/presentation/screen/access/fitapp/presenter/AccessPresenter;)V",
             (acc_pres,),
         )
         lc2._drain_runnables()
         lc2.navigate_to_pending()
-        assert getattr(stubs2._current_activity, "cls", None) == "Ldigifit/android/virtuagym/presentation/screen/onboarding/view/FitnessOnboardingActivity;"
+        assert getattr(stubs2._current_activity, "cls", None) == "Ldevco/android/fitapp/presentation/screen/onboarding/view/FitnessOnboardingActivity;"
 
         def _tap(label):
             apply_virtual_clock_spec(stubs2, {"shift_seconds": 3})
@@ -399,12 +399,12 @@ def test_virtuagym_no_onboarding_loop_in_isolated_copy(tmp_path):
             onboarding_taps += 1
         assert len(seen_frags) == len(set(seen_frags))
         assert onboarding_taps >= 2
-        assert getattr(stubs2._current_activity, "cls", None) == "Ldigifit/android/virtuagym/presentation/notification/FitnessNotificationPermissionActivity;"
+        assert getattr(stubs2._current_activity, "cls", None) == "Ldevco/android/fitapp/presentation/notification/FitnessNotificationPermissionActivity;"
         _tap("Maybe later")  # -> BecomePro (Freemium) oder direkt HomeActivity (Club-Mitglied)
-        if getattr(stubs2._current_activity, "cls", None) == "Ldigifit/android/virtuagym/presentation/screen/pro/BecomeProActivity;":
+        if getattr(stubs2._current_activity, "cls", None) == "Ldevco/android/fitapp/presentation/screen/pro/BecomeProActivity;":
             lc2.handle_back()
             vt2.layout()
-        assert getattr(stubs2._current_activity, "cls", None) == "Ldigifit/android/virtuagym/presentation/screen/home/overview/view/HomeActivity;"
+        assert getattr(stubs2._current_activity, "cls", None) == "Ldevco/android/fitapp/presentation/screen/home/overview/view/HomeActivity;"
     finally:
         for st_obj in (stubs, stubs2):
             if st_obj is None:
@@ -423,7 +423,7 @@ def test_sharedprefs_signed_32_64_normalization_and_sqlite_bridge_healing(tmp_pa
     _, sp = stubs.resolve(
         "Landroid/content/Context;", "getSharedPreferences",
         "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
-        (None, JString("VirtuaGym.prefs"), 0), False,
+        (None, JString("FitApp.prefs"), 0), False,
     )
     _, ed = stubs.resolve(
         "Landroid/content/SharedPreferences;", "edit",
@@ -1064,21 +1064,21 @@ def test_net_recorder_unwraps_jobject_strings():
     assert url_obj.fields.get("$url") == "https://example.test/api"
 
 
-_VG_UNPACKED = os.path.join(_ROOT, "source", "digifit.virtuagym.client.android", "base_unpacked_apktool")
+_VG_UNPACKED = os.path.join(_ROOT, "source", "devco.fitapp.client.android", "base_unpacked_apktool")
 
 
-@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte Virtuagym-App nicht vorhanden")
-def test_virtuagym_home_start_screen_toolbar_layout_and_all_four_tabs():
+@pytest.mark.skipif(not os.path.isdir(_VG_UNPACKED), reason="Entpackte FitApp-App nicht vorhanden")
+def test_fitapp_home_start_screen_toolbar_layout_and_all_four_tabs():
     from core.java.net_recorder import NetResponse
     from core.java.surface import SceneGraphSurface, tap
 
     gr = GlassAppRunner(_VG_UNPACKED, zone="original")
     gr.build(net_responder=lambda _r: NetResponse(200, {}, b"{}", "OK"), native_fusion=False)
-    vp = gr.stubs._prefs_store.setdefault("VirtuaGym.prefs", {})
+    vp = gr.stubs._prefs_store.setdefault("FitApp.prefs", {})
     vp["profile.authtype"] = JString("authtype.vg_oauth")
     vp["profile.userid"] = 12345
     gr.run(
-        entry="Ldigifit/android/virtuagym/presentation/screen/home/overview/view/HomeActivity;",
+        entry="Ldevco/android/fitapp/presentation/screen/home/overview/view/HomeActivity;",
         max_steps=800_000,
         native_fusion=False,
     )
