@@ -1,0 +1,4 @@
+#!/bin/sh
+DIR="$(dirname "$0")"
+if command -v python >/dev/null 2>&1; then PY=python; else PY=python3; fi
+exec "$PY" "$DIR/secret_guard.py"
