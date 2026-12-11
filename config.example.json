@@ -1,0 +1,239 @@
+﻿{
+    "BASE_DIR":  "\u003cSET_YOUR_PATH\u003e",
+    "SPLIT_NAME":  "digifit.virtuagym.client.android",
+    "APP_PACKAGE":  "digifit.virtuagym.client.android",
+    "SIGNER_JAR":  "tools\\uber-apk-signer.jar",
+    "APKEDITOR_JAR":  "tools\\APKEditor.jar",
+    "LSPATCH_JAR":  "tools\\lspatch.jar",
+    "TRUSTMEALREADY_APK":  "tools\\TrustMeAlready.apk",
+    "MANIFEST_STRATEGY":  "aapt2",
+    "NATIVE_LIB_STRATEGY":  "zipalign",
+    "INJECT_FRIDA":  false,
+    "INJECT_LSPATCH":  false,
+    "PIPELINES":  {
+                      "PREPARE_WORKSPACE":  [
+                                                {
+                                                    "name":  "Merge Split APKs",
+                                                    "type":  "merge_splits"
+                                                },
+                                                {
+                                                    "name":  "Decompile APK",
+                                                    "type":  "decompile"
+                                                }
+                                            ],
+                      "BUILD_FLUTTER":  [
+                                            {
+                                                "name":  "Backup original APK",
+                                                "type":  "cmd",
+                                                "cmd":  "copy \"{SPLIT_NAME}.apk\" \"{SPLIT_NAME}.zip\"",
+                                                "cwd":  "{APP_SOURCE_DIR}"
+                                            },
+                                            {
+                                                "name":  "Extract APK (tar)",
+                                                "type":  "cmd",
+                                                "cmd":  "tar -xf \"..\\{SPLIT_NAME}.zip\" -C .",
+                                                "cwd":  "{EXTRACT_DIR}"
+                                            },
+                                            {
+                                                "name":  "Apply Hex Patches",
+                                                "type":  "anchor_patch"
+                                            },
+                                            {
+                                                "name":  "Apply LibCarve Patches",
+                                                "type":  "libcarve_patch",
+                                                "target":  "extract"
+                                            },
+                                            {
+                                                "name":  "Repack APK (jar)",
+                                                "type":  "cmd",
+                                                "cmd":  "jar c0f \"{SPLIT_NAME}.apk\" AndroidManifest.xml lib stamp-cert-sha256 META-INF",
+                                                "cwd":  "{EXTRACT_DIR}"
+                                            },
+                                            {
+                                                "name":  "Move repacked APK",
+                                                "type":  "cmd",
+                                                "cmd":  "move /Y \"{EXTRACT_DIR}\\{SPLIT_NAME}.apk\" \"{DEST_DIR}\\{SPLIT_NAME}.apk\"",
+                                                "cwd":  "{BASE_DIR}"
+                                            },
+                                            {
+                                                "name":  "Zipalign (Page Alignment für .so)",
+                                                "type":  "cmd",
+                                                "cmd":  "zipalign -p -f 4 \"{SPLIT_NAME}.apk\" \"{SPLIT_NAME}_aligned.apk\"",
+                                                "cwd":  "{DEST_DIR}"
+                                            },
+                                            {
+                                                "name":  "Overwrite with Aligned APK",
+                                                "type":  "cmd",
+                                                "cmd":  "move /Y \"{SPLIT_NAME}_aligned.apk\" \"{SPLIT_NAME}.apk\"",
+                                                "cwd":  "{DEST_DIR}"
+                                            },
+                                            {
+                                                "name":  "Clean old signatures",
+                                                "type":  "cmd",
+                                                "cmd":  "del /Q /S \"*-debugSigned*.apk\" 2\u003enul",
+                                                "cwd":  "{DEST_DIR}"
+                                            },
+                                            {
+                                                "name":  "Sign all APKs",
+                                                "type":  "cmd",
+                                                "cmd":  "java -jar \"{SIGNER_JAR}\" -a . --skipZipAlign --allowResign",
+                                                "cwd":  "{DEST_DIR}"
+                                            }
+                                        ],
+                      "BUILD_NATIVE":  [
+                                           {
+                                               "name":  "Mirror Original Workspace",
+                                               "type":  "mirror_workspace"
+                                           },
+                                           {
+                                               "name":  "Apply Smali Patches",
+                                               "type":  "smart_patch"
+                                           },
+                                           {
+                                               "name":  "Inject Custom Libs",
+                                               "type":  "inject_custom_libs"
+                                           },
+                                           {
+                                               "name":  "Apply LibCarve Patches",
+                                               "type":  "libcarve_patch"
+                                           },
+                                           {
+                                               "name":  "Inject Added Libs",
+                                               "type":  "inject_added_libs"
+                                           },
+                                           {
+                                               "name":  "Inject Frida Gadget",
+                                               "type":  "inject_frida"
+                                           },
+                                           {
+                                               "name":  "Manifest \u0026 Build (Dynamic Strategy)",
+                                               "type":  "manifest_and_build"
+                                           },
+                                           {
+                                               "name":  "Apply LSPatch",
+                                               "type":  "apply_lspatch"
+                                           },
+                                           {
+                                               "name":  "Clean old signatures",
+                                               "type":  "cmd",
+                                               "cmd":  "del /Q /S \"*-debugSigned*.apk\" 2\u003enul",
+                                               "cwd":  "{DEST_DIR}"
+                                           },
+                                           {
+                                               "name":  "Sign all APKs",
+                                               "type":  "cmd",
+                                               "cmd":  "java -jar \"{SIGNER_JAR}\" -a . --skipZipAlign --allowResign",
+                                               "cwd":  "{DEST_DIR}"
+                                           }
+                                       ],
+                      "FLASH":  [
+                                    {
+                                        "name":  "Install to Device",
+                                        "type":  "cmd",
+                                        "cmd":  "adb install -r -t -d -i com.android.vending {SIGNED_APKS}",
+                                        "cwd":  "{DEST_DIR}"
+                                    }
+                                ],
+                      "TRACE_START":  [
+                                          {
+                                              "name":  "Clear Logcat",
+                                              "type":  "cmd",
+                                              "cmd":  "adb logcat -c",
+                                              "cwd":  "{BASE_DIR}"
+                                          },
+                                          {
+                                              "name":  "Start Logcat",
+                                              "type":  "trace_start",
+                                              "cmd":  "adb logcat --pid={PID} | grep -iE \u0027fatal|crash|debug|linker|frida|console|CryptoAudit\u0027",
+                                              "cwd":  "{BASE_DIR}"
+                                          }
+                                      ],
+                      "TRACE_STOP":  [
+                                         {
+                                             "name":  "Stop Logcat",
+                                             "type":  "trace_stop"
+                                         }
+                                     ]
+                  },
+    "INJECT_DEBUGGABLE":  true,
+    "FRIDA_SETTINGS":  {
+                           "mode":  "script",
+                           "host":  "127.0.0.1",
+                           "port":  27042,
+                           "script_directory_path":  "/data/data/{APP_PACKAGE}/files/frida_scripts",
+                           "active_script_id":  null,
+                           "pause_on_load":  true
+                       },
+    "NDK_DIR":  "",
+    "DEFAULT_ABI":  "arm64-v8a",
+    "DEFAULT_API_LEVEL":  30,
+    "NDK_FALLBACK_VERSION":  "r27c",
+    "NATIVE_MAX_PAGE_SIZE":  16384,
+    "INJECT_NSC":  true,
+    "EXEC_RUN_DIR_DEFAULT":  "/data/local/tmp",
+    "EXEC_BACKUP_KEEP":  10,
+    "EXEC_COLOR_PER_EXE":  true,
+    "MCP_SETTINGS":  {
+                         "server":  {
+                                        "enabled":  false,
+                                        "autostart":  false,
+                                        "host":  "127.0.0.1",
+                                        "port":  8765,
+                                        "transport":  "http"
+                                    },
+                         "require_confirm_each_call":  true,
+                         "log_export_dir":  "Claude outputs\\logs",
+                         "audit":  {
+                                       "enabled":  true,
+                                       "file":  "data\\mcp_audit.jsonl",
+                                       "log_args":  true
+                                   },
+                         "tools":  {
+                                       "app.pull_apk":  true,
+                                       "lib.build":  true,
+                                       "lib.delete":  true,
+                                       "favorites.delete":  true,
+                                       "pipeline.run":  true,
+                                       "pipeline.flash":  true,
+                                       "device.ls":  true,
+                                       "device.pull":  true,
+                                       "device.vault_bundle":  true,
+                                       "device.push":  true,
+                                       "device.delete":  true,
+                                       "exec.deploy_run":  true,
+                                       "exec.pull_result":  true,
+                                       "exec.delete":  true,
+                                       "app.start":  true,
+                                       "app.stop":  true,
+                                       "api.clear":  true,
+                                       "net.push_cert":  true,
+                                       "net.route":  true,
+                                       "frida.scripts_delete":  true,
+                                       "frida.collections_delete":  true,
+                                       "frida.push_collection":  true,
+                                       "native.dbg_step":  true,
+                                       "native.dbg_resume":  true,
+                                       "native.os_config_set":  true,
+                                       "native.session_set":  true,
+                                       "libcarve.session_set":  true,
+                                       "libcarve.compile":  true
+                                   },
+                         "caps":  {
+                                      "build":  true,
+                                      "flash":  true,
+                                      "app_start":  true,
+                                      "exec_run":  true,
+                                      "file_manager":  true,
+                                      "delete_ops":  true,
+                                      "dbg_write":  true,
+                                      "session_write":  true,
+                                      "os_write":  true
+                                  },
+                         "console":  {
+                                         "max_bytes":  20971520,
+                                         "clear_on_app_start":  true
+                                     }
+                     },
+    "ADB_DEVICE_SERIAL":  "",
+    "DEBUGGER_PERSIST_SESSION":  true
+}
