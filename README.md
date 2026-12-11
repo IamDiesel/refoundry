@@ -1,10 +1,10 @@
-# Android RE Patching Framework - Technical Documentation
+# refoundry — Android RE Research Framework
 
 A Python-based automation utility designed for Android reverse engineering workflows.
 
-This application automates the sequential execution of unpacking, binary hex patching, native library replacements, Smali modification, repackaging, cryptographic signing, ADB sideloading, and logcat tracing. It facilitates the local integration of static code analysis, dynamic instrumentation (Frida), and MITM proxying for applications, including native Java/Kotlin builds and Dart AOT-compiled (Flutter) applications. It additionally exposes an **MCP server** for controlled AI-agent operation (see §4.10).
+This application automates the sequential execution of unpacking, binary hex patching, native library replacements, Smali modification, repackaging, cryptographic signing, ADB sideloading, and logcat tracing. It facilitates the local integration of static code analysis, dynamic instrumentation (Frida), and MITM proxying for applications, including native Java/Kotlin builds and Dart AOT-compiled (Flutter) applications. It additionally exposes an **MCP server** for controlled AI-agent operation (see Â§4.10).
 
-⚠️ **Disclaimer:**
+âš ï¸ **Disclaimer:**
 
 *This project is provided strictly for educational purposes and security research. The repository does not distribute copyrighted APK files or proprietary binaries. Users must supply legally obtained binaries. The tools are intended exclusively for local testing environments during security analysis.*
 
@@ -25,139 +25,141 @@ The application is written in Python and utilizes `tkinter` for its graphical us
 The framework is organized into a strictly modular directory structure, separating state management, business logic, background services, and graphical interfaces. Below is the comprehensive map of all application components:
 
 ```text
-├── main.py                             # Entry point, dependency injection, and PATH resolution[cite: 67]
-├── gui.py                              # Main Tkinter application class and tab initialization[cite: 68]
-├── requirements.txt                    # Python dependencies (mitmproxy, frida-tools, etc.)[cite: 69]
-│
-├── core/                               # Application core and data processing logic
-│   ├── data_extractor.py               # Data extraction via JSONPath, Regex, or Byte-Offsets[cite: 49]
-│   ├── fuzzing_engine.py               # Opcode normalization and heuristic diffing search[cite: 50]
-│   ├── column_config_manager.py        # Logic and rules for custom API table columns[cite: 51]
-│   ├── column_display_manager.py       # Visibility management for custom UI columns[cite: 52]
-│   │
-│   ├── application/                    # Global state and communication
-│   │   ├── event_bus.py                # Central Pub/Sub event bus for decoupled messaging[cite: 65]
-│   │   ├── ki_exchange_model.py        # Shared Human<->AI tab sync coordinator (⬆ An KI / ⬇ Von KI / ⇅ Abgleich)
-│   │   └── session_state.py            # Holds active patches (Hex, Smali, LibCarve, Libs)[cite: 66]
-│   │
-│   ├── java/                           # Transparent Dalvik/ART Glass Debugger & Fusion VFS 2.0
-│   │   ├── fusion_loader.py            # Unified Java<->Native loader (Prio-1 VFS overlays & self_cache)
-│   │   └── glass_runner.py             # GlassAppRunner: lifecycle execution, View/Net recorders & Forks/Snapshots
-│   │
-│   ├── domain/                         # Domain models and custom exceptions
-│   │   ├── exceptions.py               # PatchConflictException for build interruption[cite: 64]
-│   │   └── frida_models.py             # Dataclasses for Frida scripts, configs, and collections[cite: 63]
-│   │
-│   ├── infrastructure/                 # Low-level system interactions
-│   │   ├── command_runner.py           # Subprocess wrapper for blocking and live-stream execution[cite: 61]
-│   │   ├── config_manager.py           # Loads JSON configs and builds dynamic workspace paths[cite: 62]
-│   │   └── tool_manager.py             # Auto-downloader for Apktool, Node.js, Graphviz, Frida, etc.[cite: 60]
-│   │
-│   ├── pipeline/                       # Build process orchestration
-│       ├── engine.py                   # Translates JSON pipelines into sequential step execution[cite: 53]
-│       ├── step_interface.py           # Abstract base class (ABC) for all pipeline steps[cite: 54]
-│       └── steps/                      # Modular pipeline step implementations
-│           ├── apk_steps.py            # Decompilation, Split-merging, and Manifest patching[cite: 59]
-│           ├── basic_steps.py          # Generic CLI commands and workspace mirroring[cite: 55]
-│           ├── hook_steps.py           # Injectors for Frida Gadget and LSPosed/TrustMeAlready[cite: 56]
-│           ├── patch_steps.py          # Appliers for Smali, Hex offsets, and custom native libs[cite: 57]
-│           └── trace_steps.py          # Background starters for ADB logcat tracing[cite: 58]
-│   │
-│   └── native/                         # Native AArch64 static analysis + emulation (Native Studio)
-│       ├── loader.py                   # ELF parser (segments, dynsyms, relocs, AArch64 detection)
-│       ├── nindex.py                   # NativeIndex: XREF/CallGraph index (capstone, SHA-gated cache)
-│       ├── unpack.py                   # UnpackRegistry: discover/decrypt packed libs via plugins
-│       ├── engine_arm64.py             # Arm64Engine/Decoder: in-process AArch64 emulation
-│       └── arm64mini.py                # Frozen CPU/Mem contract (shared with lipy 'ale_pure')
-│
-├── services/                           # Stateless background services
-│   ├── active_session_service.py       # Konfliktsichere Persistenz aller aktiven Session-Patches (inkl. LibCarve)
-│   ├── adb_network_service.py          # ADB proxy routing and mitmproxy certificate pushing[cite: 30]
-│   ├── api_db_service.py               # SQLite database operations for intercepted HTTP traffic[cite: 26]
-│   ├── callgraph_service.py            # RAM-based Callgraph edge/node relationship mapping[cite: 27]
-│   ├── device_file_service.py          # Sandbox navigation (run-as) and base64 file transfers[cite: 28]
-│   ├── exploration_service.py          # Recursive Callgraph traversal and deep-explore logic[cite: 29]
-│   ├── favorite_service.py             # Persistent storage and loading of favorite patch sets[cite: 39]
-│   ├── frida_compiler_service.py       # Node.js workspace setup and JS/TS compilation via frida-compile[cite: 40]
-│   ├── frida_server_service.py         # Reverse TCP-Tunneling and PortalService daemon handling[cite: 31]
-│   ├── frida_service.py                # Manager for persistent Frida scripts and snippets[cite: 32]
-│   ├── frida_sync_service.py           # Device sync (Push/Delete) to Scoped Storage via run-as[cite: 33]
-│   ├── ghost_log_service.py            # Native file-streaming tail listener for Logcat bypass[cite: 34]
-│   ├── graphviz_service.py             # DOT-format generation and SVG exporting for Callgraphs[cite: 35]
-│   ├── history_service.py              # Test session recording and Markdown report generation[cite: 36]
-│   ├── logcat_service.py               # Asynchronous ADB logcat trace capturing & Frida log routing[cite: 37]
-│   ├── mitm_addon.py                   # mitmdump Addon script injecting intercept logic into the proxy[cite: 38]
-│   ├── patch_service.py                # Evaluates original Smali against RAM cache for exact/structural matches[cite: 46]
-│   ├── profile_manager_service.py      # Manages ADB command templates (Intents & Logcat filters)[cite: 47]
-│   ├── proxy_service.py                # Subprocess controller for starting/stopping mitmdump[cite: 48]
-│   ├── smali_fs_service.py             # Cross-platform Dalvik path resolution and method extraction[cite: 41]
-│   ├── smali_parser.py                 # Regex-based extraction of methods, fields, and data flows[cite: 42]
-│   ├── smali_search_service.py         # Threaded RAM caching, pickling, and text indexing[cite: 43]
-│   ├── smali_struct_service.py         # Physical creation and injection of predefined Smali templates[cite: 44]
-│   ├── xref_service.py                 # Cross-Reference resolution for incoming method calls[cite: 45]
-│   ├── ghidra_service.py               # Ghidra headless decompile (Java scripts, stream+cancel+cache)
-│   ├── flutter_api_extractor_service.py # Optional static Cognito/GraphQL/REST extractor (flutter_assets + libapp.so)
-│   ├── ki_workspace_sync_service.py    # Mensch<->KI Sync fuer Workspace & API Inspector (seq + is_dirty Clobber-Schutz)
-│   ├── libcarve_compiler_service.py    # ARM64 ASM + NDK clang C-Cave Recompiler + 16-KB ELF64 Segment Injection
-│   ├── libcarve_pattern_service.py     # Relocation-masked Wildcard-AOB signature generator & multi-stage matcher
-│   ├── native_emu_service.py           # Emulation service wrapping core/native (events, run/snapshot)
-│   ├── workspace_overlay_service.py    # Zero-Build RAM/VFS 2.0 overlay collector for Smali/LibForge/LibCarve/Hex
-│   ├── native_bridge/                  # On-device native helper bridge (README_native_bridge.md)
-│   └── ghidra_scripts/                 # GhidraScripts: DecompileOne.java, SpeedAnalysis.java
-│
-├── mcp_server/                         # Model Context Protocol server (stdio + streamable HTTP, Groups A–N)
-│
-├── ui/                                 # Graphical User Interface (MVC Implementation)
-│   ├── utils.py                        # Global UI utilities (e.g., Treeview copy-to-clipboard formatting)[cite: 23]
-│   │
-│   ├── controllers/                    # Logic handlers receiving UI events
-│   │   ├── debugger_controller.py          # Glass Dalvik+ARM64 debugger & Zero-Build live overlay controller
-│   │   ├── device_file_manager_controller.py # File transfer and directory navigation coordinator[cite: 10]
-│   │   ├── favorite_patches_controller.py    # Patch loading and conflict handling via FuzzyMatcher[cite: 7]
-│   │   ├── frida_manager_controller.py       # Frida mode switching and device synchronization[cite: 8]
-│   │   ├── fuzzy_match_controller.py         # Fuzzy search execution and side-by-side diffing[cite: 9]
-│   │   ├── lib_carve_controller.py           # LibCarve controller (Outline/XREF/Graphs/Decompile/Patch/Compile)
-│   │   ├── smali_cg_controller.py            # Treeview manipulation and live-filtering for Callgraphs[cite: 11]
-│   │   ├── smali_studio_controller.py        # Central hub for static analysis and XREF delegation[cite: 12]
-│   │   ├── workspace_controller.py           # Main pipeline executor (Build, Flash, Uninstall)[cite: 13]
-│   │   └── native_studio_controller.py       # Native Studio: disasm/emulation/Ghidra-decompile coordinator
-│   │
-│   ├── dialogs/                        # Popup windows and configuration dialogs
-│   │   ├── column_dialogs.py           # Customization dialogs for API columns and visibility[cite: 4]
-│   │   ├── favorite_patches_dialog.py  # Manager UI for saved patch sets and live previews[cite: 5]
-│   │   ├── flutter_api_extract_dialog.py # Optional preview/import dialog for static Flutter/Dart API templates
-│   │   ├── frida_manager_dialog.py     # IDE-like editor with Drawer-Pattern for Frida scripts[cite: 6]
-│   │   ├── fuzzy_matcher_dialog.py     # Conflict resolution UI for structural Smali deviations[cite: 1]
-│   │   ├── global_search_dialog.py     # Standalone real-time search window for the RAM index[cite: 2]
-│   │   ├── struct_dialog.py            # Generator UI for creating new Smali classes from templates[cite: 3]
-│   │   ├── native_fuzzy_match_dialog.py # Conflict resolution UI for relocated native Wildcard-AOB matches
-│   │   └── native_search_dialog.py     # Global search window over NativeIndex (Symbol/String/Addr/ASM/AOB)
-│   │
-│   ├── tabs/                           # Main notebook sections
-│   │   ├── api_inspector_tab.py        # HTTP traffic table, proxy controls, and ADB network routing[cite: 21]
-│   │   ├── app_manager_tab.py          # Lists installed packages and handles ADB pull operations[cite: 20]
-│   │   ├── debugger_tab.py             # Glass Debugger UI (Zone, Overlays, Disasm/Smali, Screen/Net/Timeline)
-│   │   ├── device_file_manager_tab.py  # Treeview file explorer with asynchronous download progress[cite: 14]
-│   │   ├── history_tab.py              # Visualizes past patching sessions and test results[cite: 15]
-│   │   ├── launcher_logger_tab.py      # App launch intent controls and live color-coded console[cite: 16]
-│   │   ├── lib_carve_tab.py            # Workspace subtab 🔪 LibCarve (C / ASM / ELF Patch Studio)
-│   │   ├── settings_tab.py             # Form for base paths and JSON-based pipeline customization[cite: 17]
-│   │   ├── smali_studio_tab.py         # Static analyzer interface (Editor, Outline, Callgraph, Data flows)[cite: 18]
-│   │   ├── workspace_tab.py            # Pipeline controls, Hex/Lib/LibForge/LibCarve/Smali Studio[cite: 19]
-│   │   ├── analyse_tab.py              # "Analyse" container hosting API Inspector + Native Studio
-│   │   └── native_studio_tab.py        # Native Studio UI: Outline, Disasm table, Run-Panel, C-tabs
-│   │
-│   └── widgets/                        # Reusable custom UI components
-│       ├── libcarve_editor_widget.py   # Split editor (Original ASM/C/Hex + Edit ASM/C-Cave/Hex) with lazy highlighting
-│       └── smali_editor_widget.py      # Editor with viewport-based (debounced) regex syntax highlighting[cite: 22]
-│
-├── data/                               # Persistent JSON data, snippets, profiles, and SQLite databases
-├── tools/                              # External dependencies (auto-downloaded by ToolManager)
-├── source/                             # Original target APK files (and local splits)
-├── destination/                        # Output directory for patched, aligned, and signed APKs
-└── archives/                           # Auto-generated backup directories containing build artifacts and trace logs
+â”œâ”€â”€ main.py                             # Entry point, dependency injection, and PATH resolution
+â”œâ”€â”€ gui.py                              # Main Tkinter application class and tab initialization
+â”œâ”€â”€ requirements.txt                    # Python dependencies (mitmproxy, frida-tools, etc.)
+â”‚
+â”œâ”€â”€ core/                               # Application core and data processing logic
+â”‚   â”œâ”€â”€ data_extractor.py               # Data extraction via JSONPath, Regex, or Byte-Offsets
+â”‚   â”œâ”€â”€ fuzzing_engine.py               # Opcode normalization and heuristic diffing search
+â”‚   â”œâ”€â”€ column_config_manager.py        # Logic and rules for custom API table columns
+â”‚   â”œâ”€â”€ column_display_manager.py       # Visibility management for custom UI columns
+â”‚   â”‚
+â”‚   â”œâ”€â”€ application/                    # Global state and communication
+â”‚   â”‚   â”œâ”€â”€ event_bus.py                # Central Pub/Sub event bus for decoupled messaging
+â”‚   â”‚   â”œâ”€â”€ ki_exchange_model.py        # Shared Human<->AI tab sync coordinator (â¬† An KI / â¬‡ Von KI / â‡… Abgleich)
+â”‚   â”‚   â””â”€â”€ session_state.py            # Holds active patches (Hex, Smali, LibCarve, Libs)
+â”‚   â”‚
+â”‚   â”œâ”€â”€ java/                           # Transparent Dalvik/ART Glass Debugger & Fusion VFS 2.0
+â”‚   â”‚   â”œâ”€â”€ fusion_loader.py            # Unified Java<->Native loader (Prio-1 VFS overlays & self_cache)
+â”‚   â”‚   â””â”€â”€ glass_runner.py             # GlassAppRunner: lifecycle execution, View/Net recorders & Forks/Snapshots
+â”‚   â”‚
+â”‚   â”œâ”€â”€ domain/                         # Domain models and custom exceptions
+â”‚   â”‚   â”œâ”€â”€ exceptions.py               # PatchConflictException for build interruption
+â”‚   â”‚   â””â”€â”€ frida_models.py             # Dataclasses for Frida scripts, configs, and collections
+â”‚   â”‚
+â”‚   â”œâ”€â”€ infrastructure/                 # Low-level system interactions
+â”‚   â”‚   â”œâ”€â”€ command_runner.py           # Subprocess wrapper for blocking and live-stream execution
+â”‚   â”‚   â”œâ”€â”€ config_manager.py           # Loads JSON configs and builds dynamic workspace paths
+â”‚   â”‚   â””â”€â”€ tool_manager.py             # Auto-downloader for Apktool, Node.js, Graphviz, Frida, etc.
+â”‚   â”‚
+â”‚   â”œâ”€â”€ pipeline/                       # Build process orchestration
+â”‚       â”œâ”€â”€ engine.py                   # Translates JSON pipelines into sequential step execution
+â”‚       â”œâ”€â”€ step_interface.py           # Abstract base class (ABC) for all pipeline steps
+â”‚       â””â”€â”€ steps/                      # Modular pipeline step implementations
+â”‚           â”œâ”€â”€ apk_steps.py            # Decompilation, Split-merging, and Manifest patching
+â”‚           â”œâ”€â”€ basic_steps.py          # Generic CLI commands and workspace mirroring
+â”‚           â”œâ”€â”€ hook_steps.py           # Injectors for Frida Gadget and LSPosed/TrustMeAlready
+â”‚           â”œâ”€â”€ patch_steps.py          # Appliers for Smali, Hex offsets, and custom native libs
+â”‚           â””â”€â”€ trace_steps.py          # Background starters for ADB logcat tracing
+â”‚   â”‚
+â”‚   â””â”€â”€ native/                         # Native AArch64 static analysis + emulation (Native Studio)
+â”‚       â”œâ”€â”€ loader.py                   # ELF parser (segments, dynsyms, relocs, AArch64 detection)
+â”‚       â”œâ”€â”€ nindex.py                   # NativeIndex: XREF/CallGraph index (capstone, SHA-gated cache)
+â”‚       â”œâ”€â”€ unpack.py                   # UnpackRegistry: discover/decrypt packed libs via plugins
+â”‚       â”œâ”€â”€ engine_arm64.py             # Arm64Engine/Decoder: in-process AArch64 emulation
+â”‚       â””â”€â”€ arm64mini.py                # Frozen CPU/Mem contract (shared with lipy 'ale_pure')
+â”‚
+â”œâ”€â”€ services/                           # Stateless background services
+â”‚   â”œâ”€â”€ active_session_service.py       # Konfliktsichere Persistenz aller aktiven Session-Patches (inkl. LibCarve)
+â”‚   â”œâ”€â”€ adb_network_service.py          # ADB proxy routing and mitmproxy certificate pushing
+â”‚   â”œâ”€â”€ api_db_service.py               # SQLite database operations for intercepted HTTP traffic
+â”‚   â”œâ”€â”€ callgraph_service.py            # RAM-based Callgraph edge/node relationship mapping
+â”‚   â”œâ”€â”€ device_file_service.py          # Sandbox navigation (run-as) and base64 file transfers
+â”‚   â”œâ”€â”€ exploration_service.py          # Recursive Callgraph traversal and deep-explore logic
+â”‚   â”œâ”€â”€ favorite_service.py             # Persistent storage and loading of favorite patch sets
+â”‚   â”œâ”€â”€ frida_compiler_service.py       # Node.js workspace setup and JS/TS compilation via frida-compile
+â”‚   â”œâ”€â”€ frida_server_service.py         # Reverse TCP-Tunneling and PortalService daemon handling
+â”‚   â”œâ”€â”€ frida_service.py                # Manager for persistent Frida scripts and snippets
+â”‚   â”œâ”€â”€ frida_sync_service.py           # Device sync (Push/Delete) to Scoped Storage via run-as
+â”‚   â”œâ”€â”€ ghost_log_service.py            # Native file-streaming tail listener for Logcat bypass
+â”‚   â”œâ”€â”€ graphviz_service.py             # DOT-format generation and SVG exporting for Callgraphs
+â”‚   â”œâ”€â”€ history_service.py              # Test session recording and Markdown report generation
+â”‚   â”œâ”€â”€ logcat_service.py               # Asynchronous ADB logcat trace capturing & Frida log routing
+â”‚   â”œâ”€â”€ mitm_addon.py                   # mitmdump Addon script injecting intercept logic into the proxy
+â”‚   â”œâ”€â”€ patch_service.py                # Evaluates original Smali against RAM cache for exact/structural matches
+â”‚   â”œâ”€â”€ profile_manager_service.py      # Manages ADB command templates (Intents & Logcat filters)
+â”‚   â”œâ”€â”€ proxy_service.py                # Subprocess controller for starting/stopping mitmdump
+â”‚   â”œâ”€â”€ smali_fs_service.py             # Cross-platform Dalvik path resolution and method extraction
+â”‚   â”œâ”€â”€ smali_parser.py                 # Regex-based extraction of methods, fields, and data flows
+â”‚   â”œâ”€â”€ smali_search_service.py         # Threaded RAM caching, pickling, and text indexing
+â”‚   â”œâ”€â”€ smali_struct_service.py         # Physical creation and injection of predefined Smali templates
+â”‚   â”œâ”€â”€ xref_service.py                 # Cross-Reference resolution for incoming method calls
+â”‚   â”œâ”€â”€ ghidra_service.py               # Ghidra headless decompile (Java scripts, stream+cancel+cache)
+â”‚   â”œâ”€â”€ flutter_api_extractor_service.py # Optional static Cognito/GraphQL/REST extractor (flutter_assets + libapp.so)
+â”‚   â”œâ”€â”€ ki_workspace_sync_service.py    # Mensch<->KI Sync fuer Workspace & API Inspector (seq + is_dirty Clobber-Schutz)
+â”‚   â”œâ”€â”€ libcarve_compiler_service.py    # ARM64 ASM + NDK clang C-Cave Recompiler + 16-KB ELF64 Segment Injection
+â”‚   â”œâ”€â”€ libcarve_pattern_service.py     # Relocation-masked Wildcard-AOB signature generator & multi-stage matcher
+â”‚   â”œâ”€â”€ native_emu_service.py           # Emulation service wrapping core/native (events, run/snapshot)
+â”‚   â”œâ”€â”€ workspace_overlay_service.py    # Zero-Build RAM/VFS 2.0 overlay collector for Smali/LibForge/LibCarve/Hex
+â”‚   â”œâ”€â”€ native_bridge/                  # On-device native helper bridge (README_native_bridge.md)
+â”‚   â””â”€â”€ ghidra_scripts/                 # GhidraScripts: DecompileOne.java, SpeedAnalysis.java
+â”‚
+â”œâ”€â”€ mcp_server/                         # Model Context Protocol server (stdio + streamable HTTP, Groups Aâ€“N)
+â”‚
+â”œâ”€â”€ ui/                                 # Graphical User Interface (MVC Implementation)
+â”‚   â”œâ”€â”€ utils.py                        # Global UI utilities (e.g., Treeview copy-to-clipboard formatting)
+â”‚   â”‚
+â”‚   â”œâ”€â”€ controllers/                    # Logic handlers receiving UI events
+â”‚   â”‚   â”œâ”€â”€ debugger_controller.py          # Glass Dalvik+ARM64 debugger & Zero-Build live overlay controller
+â”‚   â”‚   â”œâ”€â”€ device_file_manager_controller.py # File transfer and directory navigation coordinator
+â”‚   â”‚   â”œâ”€â”€ favorite_patches_controller.py    # Patch loading and conflict handling via FuzzyMatcher
+â”‚   â”‚   â”œâ”€â”€ frida_manager_controller.py       # Frida mode switching and device synchronization
+â”‚   â”‚   â”œâ”€â”€ fuzzy_match_controller.py         # Fuzzy search execution and side-by-side diffing
+â”‚   â”‚   â”œâ”€â”€ lib_carve_controller.py           # LibCarve controller (Outline/XREF/Graphs/Decompile/Patch/Compile)
+â”‚   â”‚   â”œâ”€â”€ smali_cg_controller.py            # Treeview manipulation and live-filtering for Callgraphs
+â”‚   â”‚   â”œâ”€â”€ smali_studio_controller.py        # Central hub for static analysis and XREF delegation
+â”‚   â”‚   â”œâ”€â”€ workspace_controller.py           # Main pipeline executor (Build, Flash, Uninstall)
+â”‚   â”‚   â””â”€â”€ native_studio_controller.py       # Native Studio: disasm/emulation/Ghidra-decompile coordinator
+â”‚   â”‚
+â”‚   â”œâ”€â”€ dialogs/                        # Popup windows and configuration dialogs
+â”‚   â”‚   â”œâ”€â”€ column_dialogs.py           # Customization dialogs for API columns and visibility
+â”‚   â”‚   â”œâ”€â”€ favorite_patches_dialog.py  # Manager UI for saved patch sets and live previews
+â”‚   â”‚   â”œâ”€â”€ flutter_api_extract_dialog.py # Optional preview/import dialog for static Flutter/Dart API templates
+â”‚   â”‚   â”œâ”€â”€ frida_manager_dialog.py     # IDE-like editor with Drawer-Pattern for Frida scripts
+â”‚   â”‚   â”œâ”€â”€ fuzzy_matcher_dialog.py     # Conflict resolution UI for structural Smali deviations
+â”‚   â”‚   â”œâ”€â”€ global_search_dialog.py     # Standalone real-time search window for the RAM index
+â”‚   â”‚   â”œâ”€â”€ struct_dialog.py            # Generator UI for creating new Smali classes from templates
+â”‚   â”‚   â”œâ”€â”€ native_fuzzy_match_dialog.py # Conflict resolution UI for relocated native Wildcard-AOB matches
+â”‚   â”‚   â””â”€â”€ native_search_dialog.py     # Global search window over NativeIndex (Symbol/String/Addr/ASM/AOB)
+â”‚   â”‚
+â”‚   â”œâ”€â”€ tabs/                           # Main notebook sections
+â”‚   â”‚   â”œâ”€â”€ api_inspector_tab.py        # HTTP traffic table, proxy controls, and ADB network routing
+â”‚   â”‚   â”œâ”€â”€ app_manager_tab.py          # Lists installed packages and handles ADB pull operations
+â”‚   â”‚   â”œâ”€â”€ debugger_tab.py             # Glass Debugger UI (Zone, Overlays, Disasm/Smali, Screen/Net/Timeline)
+â”‚   â”‚   â”œâ”€â”€ device_file_manager_tab.py  # Treeview file explorer with asynchronous download progress
+â”‚   â”‚   â”œâ”€â”€ history_tab.py              # Visualizes past patching sessions and test results
+â”‚   â”‚   â”œâ”€â”€ launcher_logger_tab.py      # App launch intent controls and live color-coded console
+â”‚   â”‚   â”œâ”€â”€ lib_carve_tab.py            # Workspace subtab ðŸ”ª LibCarve (C / ASM / ELF Patch Studio)
+â”‚   â”‚   â”œâ”€â”€ settings_tab.py             # Form for base paths and JSON-based pipeline customization
+â”‚   â”‚   â”œâ”€â”€ smali_studio_tab.py         # Static analyzer interface (Editor, Outline, Callgraph, Data flows)
+â”‚   â”‚   â”œâ”€â”€ workspace_tab.py            # Pipeline controls, Hex/Lib/LibForge/LibCarve/Smali Studio
+â”‚   â”‚   â”œâ”€â”€ analyse_tab.py              # "Analyse" container hosting API Inspector + Native Studio
+â”‚   â”‚   â””â”€â”€ native_studio_tab.py        # Native Studio UI: Outline, Disasm table, Run-Panel, C-tabs
+â”‚   â”‚
+â”‚   â””â”€â”€ widgets/                        # Reusable custom UI components
+â”‚       â”œâ”€â”€ libcarve_editor_widget.py   # Split editor (Original ASM/C/Hex + Edit ASM/C-Cave/Hex) with lazy highlighting
+â”‚       â””â”€â”€ smali_editor_widget.py      # Editor with viewport-based (debounced) regex syntax highlighting
+â”‚
+â”œâ”€â”€ data/                               # Persistent JSON data, snippets, profiles, and SQLite databases
+â”œâ”€â”€ tools/                              # External dependencies (auto-downloaded by ToolManager)
+â”œâ”€â”€ source/                             # Original target APK files (and local splits)
+â”œâ”€â”€ destination/                        # Output directory for patched, aligned, and signed APKs
+â””â”€â”€ archives/                           # Auto-generated backup directories containing build artifacts and trace logs
 
 ```
+
+> **Also at the top level:** `config.example.json` (config template — copy to `config.json`), `.githooks/` (commit guard), `templates/` (Frida script templates), `config/` (UI layouts), and `examples/` (generic, target-neutral Frida helpers). The `data/`, `tools/`, `source/`, `destination/` and `archives/` directories are generated at runtime and are **git-ignored**.
 
 ## 2. Core Algorithms & Data Processing
 
@@ -186,7 +188,27 @@ The framework creates a complete RAM-indexed representation of the disassembled 
 
 ## 3. System Requirements & Bootstrapping
 
-The framework requires **Python 3.x** and a Java Development Kit (JDK).
+The framework requires **Python 3.12** (or any supported 3.x) and a Java Development Kit (JDK).
+
+### Local setup
+
+```bash
+# Create a virtual environment (Python 3.12 recommended)
+python -m venv .venv
+
+# Install dependencies
+pip install -r requirements.txt
+pip install -r requirements-dev.txt      # tests / dev tooling
+
+# Create your local, per-machine config (git-ignored):
+# copy config.example.json -> config.json and set BASE_DIR to this repo's path
+
+# Enable the commit guard (versioned pre-commit secret/path scanner)
+git config core.hooksPath .githooks
+
+# Run
+python main.py
+```
 
 **Automated Bootstrapping (`ToolManager` & `main.py`):**
 Upon execution (`main.py`), the application initiates a `bootstrap_environment()` routine. It dynamically resolves Android SDK paths (like `zipalign`) and downloads missing third-party binaries:
@@ -241,7 +263,7 @@ A comprehensive IDE-like interface for managing and injecting dynamic instrument
 **The Ghost Protocol (Native File Trace):**
 To bypass strict Android Zygote `stdout` restrictions, Logcat truncation, and UI-blocking timeouts during time-critical loops, the framework provides a "Ghost Log" fallback. By utilizing Frida's C-level File API (`frida_file_comm_extensive.js`) to write logs directly to `/data/data/{APP_PACKAGE}/ghost.log` and establishing a synchronous `adb shell run-as tail -f` background listener, the framework captures analysis data in real-time, completely bypassing the standard Android log buffers.
 
-**MCP-Steuerung:** Betriebsmodi, App-Start-Verhalten (`pause_on_load`), Netzwerk/ScriptDirectory, der Build-Schalter (`INJECT_FRIDA`) sowie Skripte und Collections lassen sich vollständig über den MCP-Server steuern (§4.10); Skripte/Collections tragen dabei `version` + `description` wie die übrigen Artefakte, und der Gerätesync (Collection → Gerät) ist gated.
+**MCP-Steuerung:** Betriebsmodi, App-Start-Verhalten (`pause_on_load`), Netzwerk/ScriptDirectory, der Build-Schalter (`INJECT_FRIDA`) sowie Skripte und Collections lassen sich vollstÃ¤ndig Ã¼ber den MCP-Server steuern (Â§4.10); Skripte/Collections tragen dabei `version` + `description` wie die Ã¼brigen Artefakte, und der GerÃ¤tesync (Collection â†’ GerÃ¤t) ist gated.
 
 ### 4.6 Device File Explorer
 
@@ -252,112 +274,112 @@ An integrated graphical file manager leveraging the `run-as` binary wrapper via 
 Automatically records test sessions, including the deployed configurations, applied patches, and environmental observations. Data is retained persistently in `RE_History.json` and a SQLite Database. The framework also generates aggregated Markdown reports (`Kippy_RE_Log.md`) compiling injected codes and testing results suitable for vulnerability disclosures and documentation.
 ### 4.8 LibForge (Native Lib Builder)
 
-Ergänzt den „Native Lib Replacer" um das **Erstellen, Kompilieren, Importieren und additive
+ErgÃ¤nzt den â€žNative Lib Replacer" um das **Erstellen, Kompilieren, Importieren und additive
 Injizieren eigener nativer Bibliotheken**. Reiter im Workspace neben dem Replacer.
 
 * **Editor & Compile:** C-Code mit Syntax-Highlighting; Kompilierung via NDK-`clang` zu `lib<name>.so`
-  (`NativeCompilerService`). Build-Fehler erscheinen live in der Konsole (`CommandRunner.run_live` → EventBus).
+  (`NativeCompilerService`). Build-Fehler erscheinen live in der Konsole (`CommandRunner.run_live` â†’ EventBus).
 * **Import:** Fertige `.so` per Filedialog importierbar (ohne Quellcode/Build).
 * **Verwaltung:** Persistenz in `data/native_libs.json` + `data/native_libs/<id>/` (`NativeLibManager`).
-  Libs sind **aktiv/inaktiv** schaltbar (ohne Löschen) und per Button/„Entf" **löschbar**; **Recompile
-  überschreibt** die `.so`. Beschreibung + Code stehen parallel zur Lib. Jede Lib führt zusätzlich eine `version` (in die Beschreibung als `[vX]` gespiegelt); die Persistenz ist **konfliktsicher** (atomar + Three-Way-Merge, siehe §4.10), sodass GUI- und MCP-Änderungen sich nicht gegenseitig überschreiben.
-* **Toolchain:** Der `ToolManager` erkennt ein installiertes NDK, lädt es bei Bedarf herunter
+  Libs sind **aktiv/inaktiv** schaltbar (ohne LÃ¶schen) und per Button/â€žEntf" **lÃ¶schbar**; **Recompile
+  Ã¼berschreibt** die `.so`. Beschreibung + Code stehen parallel zur Lib. Jede Lib fÃ¼hrt zusÃ¤tzlich eine `version` (in die Beschreibung als `[vX]` gespiegelt); die Persistenz ist **konfliktsicher** (atomar + Three-Way-Merge, siehe Â§4.10), sodass GUI- und MCP-Ã„nderungen sich nicht gegenseitig Ã¼berschreiben.
+* **Toolchain:** Der `ToolManager` erkennt ein installiertes NDK, lÃ¤dt es bei Bedarf herunter
   (gepinnt `NDK_FALLBACK_VERSION`), verifiziert `clang` und injiziert das Toolchain-`bin` dynamisch
   in den `PATH`. Neuer Pipeline-Step `inject_added_libs` (in `BUILD_NATIVE`) spielt alle **aktiven**
-  Libs additiv in `lib/<abi>/` ein (Clobber-Guard: überschreibt keine echten App-Libs).
+  Libs additiv in `lib/<abi>/` ein (Clobber-Guard: Ã¼berschreibt keine echten App-Libs).
 * **Laden:** bleibt manuell per Smali-Patch. LibForge zeigt/kopiert den `System.loadLibrary`-Snippet;
-  **Smali Studio** hat zusätzlich einen **loadLibrary-Helfer** mit Dropdown der aktiven Libs
-  (tippfehlerfrei, fügt den Smali-Block am Cursor ein).
+  **Smali Studio** hat zusÃ¤tzlich einen **loadLibrary-Helfer** mit Dropdown der aktiven Libs
+  (tippfehlerfrei, fÃ¼gt den Smali-Block am Cursor ein).
 * **Config-Keys** (`config_manager.py` / `config.json`): `NDK_DIR`, `DEFAULT_ABI`, `DEFAULT_API_LEVEL`,
   `NDK_FALLBACK_VERSION`.
 
 ### 4.9 ExeDeploy (Executable Runner + Sync)
 
-Ergänzt LibForge um das **Deployen, Ausführen, Synchronisieren und Aufräumen** eigener nativer
-**Executables** (PIE-Binaries wie `skb_oracle`) — ohne Root, konsequent über `adb` + `run-as`.
-Ein `OUTPUT_KIND = executable`-Target wird nicht per `loadLibrary` injiziert, sondern über ein
-**„Deploy & Run"-Panel** gesteuert.
+ErgÃ¤nzt LibForge um das **Deployen, AusfÃ¼hren, Synchronisieren und AufrÃ¤umen** eigener nativer
+**Executables** (PIE-Binaries wie `skb_oracle`) â€” ohne Root, konsequent Ã¼ber `adb` + `run-as`.
+Ein `OUTPUT_KIND = executable`-Target wird nicht per `loadLibrary` injiziert, sondern Ã¼ber ein
+**â€žDeploy & Run"-Panel** gesteuert.
 
-* **Runner (`DeviceExecService`):** Push von Binary + wählbaren Runtime-Deps in ein exec-erlaubtes
-  Verzeichnis (Default `/data/local/tmp`), `chmod 755`; geräteinternes **Input-Staging** von
-  App-Home-Dateien (`run-as <pkg> cat … > <run_dir>/…`, kein PC-Roundtrip); **nicht-blockierende**
-  Ausführung (parallel zur App) mit Live-Stream; `Stop` beendet lokalen Prozess **und** Remote
+* **Runner (`DeviceExecService`):** Push von Binary + wÃ¤hlbaren Runtime-Deps in ein exec-erlaubtes
+  Verzeichnis (Default `/data/local/tmp`), `chmod 755`; gerÃ¤teinternes **Input-Staging** von
+  App-Home-Dateien (`run-as <pkg> cat â€¦ > <run_dir>/â€¦`, kein PC-Roundtrip); **nicht-blockierende**
+  AusfÃ¼hrung (parallel zur App) mit Live-Stream; `Stop` beendet lokalen Prozess **und** Remote
   (`pkill`); `Cleanup`; optionaler Ergebnis-`pull`.
-* **Farbige, getaggte Konsole:** stdout/stderr laufen als `[<exe>] …` in die farbcodierte Konsole
-  des Reiters „🚀 App Start & Live-Log" (EventBus-Event `EXEC_OUTPUT`); Grün=stdout, Rot=stderr,
+* **Farbige, getaggte Konsole:** stdout/stderr laufen als `[<exe>] â€¦` in die farbcodierte Konsole
+  des Reiters â€žðŸš€ App Start & Live-Log" (EventBus-Event `EXEC_OUTPUT`); GrÃ¼n=stdout, Rot=stderr,
   optional eigene Farbe je Executable (`EXEC_COLOR_PER_EXE`).
 * **Zwei Bedien-Orte (ein Controller):** dasselbe `ExecRunPanel` erscheint im LibForge-Reiter **und**
-  im „App Start & Live-Log"-Reiter; beide nutzen den gemeinsamen `ExecRunController`
+  im â€žApp Start & Live-Log"-Reiter; beide nutzen den gemeinsamen `ExecRunController`
   (`app.exec_run_controller`). Ziel-Dropdown listet alle Executable-Targets
   (`NativeLibManager.get_executables()`).
-* **Filemanager-Integration:** Buttons **„📂 Executable-Ordner"** (Run-Dir, Shell-Domain via
-  `adb shell ls`) und **„📁 App-Ordner"** (App-Home, `run-as`) springen direkt in den File-Explorer.
-  Der Filemanager unterstützt jetzt zusätzlich **Multi-Datei- und rekursiven Ordner-Upload**
+* **Filemanager-Integration:** Buttons **â€žðŸ“‚ Executable-Ordner"** (Run-Dir, Shell-Domain via
+  `adb shell ls`) und **â€žðŸ“ App-Ordner"** (App-Home, `run-as`) springen direkt in den File-Explorer.
+  Der Filemanager unterstÃ¼tzt jetzt zusÃ¤tzlich **Multi-Datei- und rekursiven Ordner-Upload**
   (`push_files`/`push_dir`) sowie einen **Shell-Domain-Modus** (`/data/local/tmp`).
-* **Local↔Remote-Sync (`DeviceSyncService`):** Push/Pull zwischen lokalem Target-Ordner und Run-Dir
-  mit **lokaler versionierter Sicherung** vor jedem Überschreiben (`data/exec_backups/<tag>/<ts>/`,
+* **Localâ†”Remote-Sync (`DeviceSyncService`):** Push/Pull zwischen lokalem Target-Ordner und Run-Dir
+  mit **lokaler versionierter Sicherung** vor jedem Ãœberschreiben (`data/exec_backups/<tag>/<ts>/`,
   Retention `EXEC_BACKUP_KEEP`).
 * **Config-Keys** (`config_manager.py` / `config.json`): `EXEC_RUN_DIR_DEFAULT`, `EXEC_BACKUP_KEEP`,
   `EXEC_COLOR_PER_EXE`.
-* **Nicht gerootet / Datenschutz:** ausschließlich `adb` + `run-as`, niemals `su`; Capture-Dateien
-  bleiben durch geräteinternes Staging auf dem Gerät (Ergebnis-`pull` nur explizit).
+* **Nicht gerootet / Datenschutz:** ausschlieÃŸlich `adb` + `run-as`, niemals `su`; Capture-Dateien
+  bleiben durch gerÃ¤teinternes Staging auf dem GerÃ¤t (Ergebnis-`pull` nur explizit).
 
 ### 4.10 MCP-Server (KI-Agent-Steuerung & Mensch-KI-Sync)
 
-Exponiert das Framework über das **Model Context Protocol** (`mcp_server/`), sodass ein KI-Client (z. B. Claude Desktop) Analyse und Vorbereitung fernsteuern kann — im **Prepare-&-Observe-Betriebsmodell**: der Agent bereitet vor und beobachtet, der Nutzer baut/flasht/startet in der GUI (oder prüft Patches direkt über `native.glass_run` mit `zone="live"`).
+Exponiert das Framework Ã¼ber das **Model Context Protocol** (`mcp_server/`), sodass ein KI-Client (z. B. Claude Desktop) Analyse und Vorbereitung fernsteuern kann â€” im **Prepare-&-Observe-Betriebsmodell**: der Agent bereitet vor und beobachtet, der Nutzer baut/flasht/startet in der GUI (oder prÃ¼ft Patches direkt Ã¼ber `native.glass_run` mit `zone="live"`).
 
-* **Zwei Transporte:** ein **stdio-Server** (vom Desktop-Client gespawnt) und ein optionaler **HTTP-Server** (`127.0.0.1`, verwaltet über die GUI-Seite „🔌 MCP“). Beide teilen `config.json`.
-* **Gating in drei Stufen (`registry.py` + `gating.py`):** **P** (Prepare) und **O** (Observe) sind frei; **G** (Gated — Bauen/Flashen/Starten, File Manager, Löschen, Gerätesync, Session-Write) braucht Pro-Tool-Schalter **+** Kategorie-Freigabe (`caps`) **+** `confirm=true`. Jeder Aufruf läuft durch `runtime.run` (Gating → Ausführung unter EventBus-Sammler → Audit `data/mcp_audit.jsonl`); GUI-Rechte werden pro Aufruf frisch eingelesen.
-* **Tool-Katalog (Gruppen A–N):** Workspace/Config, Smali-Analyse, LibForge, Patch-Favoriten (inkl. `type="libcarve"`), Build/Flash, File Manager, Executables (ExeDeploy), Capture/Logs, DAST/API (inkl. `api.extract_flutter_static` und `api.import_templates`), Historie, Selbstauskunft, **Frida** (14 Tools), **Gruppe M — Native** sowie **Gruppe N — LibCarve**.
-* **Gruppe M — Native (`native.*`, 23+ Tools):** statische Analyse und In-Process-Emulation nativer AArch64-`.so`: `targets`/`unpack` (P, entschlüsseln via Plugin)/`status`, dann `load`/`index` (XREF/CallGraph, SHA-gegateter Cache)/`search`/`xref`/`disasm`/`read_bytes`/`callgraph`/`decompile` (Ghidra-C, gecacht)/`functions`/`strings`; **Emulation:** `run` + `run_break`; **Lifter:** `lift`; **Debug/Verify/Glass:** `step`/`resume`/`verify`/`coverage`/`snapshot`/`resolveptr`/`rebase` sowie `native.glass_run` (`zone="original|live|destination"`), `native.glass_state`, `native.glass_control`, `native.glass_fork`, `native.net_log` und `native.ui_*`. Statik + Emulation/Simulation (Laufzeit/Hooking am Gerät → `frida.*`); zielspezifische Entschlüsselung lebt in git-ignorierten `native_plugins/` + `data/native/`.
-* **Gruppe N — LibCarve (`libcarve.*`, 20 Tools):** vollständige MCP-Parität zum LibCarve-Studio: `libcarve.libs`, `libcarve.outline`, `libcarve.search` (`func|str|asm|aob|addr`), `libcarve.inspect_func`, `libcarve.decompile`, `libcarve.xrefs`, `libcarve.callgraph`, `libcarve.datagraph`, `libcarve.match_pattern`, `libcarve.assemble_preview` (Dry-Run + Budget-Check), `libcarve.patch_list`/`patch_add`/`patch_update`/`patch_remove`, `libcarve.cave_save`, `libcarve.annotate`, `libcarve.gui_focus`, `libcarve.session_get` sowie gated `libcarve.session_set` (`session_write`) und `libcarve.compile` (`build`).
-* **`🤖 KI-Sync` (`KiExchangeModel` & `KiWorkspaceSyncService`):** In der oberen Fensterleiste stehen **⬆ An KI**, **⬇ Von KI**, **⇅ Abgleich** und **Reiter ▾** bereit. Neben *Native Studio* und *Debugger* sind auch **🔧 Workspace** (inkl. LibCarve-Fokus, Editor-Entwürfen in `data/ki_exchange/workspace_sync.json` mit `seq`-Konflikterkennung und `is_dirty`-Überschreibschutz) und **🌐 API Inspector** (`api_sync.json`) voll verdrahtet.
-* **Versionierungs-Disziplin (Pflicht):** Libs, Patch-Favoriten **und** Frida-Skripte/Collections tragen `version` + `description` (als `[vX]` in die Beschreibung gespiegelt). Bugfix am selben Pfad → `*.update` mit Versions-Bump; neuer Ansatz → `*.create`/`*.add` (Original bleibt unangetastet). Ohne Bump: Warnung, aber Speichern (warn-but-allow).
-* **Konfliktsichere Persistenz (`core/infrastructure/json_store.py`):** GUI und MCP laufen als getrennte Prozesse. Alle JSON-Stores (`native_libs.json`, `favorite_patches.json`, `active_session.json`, `frida_scripts.json`) sowie `config.json` schreiben **atomar** (Temp + `os.replace`) und mergen per **Three-Way-Merge** (key = `id`/`name`) bzw. synchronisieren per mtime-gesteuertem Reload (`reload_if_changed`) — parallele Änderungen gehen nicht verloren.
-* **Nicht gerootet / Datenschutz:** dieselben `adb`/`run-as`-Grenzen wie die GUI; personenbezogene Werte/Schlüssel bleiben lokal (Tools liefern Labels/Längen/Booleans statt Klartext).
+* **Zwei Transporte:** ein **stdio-Server** (vom Desktop-Client gespawnt) und ein optionaler **HTTP-Server** (`127.0.0.1`, verwaltet Ã¼ber die GUI-Seite â€žðŸ”Œ MCPâ€œ). Beide teilen `config.json`.
+* **Gating in drei Stufen (`registry.py` + `gating.py`):** **P** (Prepare) und **O** (Observe) sind frei; **G** (Gated â€” Bauen/Flashen/Starten, File Manager, LÃ¶schen, GerÃ¤tesync, Session-Write) braucht Pro-Tool-Schalter **+** Kategorie-Freigabe (`caps`) **+** `confirm=true`. Jeder Aufruf lÃ¤uft durch `runtime.run` (Gating â†’ AusfÃ¼hrung unter EventBus-Sammler â†’ Audit `data/mcp_audit.jsonl`); GUI-Rechte werden pro Aufruf frisch eingelesen.
+* **Tool-Katalog (Gruppen Aâ€“N):** Workspace/Config, Smali-Analyse, LibForge, Patch-Favoriten (inkl. `type="libcarve"`), Build/Flash, File Manager, Executables (ExeDeploy), Capture/Logs, DAST/API (inkl. `api.extract_flutter_static` und `api.import_templates`), Historie, Selbstauskunft, **Frida** (14 Tools), **Gruppe M â€” Native** sowie **Gruppe N â€” LibCarve**.
+* **Gruppe M â€” Native (`native.*`, 23+ Tools):** statische Analyse und In-Process-Emulation nativer AArch64-`.so`: `targets`/`unpack` (P, entschlÃ¼sseln via Plugin)/`status`, dann `load`/`index` (XREF/CallGraph, SHA-gegateter Cache)/`search`/`xref`/`disasm`/`read_bytes`/`callgraph`/`decompile` (Ghidra-C, gecacht)/`functions`/`strings`; **Emulation:** `run` + `run_break`; **Lifter:** `lift`; **Debug/Verify/Glass:** `step`/`resume`/`verify`/`coverage`/`snapshot`/`resolveptr`/`rebase` sowie `native.glass_run` (`zone="original|live|destination"`), `native.glass_state`, `native.glass_control`, `native.glass_fork`, `native.net_log` und `native.ui_*`. Statik + Emulation/Simulation (Laufzeit/Hooking am GerÃ¤t â†’ `frida.*`); zielspezifische EntschlÃ¼sselung lebt in git-ignorierten `native_plugins/` + `data/native/`.
+* **Gruppe N â€” LibCarve (`libcarve.*`, 20 Tools):** vollstÃ¤ndige MCP-ParitÃ¤t zum LibCarve-Studio: `libcarve.libs`, `libcarve.outline`, `libcarve.search` (`func|str|asm|aob|addr`), `libcarve.inspect_func`, `libcarve.decompile`, `libcarve.xrefs`, `libcarve.callgraph`, `libcarve.datagraph`, `libcarve.match_pattern`, `libcarve.assemble_preview` (Dry-Run + Budget-Check), `libcarve.patch_list`/`patch_add`/`patch_update`/`patch_remove`, `libcarve.cave_save`, `libcarve.annotate`, `libcarve.gui_focus`, `libcarve.session_get` sowie gated `libcarve.session_set` (`session_write`) und `libcarve.compile` (`build`).
+* **`ðŸ¤– KI-Sync` (`KiExchangeModel` & `KiWorkspaceSyncService`):** In der oberen Fensterleiste stehen **â¬† An KI**, **â¬‡ Von KI**, **â‡… Abgleich** und **Reiter â–¾** bereit. Neben *Native Studio* und *Debugger* sind auch **ðŸ”§ Workspace** (inkl. LibCarve-Fokus, Editor-EntwÃ¼rfen in `data/ki_exchange/workspace_sync.json` mit `seq`-Konflikterkennung und `is_dirty`-Ãœberschreibschutz) und **ðŸŒ API Inspector** (`api_sync.json`) voll verdrahtet.
+* **Versionierungs-Disziplin (Pflicht):** Libs, Patch-Favoriten **und** Frida-Skripte/Collections tragen `version` + `description` (als `[vX]` in die Beschreibung gespiegelt). Bugfix am selben Pfad â†’ `*.update` mit Versions-Bump; neuer Ansatz â†’ `*.create`/`*.add` (Original bleibt unangetastet). Ohne Bump: Warnung, aber Speichern (warn-but-allow).
+* **Konfliktsichere Persistenz (`core/infrastructure/json_store.py`):** GUI und MCP laufen als getrennte Prozesse. Alle JSON-Stores (`native_libs.json`, `favorite_patches.json`, `active_session.json`, `frida_scripts.json`) sowie `config.json` schreiben **atomar** (Temp + `os.replace`) und mergen per **Three-Way-Merge** (key = `id`/`name`) bzw. synchronisieren per mtime-gesteuertem Reload (`reload_if_changed`) â€” parallele Ã„nderungen gehen nicht verloren.
+* **Nicht gerootet / Datenschutz:** dieselben `adb`/`run-as`-Grenzen wie die GUI; personenbezogene Werte/SchlÃ¼ssel bleiben lokal (Tools liefern Labels/LÃ¤ngen/Booleans statt Klartext).
 
 ### 4.11 Native Studio (AArch64-Analyse & Emulation)
 
-Statische Analyse **und** In-Process-Emulation nativer AArch64-Bibliotheken (`.so`) — Ziel: White-Box-Krypto verstehen und als Pure-Python reproduzieren (Interoperabilität ohne die native Lib). Teil des Reiters **Analyse** (neben dem API Inspector).
+Statische Analyse **und** In-Process-Emulation nativer AArch64-Bibliotheken (`.so`) â€” Ziel: White-Box-Krypto verstehen und als Pure-Python reproduzieren (InteroperabilitÃ¤t ohne die native Lib). Teil des Reiters **Analyse** (neben dem API Inspector).
 
-* **Kern (`core/native/`):** `loader.py` parst ELF (Segmente, Dynsyms, Relocs); `nindex.py` baut einen **XREF/CallGraph-Index** (capstone, SHA-gegateter Cache unter `data/native/<plugin>/index/`); `engine_arm64.py` + `arm64mini.py` emulieren AArch64 in-process (eingefrorener CPU/Mem-Kontrakt, **rückwärtskompatibel zu lipy `ale_pure`**; run() byte-identisch, additive Geschwister-Methoden `run_from`/`step_block` für Resume/Single-Step); `unpack.py` entschlüsselt gepackte Libs über zielspezifische Plugins (git-ignoriert).
-* **GUI (`native_studio_tab.py` + `native_studio_controller.py`):** 4-Spalten-Layout (zusätzlich einklappbare **C-Dekompilat-Spalte** mit Chip-Tabs/Drag&Drop) — **Outline** (benannte Dynsym-Funktionen + per Index entdeckte `sub_<addr>` + graue Daten-Symbole; Kurzname-Toggle, Spalten-Sortierung + Checkbox-Filter) · **Disassembly** als Tabelle (▶/Adresse/Rohbytes/Mnemonic/Operanden, Branch-/Daten-Tags, STRG+A/C) · **Run-Panel** (Entry/Args/SP/maxins/Stubs/Snapshot; Run-Favoriten „Arbeitsansicht" über Topbar-Popup) → Register/Flags/Memory/Coverage via Emulation (Breakpoints/Step/Resume im `native_emu_service`; GUI-Verdrahtung folgt). Daten- vs. Code-Symbole werden per `st_info` getrennt; Daten liefern einen Hexdump statt Code.
-* **Ghidra-Decompile (`services/ghidra_service.py` + `ghidra_scripts/*.java`):** Headless-Decompile einzelner Funktionen als **native Java-GhidraScripts** (Jython ist in Ghidra 12.x entfernt), mit Live-Streaming, **⏹ Abbrechen** und per-Funktion-Cache (`func_<vaddr>.c`). Das C öffnet als **Tabs** (ein Tab je Funktion) mit klickbaren `FUN_`/`LAB_`/`DAT_`-Sprüngen, C-Syntax-Highlighting und Mouseover-Tooltip (vollqualifizierte Signatur).
-* **MCP:** dieselben statischen **und Emulations**-Fähigkeiten über **Gruppe M (`native.*`, inkl. `run`/`run_break`)** fernsteuerbar (siehe 4.10).
-* **IP-Trennung:** zielspezifische Entschlüsselung/Daten bleiben in git-ignorierten `native_plugins/` + `data/native/`; das Framework selbst bleibt generisch.
+* **Kern (`core/native/`):** `loader.py` parst ELF (Segmente, Dynsyms, Relocs); `nindex.py` baut einen **XREF/CallGraph-Index** (capstone, SHA-gegateter Cache unter `data/native/<plugin>/index/`); `engine_arm64.py` + `arm64mini.py` emulieren AArch64 in-process (eingefrorener CPU/Mem-Kontrakt, **rÃ¼ckwÃ¤rtskompatibel zu lipy `ale_pure`**; run() byte-identisch, additive Geschwister-Methoden `run_from`/`step_block` fÃ¼r Resume/Single-Step); `unpack.py` entschlÃ¼sselt gepackte Libs Ã¼ber zielspezifische Plugins (git-ignoriert).
+* **GUI (`native_studio_tab.py` + `native_studio_controller.py`):** 4-Spalten-Layout (zusÃ¤tzlich einklappbare **C-Dekompilat-Spalte** mit Chip-Tabs/Drag&Drop) â€” **Outline** (benannte Dynsym-Funktionen + per Index entdeckte `sub_<addr>` + graue Daten-Symbole; Kurzname-Toggle, Spalten-Sortierung + Checkbox-Filter) Â· **Disassembly** als Tabelle (â–¶/Adresse/Rohbytes/Mnemonic/Operanden, Branch-/Daten-Tags, STRG+A/C) Â· **Run-Panel** (Entry/Args/SP/maxins/Stubs/Snapshot; Run-Favoriten â€žArbeitsansicht" Ã¼ber Topbar-Popup) â†’ Register/Flags/Memory/Coverage via Emulation (Breakpoints/Step/Resume im `native_emu_service`; GUI-Verdrahtung folgt). Daten- vs. Code-Symbole werden per `st_info` getrennt; Daten liefern einen Hexdump statt Code.
+* **Ghidra-Decompile (`services/ghidra_service.py` + `ghidra_scripts/*.java`):** Headless-Decompile einzelner Funktionen als **native Java-GhidraScripts** (Jython ist in Ghidra 12.x entfernt), mit Live-Streaming, **â¹ Abbrechen** und per-Funktion-Cache (`func_<vaddr>.c`). Das C Ã¶ffnet als **Tabs** (ein Tab je Funktion) mit klickbaren `FUN_`/`LAB_`/`DAT_`-SprÃ¼ngen, C-Syntax-Highlighting und Mouseover-Tooltip (vollqualifizierte Signatur).
+* **MCP:** dieselben statischen **und Emulations**-FÃ¤higkeiten Ã¼ber **Gruppe M (`native.*`, inkl. `run`/`run_break`)** fernsteuerbar (siehe 4.10).
+* **IP-Trennung:** zielspezifische EntschlÃ¼sselung/Daten bleiben in git-ignorierten `native_plugins/` + `data/native/`; das Framework selbst bleibt generisch.
 
 ### 4.12 LibCarve (Native C / ASM / ELF Decompiler & Patch Studio)
 
-Gegenstück zu Smali Studio und LibForge für **bestehende native `.so`-Bibliotheken** — integriert als eigener Reiter **`🔪 LibCarve (C / ASM)`** im Workspace direkt neben **`🛠 LibForge`** (der bestehende **Hex Patcher (Flutter / C++)** bleibt unverändert erhalten).
+GegenstÃ¼ck zu Smali Studio und LibForge fÃ¼r **bestehende native `.so`-Bibliotheken** â€” integriert als eigener Reiter **`ðŸ”ª LibCarve (C / ASM)`** im Workspace direkt neben **`ðŸ›  LibForge`** (der bestehende **Hex Patcher (Flutter / C++)** bleibt unverÃ¤ndert erhalten).
 
-* **Analyse & RAM-Index (`core/native/loader.py`, `core/native/nindex.py` `_FMT=5`):** Entdeckt Bibliotheken automatisch aus der entpackten APK sowie `data/vfs_selfcache/` (selbst-entpackte `.so`-Dateien). Baut einen gecachten RAM-Index mit Exports, JNI-Funktionen, Imports, synthetischen Stripped-`sub_<hex>`-Funktionen, ausgehendem Call-Graph, Data-Graph (String-/Reloc-Zugriffen via `ADRP`/`ADD`/`LDR`) sowie 16-KB-Alignment- und W^X-Segment-Prüfung (`elf_summary()`).
-* **Smali-Studio-Parität in der GUI (`lib_carve_tab.py`, `lib_carve_controller.py`, `libcarve_editor_widget.py`):**
-  * **Linkes Notebook:** `Outline` (inkl. Filter), `Call Graph`, `Data Graph`, `Eigene Caves` (wiederverwendbare Vorlagen), Branch-`Historie` (`◀`/`▶`).
-  * **Rechtes Notebook:** `Bibliothek` (ELF64-Segmente & Sprung zum Java-JNI-Pendant im Smali Studio), `XREF (Incoming)`, `Calls (Outgoing)` sowie `🔍 Globale Suche` (Symbol, String, Adresse, `ASM/Kante`, `Wildcard-AOB`).
-  * **Split-Editor:** Oben schreibgeschützte Ansicht (`Split ASM+C`, `ASM`, `Decompiled C` via `GhidraService`, `Hex`); unten editierbares Patch-Feld (`ARM64 ASM`, `C-Cave`, `Hex`) mit debounced Viewport-Lazy-Highlighting und Live-Byte-Budget-Anzeige.
+* **Analyse & RAM-Index (`core/native/loader.py`, `core/native/nindex.py` `_FMT=5`):** Entdeckt Bibliotheken automatisch aus der entpackten APK sowie `data/vfs_selfcache/` (selbst-entpackte `.so`-Dateien). Baut einen gecachten RAM-Index mit Exports, JNI-Funktionen, Imports, synthetischen Stripped-`sub_<hex>`-Funktionen, ausgehendem Call-Graph, Data-Graph (String-/Reloc-Zugriffen via `ADRP`/`ADD`/`LDR`) sowie 16-KB-Alignment- und W^X-Segment-PrÃ¼fung (`elf_summary()`).
+* **Smali-Studio-ParitÃ¤t in der GUI (`lib_carve_tab.py`, `lib_carve_controller.py`, `libcarve_editor_widget.py`):**
+  * **Linkes Notebook:** `Outline` (inkl. Filter), `Call Graph`, `Data Graph`, `Eigene Caves` (wiederverwendbare Vorlagen), Branch-`Historie` (`â—€`/`â–¶`).
+  * **Rechtes Notebook:** `Bibliothek` (ELF64-Segmente & Sprung zum Java-JNI-Pendant im Smali Studio), `XREF (Incoming)`, `Calls (Outgoing)` sowie `ðŸ” Globale Suche` (Symbol, String, Adresse, `ASM/Kante`, `Wildcard-AOB`).
+  * **Split-Editor:** Oben schreibgeschÃ¼tzte Ansicht (`Split ASM+C`, `ASM`, `Decompiled C` via `GhidraService`, `Hex`); unten editierbares Patch-Feld (`ARM64 ASM`, `C-Cave`, `Hex`) mit debounced Viewport-Lazy-Highlighting und Live-Byte-Budget-Anzeige.
 * **3-stufiger Recompiler (`LibCarveCompilerService`):**
-  1. Kurze `ARM64 ASM`-Patches (`<= Originalgröße`): In-Place-Überschreibung mit automatischem `NOP`-Padding.
-  2. Längere `ASM`-Blöcke: Automatisches 16-KB-ausgerichtetes `PF_R|PF_X`-Cave-Segment am ELF64-Ende + Branch-Trampolin.
-  3. **`C-Cave`:** Kompiliert C-Code per NDK `clang` (`-fPIC -nostdlib`), verlinkt ein neues `PT_LOAD`-Segment (16-KB-aligned für Android 15/16) und leitet den Hook sauber um.
-* **Favoriten & Wildcard-AOB-Matching (`LibCarvePatternService`, `NativeFuzzyMatchDialog`):** Speichert zu jedem Patch eine relokations-tolerante Wildcard-Signatur (`??` über PC-relative Offsets bei `ADRP`/`BL`/`ADD`/`LDR`) plus Anker-Strings. Beim Laden auf neue App-Versionen greift die 3-stufige Auflösung (Symbol → AOB → Anker-Fuzzy) inkl. Kandidaten-Dialog.
-* **Build- & Studio-Brücken:** Direkt-Shortcuts zu Debugger (`🐞 Debugger`, `🔴 BP`, `▶️ Live testen`) und physische Integration in `BUILD_NATIVE` & `BUILD_FLUTTER` über `ApplyLibCarvePatchesStep` (`"libcarve_patch"`).
+  1. Kurze `ARM64 ASM`-Patches (`<= OriginalgrÃ¶ÃŸe`): In-Place-Ãœberschreibung mit automatischem `NOP`-Padding.
+  2. LÃ¤ngere `ASM`-BlÃ¶cke: Automatisches 16-KB-ausgerichtetes `PF_R|PF_X`-Cave-Segment am ELF64-Ende + Branch-Trampolin.
+  3. **`C-Cave`:** Kompiliert C-Code per NDK `clang` (`-fPIC -nostdlib`), verlinkt ein neues `PT_LOAD`-Segment (16-KB-aligned fÃ¼r Android 15/16) und leitet den Hook sauber um.
+* **Favoriten & Wildcard-AOB-Matching (`LibCarvePatternService`, `NativeFuzzyMatchDialog`):** Speichert zu jedem Patch eine relokations-tolerante Wildcard-Signatur (`??` Ã¼ber PC-relative Offsets bei `ADRP`/`BL`/`ADD`/`LDR`) plus Anker-Strings. Beim Laden auf neue App-Versionen greift die 3-stufige AuflÃ¶sung (Symbol â†’ AOB â†’ Anker-Fuzzy) inkl. Kandidaten-Dialog.
+* **Build- & Studio-BrÃ¼cken:** Direkt-Shortcuts zu Debugger (`ðŸž Debugger`, `ðŸ”´ BP`, `â–¶ï¸ Live testen`) und physische Integration in `BUILD_NATIVE` & `BUILD_FLUTTER` Ã¼ber `ApplyLibCarvePatchesStep` (`"libcarve_patch"`).
 
-### 4.13 Gläserner Debugger, Sandbox-Management & Zero-Build Live-Overlays
+### 4.13 GlÃ¤serner Debugger, Sandbox-Management & Zero-Build Live-Overlays
 
-Führt Dalvik-Smali und native AArch64-Bibliotheken gemeinsam unter einem transparenten VFS 2.0 (`GlassAppRunner`, `NativeFusionLoader`, `DebuggerController`) aus:
+FÃ¼hrt Dalvik-Smali und native AArch64-Bibliotheken gemeinsam unter einem transparenten VFS 2.0 (`GlassAppRunner`, `NativeFusionLoader`, `DebuggerController`) aus:
 
-* **Drei Ausführungs-Stände (`Stand` in Topbar / `Zone` im Debugger):**
-  * **`Original` (`zone="original"`):** Unveränderter Code aus `source/` ohne aktive Workspace-Patches.
-  * **`Live-Patches` (`zone="live"` — Zero-Build):** Überlagert sauberes `source/` mit allen aktiven Änderungen aus **Smali Studio**, **LibForge**, **LibCarve**, **Hex Patcher** und **Native Lib Replacer** direkt im RAM / VFS 2.0 (`WorkspaceOverlayResolver`). Es ist **kein APK-Build** erforderlich; `source/` und saubere `self_cache`-Dateien auf Disk bleiben unangetastet. `NativeFusionLoader._find_vfs_overlay` lädt gepatchte `.so`-Overlays mit **Priorität 1** noch vor `self_cache`.
-  * **`Build-Stand` (`zone="destination"`):** Führt den physisch nach `destination/` gebauten APK-Stand ohne doppelte RAM-Overlays aus.
-  * Über `⚙ Optionen ▾` lassen sich *Smali Studio*, *LibCarve* und *LibForge/Hex* für `Zone = live` einzeln zu-/abschalten; das manuelle Eingabefeld `Wurzel:` überschreibt bei Bedarf jede automatische Zonen-Auflösung.
-* **Sandbox-Management vs. `🤖 KI-Sync`:**
-  * **Links (`Fork` / `Merge` / `Projekt`):** Isolierte lokale Parallel-Instanzen im VFS (`main` vs. Forks unter `data/projects/`) für App-Daten-/Patch-Experimente des Nutzers.
-  * **Rechts (`🤖 KI-Sync`):** Austausch zwischen GUI-Tabs und KI/MCP über `data/ki_exchange/` (`⬆ An KI`, `⬇ Von KI`, `⇅ Abgleich`, `Reiter ▾`).
+* **Drei AusfÃ¼hrungs-StÃ¤nde (`Stand` in Topbar / `Zone` im Debugger):**
+  * **`Original` (`zone="original"`):** UnverÃ¤nderter Code aus `source/` ohne aktive Workspace-Patches.
+  * **`Live-Patches` (`zone="live"` â€” Zero-Build):** Ãœberlagert sauberes `source/` mit allen aktiven Ã„nderungen aus **Smali Studio**, **LibForge**, **LibCarve**, **Hex Patcher** und **Native Lib Replacer** direkt im RAM / VFS 2.0 (`WorkspaceOverlayResolver`). Es ist **kein APK-Build** erforderlich; `source/` und saubere `self_cache`-Dateien auf Disk bleiben unangetastet. `NativeFusionLoader._find_vfs_overlay` lÃ¤dt gepatchte `.so`-Overlays mit **PrioritÃ¤t 1** noch vor `self_cache`.
+  * **`Build-Stand` (`zone="destination"`):** FÃ¼hrt den physisch nach `destination/` gebauten APK-Stand ohne doppelte RAM-Overlays aus.
+  * Ãœber `âš™ Optionen â–¾` lassen sich *Smali Studio*, *LibCarve* und *LibForge/Hex* fÃ¼r `Zone = live` einzeln zu-/abschalten; das manuelle Eingabefeld `Wurzel:` Ã¼berschreibt bei Bedarf jede automatische Zonen-AuflÃ¶sung.
+* **Sandbox-Management vs. `ðŸ¤– KI-Sync`:**
+  * **Links (`Fork` / `Merge` / `Projekt`):** Isolierte lokale Parallel-Instanzen im VFS (`main` vs. Forks unter `data/projects/`) fÃ¼r App-Daten-/Patch-Experimente des Nutzers.
+  * **Rechts (`ðŸ¤– KI-Sync`):** Austausch zwischen GUI-Tabs und KI/MCP Ã¼ber `data/ki_exchange/` (`â¬† An KI`, `â¬‡ Von KI`, `â‡… Abgleich`, `Reiter â–¾`).
 
 ### 4.14 Statischer Flutter/Dart-API-Extractor (Optional)
 
-Optionales Analyse-Werkzeug im Debugger (`⚙ Optionen ▾ → 🔍 Statische Flutter/Engine-APIs extrahieren…`, `Netz`-Toolbar `🔍 Engine-APIs…` sowie MCP `api.extract_flutter_static` / `api.import_templates`):
+Optionales Analyse-Werkzeug im Debugger (`âš™ Optionen â–¾ â†’ ðŸ” Statische Flutter/Engine-APIs extrahierenâ€¦`, `Netz`-Toolbar `ðŸ” Engine-APIsâ€¦` sowie MCP `api.extract_flutter_static` / `api.import_templates`):
 
 * Scannt rein statisch und ohne den 27-MB-Flutter-Engine-Boot `assets/flutter_assets/.env*`, JSON-Configs, `strings.xml` und Strings aus `libapp.so`.
-* Erkennt **AWS Cognito Auth**, **AppSync / GraphQL** Queries/Mutations/API-Keys und **REST**-Endpunkte und präsentiert sie vor dem Import als editierbare Checkbox-Vorlagen im `FlutterApiExtractDialog`. Erst auf explizite Bestätigung werden die ausgewählten Vorlagen in `api_traffic.db` (API Inspector) geschrieben.
+* Erkennt **AWS Cognito Auth**, **AppSync / GraphQL** Queries/Mutations/API-Keys und **REST**-Endpunkte und prÃ¤sentiert sie vor dem Import als editierbare Checkbox-Vorlagen im `FlutterApiExtractDialog`. Erst auf explizite BestÃ¤tigung werden die ausgewÃ¤hlten Vorlagen in `api_traffic.db` (API Inspector) geschrieben.
