@@ -627,7 +627,7 @@ def test_g12_flutter_elf64_deep_analyzer_and_rn_interactive_session(tmp_path):
     )
     surf0, rec0 = sess.mount()
     assert sess.mount_data["root"]["children"][0]["props"]["_box"]["w"] > 0
-    sess.change_text(3, "alice@rn.de")
+    sess.change_text(3, "alice@example.de")
     surf1, rec1 = sess.tap(5)
     assert net_log.entries and net_log.entries[-1]["req"].url == "https://rn.demo.local/auth"
     assert any("rn_ok" in (n.text or "") for n in surf1.tree.nodes())

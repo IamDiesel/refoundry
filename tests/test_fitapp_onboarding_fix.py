@@ -542,10 +542,10 @@ def test_retrofit_form_url_encoded_field_and_okhttp_form_body():
     rf = _call_hook(rfb.cls, "build", "()Lretrofit2/Retrofit;", [rfb])
     svc = _call_hook(rf.cls, "create", "(Ljava/lang/Class;)Ljava/lang/Object;", [rf, JObject("Ljava/lang/Class;", {"name": "test.OAuthApi"})])
     extra_map = JObject("Ljava/util/HashMap;", {"map": {JString("client_id"): JString("vg_android")}})
-    _call_hook(svc.cls, "getToken", "(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)Ljava/lang/Object;", [svc, JString("daniel@vg.de"), JString("password"), extra_map])
+    _call_hook(svc.cls, "getToken", "(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;)Ljava/lang/Object;", [svc, JString("daniel@example.de"), JString("password"), extra_map])
     assert len(seen_reqs) == 2
     parsed = parse_qs(seen_reqs[1].body.decode("utf-8"))
-    assert parsed["username"] == ["daniel@vg.de"]
+    assert parsed["username"] == ["daniel@example.de"]
     assert parsed["grant_type"] == ["password"]
     assert parsed["client_id"] == ["vg_android"]
     assert seen_reqs[1].headers.get("Content-Type") == "application/x-www-form-urlencoded"

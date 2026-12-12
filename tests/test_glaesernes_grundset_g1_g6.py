@@ -672,9 +672,9 @@ def test_g5_rn_yoga_flexbox_styles_edittext_asyncstorage_and_networking(tmp_path
     assert fab6.props["bg_drawable"]["fill"] == "#3b82f6"
 
     # EditText onChangeText syncs text + emits changeText event
-    inp5.props["$on_change_fn"]("user@rn.test")
-    assert inp5.text == "user@rn.test"
-    assert any(ev["type"] == "changeText" and ev["tag"] == 5 and ev["text"] == "user@rn.test" for ev in rec.events)
+    inp5.props["$on_change_fn"]("user@example.test")
+    assert inp5.text == "user@example.test"
+    assert any(ev["type"] == "changeText" and ev["tag"] == 5 and ev["text"] == "user@example.test" for ev in rec.events)
 
     # AsyncStorage persistence + Networking seam -> NetLog
     store_file = str(tmp_path / "rn_async.json")

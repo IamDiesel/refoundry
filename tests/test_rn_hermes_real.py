@@ -121,14 +121,14 @@ def test_real_host_rn_real_boot_interactive():
         # belegt, dass der Label-Text ueberhaupt erscheint: er lebt im RCTRawText-Blatt, das die
         # Textmessung/-extraktion korrekt aggregiert (sonst waere der Text leer).
         # Texteingabe ueber echtes onChangeText
-        kr = c.key(190, 53, "dia@beto.de")
+        kr = c.key(190, 53, "dia@example.de")
         assert kr.get("handled"), kr
         # Druck auf die echte Pressable (Responder-System) -> onPress -> Re-Commit
         btn = [n for n in snapshot(c.surface)["nodes"] if n.get("text") == "Anmelden"][0]["bounds"]
         tr = c.tap(btn[0] + btn[2] / 2, btn[1] + btn[3] / 2)
         assert tr.get("handled"), tr
         t2 = snapshot(c.surface)["text"]
-        assert "Zeile 1" in t2 and "dia@beto.de" in t2, t2      # getippte E-Mail im Dashboard sichtbar
+        assert "Zeile 1" in t2 and "dia@example.de" in t2, t2      # getippte E-Mail im Dashboard sichtbar
     finally:
         c.stop()
 

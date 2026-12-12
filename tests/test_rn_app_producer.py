@@ -247,7 +247,7 @@ def test_rn_auth_api_and_encrypted_bundle_modes(tmp_path):
     install_net_stubs(stubs, responder=lambda r: NetResponse(200, {"Content-Type": "application/json"}, b'{"jwt":"ok"}', "OK"), net_log=net_log)
     ctrl = mount_rn_app_into_tree(tree, str(js_app), stubs=stubs)
     assert ctrl.archetype == "auth_api" and ctrl.spec["bundle_kind"] == "js"
-    tree.root.find("rn_login_user").props["$on_change_fn"]("alice@demo.de")
+    tree.root.find("rn_login_user").props["$on_change_fn"]("alice@example.de")
     tree.root.find("rn_login_pass").props["$on_change_fn"]("pw123")
     tree.root.find("rn_login_submit").on_click(None)
     assert any(e["req"].url == "https://auth.demo.local/v1/login" for e in net_log.entries)

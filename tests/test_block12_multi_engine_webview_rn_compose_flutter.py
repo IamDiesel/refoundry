@@ -58,7 +58,7 @@ def test_ap12_1_webview_dom_statement_js_and_playwright_fallback():
       <p id="status">Initial</p>
       <img id="hero" src="https://example.test/a.png" alt="HeroPic"/>
       <form action="/submit" method="POST">
-        <input id="email" name="email" value="a@b.de"/>
+        <input id="email" name="email" value="a@example.de"/>
         <select id="role" name="role">
           <option value="user">User</option>
           <option value="admin" selected>Admin</option>

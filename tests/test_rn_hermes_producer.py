@@ -76,14 +76,14 @@ def test_mcp_ui_tap_key_through_hermes():
     try:
         T._LAST_UI["surface"] = surf
         # Text ins Eingabefeld (ohne Koordinaten -> erstes Eingabefeld)
-        rk = T.native_ui_key({}, "dia@beto.de")
+        rk = T.native_ui_key({}, "dia@example.de")
         assert rk.get("ok") and rk.get("handled"), rk
         # Button druecken (Anmelden-Mitte)
         btn = [n for n in snapshot(T._LAST_UI["surface"])["nodes"] if n.get("text") == "Anmelden"][0]["bounds"]
         rt = T.native_ui_tap({}, btn[0] + btn[2] / 2, btn[1] + btn[3] / 2)
         assert rt.get("ok") and rt.get("handled"), rt
         texts = " ".join(snapshot(T._LAST_UI["surface"])["text"])
-        assert "Zeile 1" in texts and "dia@beto.de" in texts, texts
+        assert "Zeile 1" in texts and "dia@example.de" in texts, texts
     finally:
         T._LAST_UI["surface"] = None
         if client is not None:
